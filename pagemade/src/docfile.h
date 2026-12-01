@@ -79,7 +79,8 @@ struct OpenResult {
 bool save_document(const PageDoc &doc, const FontLibrary &fonts, const std::string &path,
                    const SaveOptions &opts, std::string *error = nullptr,
                    const ImageStore *images = nullptr,
-                   const VectorStore *vectors = nullptr);
+                   const VectorStore *vectors = nullptr,
+                   std::vector<std::string> *warnings = nullptr);
 /* `installed` decides which linked fonts are needed: a family already
  * installed is used as is. With `load_linked` false, linked pictures are
  * registered in OpenResult::images without being read (their metadata comes

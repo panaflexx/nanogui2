@@ -14,6 +14,17 @@
  *           and height ratios and is centered on the new page: the same
  *           look at a new size.
  *   Leave   Only the setup changes.
+ *   Automagical
+ *           For photo layouts. Along each axis, block edges within a hair
+ *           of each other become one line; a line on the bleed, page edge,
+ *           a margin or a column edge stays on it; and the gaps between
+ *           facing blocks (gutters) keep their width (or stretch with the
+ *           rest, with fixed_gutters off). Everything else between those
+ *           lines stretches evenly to fill the new page. Each block takes
+ *           its new box exactly: a picture fills its frame again (cropped
+ *           about its middle, never squished), a drawing fits inside it,
+ *           text reflows, shapes stretch. A turned block keeps its angle
+ *           and proportions, its middle following the layout.
  */
 #pragma once
 
@@ -21,9 +32,14 @@
 
 namespace pagemade {
 
-enum class SetupAdjust { Adjust, Scale, Leave };
+enum class SetupAdjust { Adjust, Scale, Leave, Automagical };
 
-void change_setup(PageDoc &doc, const PageSetup &to, SetupAdjust how);
+struct SetupAdjustOptions {
+    bool fixed_gutters = true;           // Automagical: gutters keep their width
+};
+
+void change_setup(PageDoc &doc, const PageSetup &to, SetupAdjust how,
+                  const SetupAdjustOptions &opt = {});
 
 /* Type and paragraph measurements times `s` (sizes, leading, indents,
  * spacing, tabs): what Scale does to every story and style. */

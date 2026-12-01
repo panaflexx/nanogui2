@@ -2391,6 +2391,35 @@ static void test_docfile(const FontLibrary &fonts) {
     CHECK(gone.ok && gone.missing_fonts.size() == 1 && gone.missing_fonts[0] == "Nope Bold",
           "missing face is reported");
 
+    /* A picture with no bytes (a web drop that couldn't load) doesn't stop
+     * a save: it is linked to its source, or kept as missing, with a warning */
+    {
+        PageDoc lost = doc;
+        ImageAsset web;
+        web.id = 900;
+        web.name = "photo.jpg";
+        web.source = "https://example.com/photo.jpg";
+        lost.add_image(web);
+        ImageAsset none;
+        none.id = 901;
+        none.name = "pasted.png";
+        lost.add_image(none);
+        Item frame;
+        frame.w = frame.h = 50;
+        frame.content = PlacedImage{900, 0, 0, 50, 50};
+        lost.add_item(0, frame);
+        std::vector<std::string> warned;
+        const std::string lost_path = "/tmp/pagemade-doc-lost.pagemade";
+        CHECK(save_document(lost, fonts, lost_path, SaveOptions{true}, &error, nullptr, nullptr, &warned) &&
+                  warned.size() == 2,
+              "a picture with no file saves with a warning (%s, %zu warnings)", error.c_str(), warned.size());
+        OpenResult back = open_document(lost_path, fonts);
+        CHECK(back.ok && back.doc.find_image(900) && back.doc.find_image(901) &&
+                  back.doc.find_image(900)->source == web.source,
+              "and opens again with the picture missing, its source kept");
+        std::remove(lost_path.c_str());
+    }
+
     CHECK(save_document(doc, fonts, embedded, SaveOptions{true}, &error),
           "save embedded: %s", error.c_str());
     FILE *raw = std::fopen(embedded.c_str(), "rb");
@@ -3462,6 +3491,59 @@ static std::string run_cmd(const std::string &cmd, bool *ok) {
         *ok = pclose(pipe) == 0;
     }
     return out;
+}
+
+static void test_automagical_setup() {
+    /* A full-bleed 2 x 2 photo grid with 12 pt gutters, one bottom edge a
+     * point off, on a 9 pt bleed; then a taller, narrower page */
+    PageSetup letter;
+    letter.bleed = 9.f;
+    PageDoc doc = new_publication(letter, 1);
+    auto photo = [&](float x0, float y0, float x1, float y1) {
+        Item it;
+        it.w = x1 - x0;
+        it.h = y1 - y0;
+        it.xf = Transform::translate(x0, y0);
+        it.content = PlacedImage{1, 0, 0, it.w, it.h};
+        return doc.add_item(0, it);
+    };
+    const ItemId a = photo(-9, -9, 300, 390), b = photo(312, -9, 621, 390);
+    const ItemId c = photo(-9, 402, 300, 801), d = photo(312, 402, 621, 800);
+    PageSetup a4 = letter;
+    a4.width = 595.f;
+    a4.height = 842.f;
+
+    auto box = [](const PageDoc &dd, ItemId id) {
+        const Item *it = dd.find_item(id);
+        return it ? Bounds(item_bounds(*it)) : Bounds();
+    };
+    auto near = [](float u, float v) { return std::fabs(u - v) < 0.05f; };
+
+    PageDoc fixed = doc;
+    change_setup(fixed, a4, SetupAdjust::Automagical);
+    const Bounds A = box(fixed, a), B = box(fixed, b), C = box(fixed, c), D = box(fixed, d);
+    CHECK(near(A.x0, -9) && near(A.y0, -9) && near(B.x1, 604) && near(D.y1, 851) && near(C.y1, 851),
+          "Automagical: full-bleed pictures stay on the new bleed (B.x1 %.2f, C.y1 %.2f, D.y1 %.2f)",
+          B.x1, C.y1, D.y1);
+    CHECK(near(B.x0 - A.x1, 12) && near(D.x0 - C.x1, 12) && near(C.y0 - A.y1, 12) && near(D.y0 - B.y1, 12),
+          "Automagical: gutters keep their width (%.2f, %.2f)", B.x0 - A.x1, C.y0 - A.y1);
+    CHECK(near(A.x1, C.x1) && near(A.y1, B.y1) && near(C.y0, D.y0),
+          "Automagical: rows and columns stay lined up");
+    const Item *ia = fixed.find_item(a);
+    const PlacedImage *im = ia ? ia->image() : nullptr;
+    CHECK(im && im->x <= 0.01f && im->y <= 0.01f && im->x + im->w >= ia->w - 0.01f &&
+          im->y + im->h >= ia->h - 0.01f && near(im->w / im->h, 309.f / 399.f),
+          "Automagical: a picture fills its new frame, unsquished");
+
+    PageDoc scaled = doc;
+    SetupAdjustOptions opt;
+    opt.fixed_gutters = false;
+    change_setup(scaled, a4, SetupAdjust::Automagical, opt);
+    const Bounds SA = box(scaled, a), SB = box(scaled, b), SC = box(scaled, c);
+    CHECK(near(SB.x0 - SA.x1, 12.f * 613.f / 630.f) && near(SC.y0 - SA.y1, 12.f * 860.f / 810.f) &&
+          near(SB.x1, 604),
+          "Automagical: unfixed gutters stretch with the page (%.2f, %.2f)",
+          SB.x0 - SA.x1, SC.y0 - SA.y1);
 }
 
 static void test_document_setup(const FontLibrary &fonts) {
@@ -8184,6 +8266,7 @@ int main(int argc, char **argv) {
     test_gradients_and_paths(fonts);
     test_layers(fonts);
     test_document_setup(fonts);
+    test_automagical_setup();
     test_pdf_settings(fonts);
     test_strict_loose(fonts);
     test_contents_tabs(fonts);

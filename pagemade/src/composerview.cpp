@@ -596,7 +596,7 @@ void ComposerView::check_setup_change() {
         on_setup_change();
 }
 
-void ComposerView::change_setup(const PageSetup &setup, SetupAdjust how) {
+void ComposerView::change_setup(const PageSetup &setup, SetupAdjust how, const SetupAdjustOptions &opt) {
     push_undo();
     m_doc.end_linked_edit();
     m_mode_snapshot_valid = false;
@@ -606,7 +606,7 @@ void ComposerView::change_setup(const PageSetup &setup, SetupAdjust how) {
         if (m_doc.find_layer(m_layer_before_master))
             m_doc.active_layer = m_layer_before_master;
     }
-    pagemade::change_setup(m_doc, setup, how);
+    pagemade::change_setup(m_doc, setup, how, opt);
     m_doc.sync_masters();                // facing pages: sides may change
     recompose();
     selection_changed();

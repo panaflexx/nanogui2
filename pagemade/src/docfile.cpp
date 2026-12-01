@@ -382,7 +382,22 @@ struct ImagePlan {
     std::vector<Embedded> embedded;
     std::map<uint32_t, std::string> uri;
     std::string error;
+    /* Assets saved without their bytes (linked to their source, or as
+     * missing pictures): the save goes on, and says so */
+    std::vector<std::string> warnings;
 };
+
+/* An asset with no bytes to embed (a failed web drop, a moved link): kept
+ * in the publication as a link to its source, or with no file at all, so
+ * it shows as missing when opened instead of stopping the save. */
+void plan_missing(ImagePlan &plan, uint32_t id, const std::string &name, const std::string &source,
+                  const char *kind) {
+    plan.uri[id] = source;
+    const std::string what = std::string(kind) + " \"" + (name.empty() ? std::to_string(id) : name) + "\"";
+    plan.warnings.push_back(source.empty() ? what + " has no file and was saved as missing"
+                                           : what + " couldn't be embedded and was saved as a link to " +
+                                                 source);
+}
 
 bool read_whole_file(const std::string &path, std::vector<uint8_t> *out) {
     FILE *f = std::fopen(path.c_str(), "rb");
@@ -484,9 +499,8 @@ ImagePlan plan_vectors(const PageDoc &doc, const SaveOptions &opts, const Vector
         }
         std::vector<uint8_t> bytes = vector_bytes(a, vectors);
         if (bytes.empty()) {
-            plan.error = "the graphic \"" + (a.name.empty() ? std::to_string(a.id) : a.name) +
-                         "\" has no file to embed";
-            return plan;
+            plan_missing(plan, a.id, a.name, a.source, "the graphic");
+            continue;
         }
         const std::string name = unique_file_name(vector_leaf(a), names, "graphic");
         plan.uri[a.id] = package_ref("assets/vectors", name);
@@ -523,9 +537,8 @@ ImagePlan plan_images(const PageDoc &doc, const SaveOptions &opts, const ImageSt
         }
         std::vector<uint8_t> bytes = picture_bytes(a, images);
         if (bytes.empty()) {
-            plan.error = "the picture \"" + (a.name.empty() ? std::to_string(a.id) : a.name) +
-                         "\" has no file to embed";
-            return plan;
+            plan_missing(plan, a.id, a.name, a.source, "the picture");
+            continue;
         }
         const std::string name = unique_file_name(image_leaf(a), names, "image");
         plan.uri[a.id] = package_ref("assets/images", name);
@@ -1350,7 +1363,7 @@ std::string document_json(const PageDoc &edited, const FontLibrary &fonts, const
 
 bool save_document(const PageDoc &edited, const FontLibrary &fonts, const std::string &path,
                    const SaveOptions &opts, std::string *error, const ImageStore *images,
-                   const VectorStore *vectors) {
+                   const VectorStore *vectors, std::vector<std::string> *warnings) {
     PageDoc scratch;
     const PageDoc &doc = publication_of(edited, scratch);
     const std::vector<FontRef> refs = used_fonts(doc, fonts);
@@ -1366,6 +1379,10 @@ bool save_document(const PageDoc &edited, const FontLibrary &fonts, const std::s
         if (error)
             *error = graphics.error;
         return false;
+    }
+    if (warnings) {
+        warnings->insert(warnings->end(), pictures.warnings.begin(), pictures.warnings.end());
+        warnings->insert(warnings->end(), graphics.warnings.begin(), graphics.warnings.end());
     }
     const std::string json = make_json(doc, opts, refs, plan, pictures, graphics);
     const std::string tmp = path + ".saving";

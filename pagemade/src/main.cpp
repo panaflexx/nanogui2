@@ -1377,15 +1377,23 @@ public:
 
     bool write_to(const std::string &path, bool embed) {
         std::string error;
+        std::vector<std::string> warnings;
         if (!save_document(m_view->document(), m_fonts, path, SaveOptions{embed}, &error,
-                           &m_images, &m_vectors)) {
+                           &m_images, &m_vectors, &warnings)) {
             show_alert(this, "The publication couldn't be saved.", error);
             return false;
         }
         m_doc_path = path;
         m_embed_assets = embed;
         m_view->mark_clean();
-        set_note("saved " + path + (embed ? " (assets embedded)" : ""));
+        if (warnings.empty()) {
+            set_note("saved " + path + (embed ? " (assets embedded)" : ""));
+        } else {
+            /* Saved, but not everything went in: say what, without stopping */
+            set_note("saved " + path + ", but " + warnings.front() +
+                     (warnings.size() > 1 ? " (and " + std::to_string(warnings.size() - 1) +
+                                                " more; see Image Assets)" : ""));
+        }
         return true;
     }
 
@@ -4246,9 +4254,11 @@ public:
     void document_setup() {
         const PageDoc &doc = m_view->document();
         ask_document_setup(this, doc.setup, doc.pages.size(),
-                           [this](const PageSetup &setup, SetupAdjust how) {
-            m_view->change_setup(setup, how);
+                           [this](const PageSetup &setup, SetupAdjust how,
+                                  const SetupAdjustOptions &opt) {
+            m_view->change_setup(setup, how, opt);
             set_note(how == SetupAdjust::Adjust ? "document setup changed; layout adjusted"
+                     : how == SetupAdjust::Automagical ? "document setup changed; layout adjusted automagically"
                      : how == SetupAdjust::Scale ? "document setup changed; layout scaled"
                      : "document setup changed");
         });

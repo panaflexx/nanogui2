@@ -684,7 +684,8 @@ void ask_new_document(Screen *screen, std::function<void(const NewDocument &)> d
 }
 
 void ask_document_setup(Screen *screen, const pagemade::PageSetup &current, size_t page_count,
-                        std::function<void(const pagemade::PageSetup &, pagemade::SetupAdjust)> done) {
+                        std::function<void(const pagemade::PageSetup &, pagemade::SetupAdjust,
+                                           const pagemade::SetupAdjustOptions &)> done) {
     auto st = std::make_shared<DocForm>();
     st->width = current.width;
     st->height = current.height;
@@ -711,29 +712,49 @@ void ask_document_setup(Screen *screen, const pagemade::PageSetup &current, size
     items->set_fixed_size(Vector2i(300, 0));
     Widget *row = form_row(form);
     form_label(row, "Existing items", 88);
-    auto *how = new Dropdown(row, {"Adjust layout", "Scale to the new page", "Leave in place"}, {},
+    auto *how = new Dropdown(row, {"Adjust layout", "Scale to the new page", "Leave in place",
+                                   "Automagical"}, {},
                              Dropdown::ComboBox, "Adjust layout");
     how->set_fixed_size(Vector2i(280, 28));
     how->set_tooltip("Adjust layout: items follow the margins and columns; text reflows and "
                      "pictures keep their proportions.\n"
                      "Scale: everything, type included, scales with the page.\n"
-                     "Leave in place: only the guides change.");
+                     "Leave in place: only the guides change.\n"
+                     "Automagical: for photo pages; rows and columns of pictures stay lined "
+                     "up, full-bleed pictures stay full bleed, and pictures are cropped "
+                     "again to fill their frames.");
     auto choice = std::make_shared<int>(0);
-    how->set_selected_callback([choice](int i) { *choice = i; });
+    Widget *grow = form_row(form);
+    form_label(grow, "", 88);
+    auto fixed = std::make_shared<bool>(true);
+    auto *gutters = new CheckBox(grow, "Keep gutter widths", [fixed](bool on) { *fixed = on; });
+    gutters->set_checked(true);
+    gutters->set_tooltip("On: the gaps between pictures and blocks stay as wide as they are.\n"
+                         "Off: they grow or shrink with the page.");
+    gutters->set_enabled(false);
+    how->set_selected_callback([choice, gutters](int i) {
+        *choice = i;
+        gutters->set_enabled(i == 3);
+    });
     Label *what = new Label(form,
                             "Adjust layout keeps blocks in their columns and on their margins. "
-                            "Scale keeps the look at a new size. Leave in place moves nothing.",
+                            "Scale keeps the look at a new size. Leave in place moves nothing. "
+                            "Automagical keeps a photo layout's edges, bleed and gutters, "
+                            "cropping pictures to fit.",
                             "sans", 14);
     what->set_fixed_size(Vector2i(500, 0));
     what->set_color(Color(110, 110, 110, 255));
 
     d->add_button("Cancel", {}, ModalDialog::Role::Cancel);
-    d->add_button("OK", [st, done, choice] {
+    d->add_button("OK", [st, done, choice, fixed] {
         using pagemade::SetupAdjust;
         const SetupAdjust a = *choice == 1 ? SetupAdjust::Scale
-                            : *choice == 2 ? SetupAdjust::Leave : SetupAdjust::Adjust;
+                            : *choice == 2 ? SetupAdjust::Leave
+                            : *choice == 3 ? SetupAdjust::Automagical : SetupAdjust::Adjust;
+        pagemade::SetupAdjustOptions opt;
+        opt.fixed_gutters = *fixed;
         if (done)
-            done(form_setup(*st), a);
+            done(form_setup(*st), a, opt);
     }, ModalDialog::Role::Default);
     d->open();
 }

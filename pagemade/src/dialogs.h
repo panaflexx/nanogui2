@@ -121,7 +121,8 @@ void ask_new_document(nanogui::Screen *screen, std::function<void(const NewDocum
  * `done` runs on OK with the new setup. */
 void ask_document_setup(nanogui::Screen *screen, const pagemade::PageSetup &current,
                         size_t page_count,
-                        std::function<void(const pagemade::PageSetup &, pagemade::SetupAdjust)> done);
+                        std::function<void(const pagemade::PageSetup &, pagemade::SetupAdjust,
+                                           const pagemade::SetupAdjustOptions &)> done);
 
 /* Master Options (and New Master, `creating`): name, prefix, based on (one
  * of `parents`: id and label; 0 is none), single page or spread (only when

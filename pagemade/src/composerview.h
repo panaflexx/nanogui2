@@ -497,7 +497,8 @@ public:
     /* ---- Document Setup and PDF settings ---------------------------- */
     /* New page size, margins, columns, facing or bleed, with the placed
      * items adjusted, scaled or left (setup_adjust.h). One undo step. */
-    void change_setup(const pagemade::PageSetup &setup, pagemade::SetupAdjust how);
+    void change_setup(const pagemade::PageSetup &setup, pagemade::SetupAdjust how,
+                      const pagemade::SetupAdjustOptions &opt = {});
     /* How the publication exports (kept in the file; not an undo step). */
     void set_pdf_settings(const pagemade::PdfSettings &settings);
     /* The page size or facing pages changed (Document Setup, or undoing
