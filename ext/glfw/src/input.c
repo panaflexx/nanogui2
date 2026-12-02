@@ -342,6 +342,29 @@ void _glfwInputScroll(_GLFWwindow* window, double xoffset, double yoffset)
         window->callbacks.scroll((GLFWwindow*) window, xoffset, yoffset);
 }
 
+// Notifies shared code of a touchpad pinch (nanogui2)
+//
+void _glfwInputPinch(_GLFWwindow* window, int phase, double scale, double rotation,
+                     double xpos, double ypos)
+{
+    assert(window != NULL);
+    assert(phase >= GLFW_GESTURE_BEGIN && phase <= GLFW_GESTURE_CANCEL);
+
+    if (window->callbacks.pinch)
+        window->callbacks.pinch((GLFWwindow*) window, phase, scale, rotation, xpos, ypos);
+}
+
+// Notifies shared code of a touchpad swipe (nanogui2)
+//
+void _glfwInputSwipe(_GLFWwindow* window, int phase, int fingers, double dx, double dy)
+{
+    assert(window != NULL);
+    assert(phase >= GLFW_GESTURE_BEGIN && phase <= GLFW_GESTURE_CANCEL);
+
+    if (window->callbacks.swipe)
+        window->callbacks.swipe((GLFWwindow*) window, phase, fingers, dx, dy);
+}
+
 // Notifies shared code of a mouse button click event
 //
 void _glfwInputMouseClick(_GLFWwindow* window, int button, int action, int mods)
@@ -1014,6 +1037,26 @@ GLFWAPI GLFWscrollfun glfwSetScrollCallback(GLFWwindow* handle,
 
     _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
     _GLFW_SWAP(GLFWscrollfun, window->callbacks.scroll, cbfun);
+    return cbfun;
+}
+
+GLFWAPI GLFWpinchfun glfwSetPinchCallback(GLFWwindow* handle, GLFWpinchfun cbfun)
+{
+    _GLFWwindow* window = (_GLFWwindow*) handle;
+    assert(window != NULL);
+
+    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
+    _GLFW_SWAP(GLFWpinchfun, window->callbacks.pinch, cbfun);
+    return cbfun;
+}
+
+GLFWAPI GLFWswipefun glfwSetSwipeCallback(GLFWwindow* handle, GLFWswipefun cbfun)
+{
+    _GLFWwindow* window = (_GLFWwindow*) handle;
+    assert(window != NULL);
+
+    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
+    _GLFW_SWAP(GLFWswipefun, window->callbacks.swipe, cbfun);
     return cbfun;
 }
 

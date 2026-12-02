@@ -30,6 +30,7 @@
 #if defined(_GLFW_X11)
 
 #include <X11/cursorfont.h>
+#include <math.h>
 #include <X11/Xmd.h>
 
 #include <poll.h>
@@ -241,6 +242,9 @@ static Bool isSelPropNewValueNotify(Display* display, XEvent* event, XPointer po
 
 // Translates an X event modifier state mask
 //
+// nanogui2: XI2 pointer input (defined with processEvent)
+static void selectPointerEventsX11(_GLFWwindow* window);
+
 static int translateState(int state)
 {
     int mods = 0;
@@ -654,6 +658,8 @@ static GLFWbool createNativeWindow(_GLFWwindow* window,
                  window->x11.handle,
                  _glfw.x11.context,
                  (XPointer) window);
+
+    selectPointerEventsX11(window);
 
     if (!wndconfig->decorated)
         _glfwSetWindowDecoratedX11(window, GLFW_FALSE);
@@ -1392,6 +1398,284 @@ static void releaseMonitor(_GLFWwindow* window)
 
 // Process the specified X event
 //
+// nanogui2: XInput 2 pointer input on our windows.
+//
+// Motion arrives as XI_Motion, carrying the smooth-scroll valuators, which
+// become fractional scroll offsets. Buttons arrive as XI_ButtonPress and
+// XI_ButtonRelease, so the wheel buttons the server emulates from those
+// valuators (flagged XIPointerEmulated) can be dropped while a real wheel
+// on a device without valuators still scrolls. Selecting these replaces the
+// core events for the window, except while GLFW holds a core pointer grab:
+// then the core handlers in processEvent still run. Touchpad pinch and
+// swipe (XInput 2.4) have no core form.
+//
+static void selectPointerEventsX11(_GLFWwindow* window)
+{
+    if (!_glfw.x11.xi.pointerEvents)
+        return;
+
+    unsigned char mask[XIMaskLen(XI_LASTEVENT)] = { 0 };
+    XIEventMask em = { XIAllMasterDevices, sizeof(mask), mask };
+    XISetMask(mask, XI_Motion);
+    XISetMask(mask, XI_ButtonPress);
+    XISetMask(mask, XI_ButtonRelease);
+    XISetMask(mask, XI_DeviceChanged);
+#if defined(XI_GesturePinchBegin)
+    if (_glfw.x11.xi.major > 2 || _glfw.x11.xi.minor >= 4)
+    {
+        XISetMask(mask, XI_GesturePinchBegin);
+        XISetMask(mask, XI_GesturePinchUpdate);
+        XISetMask(mask, XI_GesturePinchEnd);
+        XISetMask(mask, XI_GestureSwipeBegin);
+        XISetMask(mask, XI_GestureSwipeUpdate);
+        XISetMask(mask, XI_GestureSwipeEnd);
+    }
+#endif
+    XISelectEvents(_glfw.x11.display, window->x11.handle, &em, 1);
+}
+
+// The scroll valuators start again from a new baseline (another device, or
+// the pointer came back after values changed elsewhere)
+//
+static void resetScrollValuatorsX11(void)
+{
+    for (int i = 0;  i < _glfw.x11.xi.scrollCount;  i++)
+        _glfw.x11.xi.scroll[i].valid = GLFW_FALSE;
+}
+
+static _GLFWscrollvaluatorX11* findScrollValuatorX11(int deviceid, int number)
+{
+    for (int i = 0;  i < _glfw.x11.xi.scrollCount;  i++)
+    {
+        _GLFWscrollvaluatorX11* v = _glfw.x11.xi.scroll + i;
+        if (v->deviceid == deviceid && v->number == number)
+            return v;
+    }
+    return NULL;
+}
+
+// The pointer moved to (x, y) in the window: what the core MotionNotify
+// handler does
+//
+static void inputCursorMotionX11(_GLFWwindow* window, int x, int y)
+{
+    if (x != window->x11.warpCursorPosX ||
+        y != window->x11.warpCursorPosY)
+    {
+        // The cursor was moved by something other than GLFW
+
+        if (window->cursorMode == GLFW_CURSOR_DISABLED)
+        {
+            if (_glfw.x11.disabledCursorWindow != window)
+                return;
+            if (window->rawMouseMotion)
+                return;
+
+            const int dx = x - window->x11.lastCursorPosX;
+            const int dy = y - window->x11.lastCursorPosY;
+
+            _glfwInputCursorPos(window,
+                                window->virtualCursorPosX + dx,
+                                window->virtualCursorPosY + dy);
+        }
+        else
+            _glfwInputCursorPos(window, x, y);
+    }
+
+    window->x11.lastCursorPosX = x;
+    window->x11.lastCursorPosY = y;
+}
+
+static _GLFWwindow* windowForX11(Window handle)
+{
+    _GLFWwindow* window = NULL;
+    if (XFindContext(_glfw.x11.display,
+                     handle,
+                     _glfw.x11.context,
+                     (XPointer*) &window) != 0)
+    {
+        return NULL;
+    }
+    return window;
+}
+
+static void handleXIMotion(const XIDeviceEvent* e)
+{
+    _GLFWwindow* window = windowForX11(e->event);
+    if (!window)
+        return;
+
+    /* Smooth scrolling: each scroll valuator accumulates; the change since
+     * the last event, in wheel steps, is the offset. The source device's
+     * valuators are the master's (it copies the current slave's classes). */
+    double sx = 0.0, sy = 0.0;
+    const double* value = e->valuators.values;
+    for (int i = 0;  i < e->valuators.mask_len * 8;  i++)
+    {
+        if (!XIMaskIsSet(e->valuators.mask, i))
+            continue;
+
+        const double v = *value++;
+        _GLFWscrollvaluatorX11* s = findScrollValuatorX11(e->sourceid, i);
+        if (!s)
+            s = findScrollValuatorX11(e->deviceid, i);
+        if (!s)
+            continue;
+
+        if (s->valid)
+        {
+            const double steps = (v - s->last) / s->increment;
+            if (s->vertical)
+                sy += steps;
+            else
+                sx += steps;
+        }
+        s->last = v;
+        s->valid = GLFW_TRUE;
+    }
+
+    const int x = (int) floor(e->event_x);
+    const int y = (int) floor(e->event_y);
+    if (x != window->x11.lastCursorPosX || y != window->x11.lastCursorPosY)
+        inputCursorMotionX11(window, x, y);
+
+    // Positive valuator motion scrolls down / right; GLFW's offsets are up / left
+    if (sx != 0.0 || sy != 0.0)
+        _glfwInputScroll(window, -sx, -sy);
+}
+
+static void handleXIButton(const XIDeviceEvent* e, int action)
+{
+    _GLFWwindow* window = windowForX11(e->event);
+    if (!window)
+        return;
+
+    const int mods = translateState(e->mods.effective);
+    const int button = e->detail;
+
+    if (button >= Button4 && button <= Button7)
+    {
+        // Emulated from the scroll valuators, which handleXIMotion read
+        if (action != GLFW_PRESS || (e->flags & XIPointerEmulated))
+            return;
+
+        if (button == Button4)
+            _glfwInputScroll(window, 0.0, 1.0);
+        else if (button == Button5)
+            _glfwInputScroll(window, 0.0, -1.0);
+        else if (button == Button6)
+            _glfwInputScroll(window, 1.0, 0.0);
+        else
+            _glfwInputScroll(window, -1.0, 0.0);
+        return;
+    }
+
+    if (button == Button1)
+        _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_LEFT, action, mods);
+    else if (button == Button2)
+        _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_MIDDLE, action, mods);
+    else if (button == Button3)
+        _glfwInputMouseClick(window, GLFW_MOUSE_BUTTON_RIGHT, action, mods);
+    else if (button > Button7)
+    {
+        // Additional buttons after 7 are treated as regular buttons
+        // We subtract 4 to fill the gap left by scroll input above
+        _glfwInputMouseClick(window, button - Button1 - 4, action, mods);
+    }
+}
+
+#if defined(XI_GesturePinchBegin)
+static void handleXIPinch(const XIGesturePinchEvent* e)
+{
+    _GLFWwindow* window = windowForX11(e->event);
+    if (!window)
+        return;
+
+    int phase = GLFW_GESTURE_UPDATE;
+    if (e->evtype == XI_GesturePinchBegin)
+    {
+        phase = GLFW_GESTURE_BEGIN;
+        _glfw.x11.xi.pinchScale = 1.0;
+    }
+    else if (e->evtype == XI_GesturePinchEnd)
+    {
+        phase = (e->flags & XIGesturePinchEventCancelled) ? GLFW_GESTURE_CANCEL
+                                                          : GLFW_GESTURE_END;
+    }
+
+    // The event's scale is since the begin; the callback's since the last
+    const double scale = e->scale > 0.0 ? e->scale : 1.0;
+    const double factor = _glfw.x11.xi.pinchScale > 0.0 ? scale / _glfw.x11.xi.pinchScale : 1.0;
+    _glfw.x11.xi.pinchScale = scale;
+
+    _glfwInputPinch(window, phase,
+                    phase == GLFW_GESTURE_BEGIN ? 1.0 : factor,
+                    e->delta_angle,
+                    e->event_x, e->event_y);
+}
+
+static void handleXISwipe(const XIGestureSwipeEvent* e)
+{
+    _GLFWwindow* window = windowForX11(e->event);
+    if (!window)
+        return;
+
+    int phase = GLFW_GESTURE_UPDATE;
+    if (e->evtype == XI_GestureSwipeBegin)
+        phase = GLFW_GESTURE_BEGIN;
+    else if (e->evtype == XI_GestureSwipeEnd)
+    {
+        phase = (e->flags & XIGestureSwipeEventCancelled) ? GLFW_GESTURE_CANCEL
+                                                          : GLFW_GESTURE_END;
+    }
+
+    _glfwInputSwipe(window, phase, e->detail, e->delta_x, e->delta_y);
+}
+#endif
+
+// An XInput 2 event; true when it was one of ours
+//
+static GLFWbool handleXIEvent(XGenericEventCookie* cookie)
+{
+    switch (cookie->evtype)
+    {
+        case XI_Motion:
+            handleXIMotion(cookie->data);
+            return GLFW_TRUE;
+        case XI_ButtonPress:
+            handleXIButton(cookie->data, GLFW_PRESS);
+            return GLFW_TRUE;
+        case XI_ButtonRelease:
+            handleXIButton(cookie->data, GLFW_RELEASE);
+            return GLFW_TRUE;
+        case XI_DeviceChanged:
+        {
+            const XIDeviceChangedEvent* e = cookie->data;
+            if (e->reason == XIDeviceChange)
+                _glfwUpdateScrollValuatorsX11();
+            else
+                resetScrollValuatorsX11();      // another device drives the pointer
+            return GLFW_TRUE;
+        }
+        case XI_HierarchyChanged:
+            _glfwUpdateScrollValuatorsX11();
+            return GLFW_TRUE;
+#if defined(XI_GesturePinchBegin)
+        case XI_GesturePinchBegin:
+        case XI_GesturePinchUpdate:
+        case XI_GesturePinchEnd:
+            handleXIPinch(cookie->data);
+            return GLFW_TRUE;
+        case XI_GestureSwipeBegin:
+        case XI_GestureSwipeUpdate:
+        case XI_GestureSwipeEnd:
+            handleXISwipe(cookie->data);
+            return GLFW_TRUE;
+#endif
+    }
+    return GLFW_FALSE;
+}
+
 static void processEvent(XEvent *event)
 {
     int keycode = 0;
@@ -1433,10 +1717,16 @@ static void processEvent(XEvent *event)
         {
             _GLFWwindow* window = _glfw.x11.disabledCursorWindow;
 
-            if (window &&
+            if (event->xcookie.extension == _glfw.x11.xi.majorOpcode &&
+                XGetEventData(_glfw.x11.display, &event->xcookie) &&
+                handleXIEvent(&event->xcookie))
+            {
+                // nanogui2: XI2 pointer input on our windows
+            }
+            else if (window &&
                 window->rawMouseMotion &&
                 event->xcookie.extension == _glfw.x11.xi.majorOpcode &&
-                XGetEventData(_glfw.x11.display, &event->xcookie) &&
+                event->xcookie.data &&
                 event->xcookie.evtype == XI_RawMotion)
             {
                 XIRawEvent* re = event->xcookie.data;
@@ -1695,6 +1985,9 @@ static void processEvent(XEvent *event)
 
         case EnterNotify:
         {
+            // nanogui2: scroll valuators moved on while the pointer was away
+            resetScrollValuatorsX11();
+
             // XEnterWindowEvent is XCrossingEvent
             const int x = event->xcrossing.x;
             const int y = event->xcrossing.y;
@@ -1720,34 +2013,8 @@ static void processEvent(XEvent *event)
 
         case MotionNotify:
         {
-            const int x = event->xmotion.x;
-            const int y = event->xmotion.y;
-
-            if (x != window->x11.warpCursorPosX ||
-                y != window->x11.warpCursorPosY)
-            {
-                // The cursor was moved by something other than GLFW
-
-                if (window->cursorMode == GLFW_CURSOR_DISABLED)
-                {
-                    if (_glfw.x11.disabledCursorWindow != window)
-                        return;
-                    if (window->rawMouseMotion)
-                        return;
-
-                    const int dx = x - window->x11.lastCursorPosX;
-                    const int dy = y - window->x11.lastCursorPosY;
-
-                    _glfwInputCursorPos(window,
-                                        window->virtualCursorPosX + dx,
-                                        window->virtualCursorPosY + dy);
-                }
-                else
-                    _glfwInputCursorPos(window, x, y);
-            }
-
-            window->x11.lastCursorPosX = x;
-            window->x11.lastCursorPosY = y;
+            // nanogui2: shared with XI_Motion (handleXIMotion)
+            inputCursorMotionX11(window, event->xmotion.x, event->xmotion.y);
             return;
         }
 

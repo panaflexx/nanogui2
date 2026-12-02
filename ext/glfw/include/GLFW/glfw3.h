@@ -1870,6 +1870,59 @@ typedef void (* GLFWcursorenterfun)(GLFWwindow* window, int entered);
  */
 typedef void (* GLFWscrollfun)(GLFWwindow* window, double xoffset, double yoffset);
 
+/*! @brief Gesture phases.
+ *
+ *  nanogui2 addition (not in upstream GLFW). A touchpad gesture begins,
+ *  updates any number of times, then ends (fingers lifted) or is
+ *  cancelled (it turned into something else, or the window lost it).
+ *
+ *  @ingroup input
+ */
+#define GLFW_GESTURE_BEGIN  1
+#define GLFW_GESTURE_UPDATE 2
+#define GLFW_GESTURE_END    3
+#define GLFW_GESTURE_CANCEL 4
+
+/*! @brief The function pointer type for touchpad pinch callbacks.
+ *
+ *  nanogui2 addition (not in upstream GLFW).
+ *
+ *  @param[in] window The window that received the event.
+ *  @param[in] phase `GLFW_GESTURE_BEGIN`, `_UPDATE`, `_END` or `_CANCEL`.
+ *  @param[in] scale The change in the fingers' spread since the previous
+ *  event of this gesture, as a factor (1.02 is 2% further apart; 1 at the
+ *  begin).
+ *  @param[in] rotation The change in angle since the previous event, in
+ *  degrees, clockwise.
+ *  @param[in] xpos The pointer's x position, in screen coordinates, relative
+ *  to the left edge of the content area.
+ *  @param[in] ypos The pointer's y position, relative to the top edge.
+ *
+ *  @sa @ref glfwSetPinchCallback
+ *
+ *  @ingroup input
+ */
+typedef void (* GLFWpinchfun)(GLFWwindow* window, int phase, double scale, double rotation,
+                              double xpos, double ypos);
+
+/*! @brief The function pointer type for touchpad swipe callbacks.
+ *
+ *  nanogui2 addition (not in upstream GLFW).
+ *
+ *  @param[in] window The window that received the event.
+ *  @param[in] phase `GLFW_GESTURE_BEGIN`, `_UPDATE`, `_END` or `_CANCEL`.
+ *  @param[in] fingers How many fingers swipe (three or more; two fingers
+ *  scroll instead).
+ *  @param[in] dx The movement since the previous event, in screen
+ *  coordinates.
+ *  @param[in] dy The same, downward.
+ *
+ *  @sa @ref glfwSetSwipeCallback
+ *
+ *  @ingroup input
+ */
+typedef void (* GLFWswipefun)(GLFWwindow* window, int phase, int fingers, double dx, double dy);
+
 /*! @brief The function pointer type for keyboard key callbacks.
  *
  *  This is the function pointer type for keyboard key callbacks.  A keyboard
@@ -5415,6 +5468,44 @@ GLFWAPI GLFWcursorenterfun glfwSetCursorEnterCallback(GLFWwindow* window, GLFWcu
  *  @ingroup input
  */
 GLFWAPI GLFWscrollfun glfwSetScrollCallback(GLFWwindow* window, GLFWscrollfun callback);
+
+/*! @brief Sets the touchpad pinch callback.
+ *
+ *  nanogui2 addition (not in upstream GLFW). Called through a two-finger
+ *  pinch on a touchpad.
+ *
+ *  X11 only for now, through XInput 2.4 gesture events (Xorg 21.1 and
+ *  Xwayland 22.1 or newer). Other platforms never call it.
+ *
+ *  @param[in] window The window whose callback to set.
+ *  @param[in] callback The new callback, or `NULL` to remove it.
+ *  @return The previously set callback, or `NULL`.
+ *
+ *  @errors Possible errors include @ref GLFW_NOT_INITIALIZED.
+ *
+ *  @thread_safety This function must only be called from the main thread.
+ *
+ *  @ingroup input
+ */
+GLFWAPI GLFWpinchfun glfwSetPinchCallback(GLFWwindow* window, GLFWpinchfun callback);
+
+/*! @brief Sets the touchpad swipe callback.
+ *
+ *  nanogui2 addition (not in upstream GLFW). Called through a swipe of
+ *  three or more fingers on a touchpad. X11 only for now, as @ref
+ *  glfwSetPinchCallback.
+ *
+ *  @param[in] window The window whose callback to set.
+ *  @param[in] callback The new callback, or `NULL` to remove it.
+ *  @return The previously set callback, or `NULL`.
+ *
+ *  @errors Possible errors include @ref GLFW_NOT_INITIALIZED.
+ *
+ *  @thread_safety This function must only be called from the main thread.
+ *
+ *  @ingroup input
+ */
+GLFWAPI GLFWswipefun glfwSetSwipeCallback(GLFWwindow* window, GLFWswipefun callback);
 
 /*! @brief Sets the path drop callback.
  *

@@ -85,6 +85,9 @@
 
 NAMESPACE_BEGIN(nanogui)
 
+/* Window coordinates to logical pixels (defined with the cursor callback) */
+static Vector2i logical_cursor(double x, double y, float pixel_ratio);
+
 std::map<GLFWwindow*, Screen*> __nanogui_screens;
 
 #if defined(NANOGUI_GLAD)
@@ -437,6 +440,27 @@ Screen::Screen(const Vector2i& size, const std::string& caption, bool resizable,
             if (!s->m_process_events || input_blocked())
                 return;
             s->scroll_callback_event(x, y);
+        }
+    );
+
+    /* Touchpad pinch on X11 (XInput 2.4, a nanogui2 GLFW addition): the
+     * zoom path Wayland's and macOS's pinch use. GLFW gives the spread's
+     * ratio since the last event; zoom_event takes a change (macOS's
+     * magnification, 0 = none) that ZoomScrollPanel applies as
+     * 1 + 5 * change, so (ratio - 1) / 5 zooms with the fingers. */
+    glfwSetPinchCallback(m_glfw_window,
+        [](GLFWwindow* w, int phase, double scale, double, double x, double y) {
+            auto it = __nanogui_screens.find(w);
+            if (it == __nanogui_screens.end())
+                return;
+            Screen* s = it->second;
+            if (!s->m_process_events || input_blocked())
+                return;
+            if (phase != GLFW_GESTURE_UPDATE || !(scale > 0.0) || !std::isfinite(scale) ||
+                std::fabs(scale - 1.0) < 1e-6)
+                return;
+            s->zoom_callback_event((std::clamp(scale, 0.5, 2.0) - 1.0) / 5.0,
+                                   logical_cursor(x, y, s->m_pixel_ratio));
         }
     );
 
@@ -852,8 +876,11 @@ void Screen::set_visible(bool visible) {
                 struct wl_surface* srf = glfwGetWaylandWindow(m_glfw_window);
                 if (dpy && srf) {
                     enable_wayland_pinch_zoom(dpy, srf);
+                    /* zoom_event takes a change (macOS's magnification, 0 =
+                     * none) that ZoomScrollPanel applies as 1 + 5 * change;
+                     * Wayland reports the spread's ratio */
                     set_wayland_zoom_callback([this](double factor, int x, int y) {
-                        this->zoom_callback_event(factor, Vector2i(x, y));
+                        this->zoom_callback_event((factor - 1.0) / 5.0, Vector2i(x, y));
                     });
                 }
             }
