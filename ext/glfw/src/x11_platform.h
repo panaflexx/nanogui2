@@ -371,8 +371,25 @@ typedef Bool (* PFN_XF86VidModeGetGammaRampSize)(Display*,int,int*);
 
 typedef Status (* PFN_XIQueryVersion)(Display*,int*,int*);
 typedef int (* PFN_XISelectEvents)(Display*,Window,XIEventMask*,int);
+typedef XIDeviceInfo* (* PFN_XIQueryDevice)(Display*,int,int*);
+typedef void (* PFN_XIFreeDeviceInfo)(XIDeviceInfo*);
 #define XIQueryVersion _glfw.x11.xi.QueryVersion
 #define XISelectEvents _glfw.x11.xi.SelectEvents
+#define XIQueryDevice _glfw.x11.xi.QueryDevice
+#define XIFreeDeviceInfo _glfw.x11.xi.FreeDeviceInfo
+
+// nanogui2: one smooth-scroll valuator of a pointer device (XInput 2.1)
+typedef struct _GLFWscrollvaluatorX11
+{
+    int         deviceid;
+    int         number;     // the valuator
+    int         vertical;   // else horizontal
+    double      increment;  // valuator units per wheel step
+    double      last;       // the last value seen (they accumulate)
+    GLFWbool    valid;      // `last` is a baseline
+} _GLFWscrollvaluatorX11;
+
+#define _GLFW_X11_MAX_SCROLL_VALUATORS 32
 
 typedef Bool (* PFN_XRenderQueryExtension)(Display*,int*,int*);
 typedef Status (* PFN_XRenderQueryVersion)(Display*dpy,int*,int*);
@@ -870,6 +887,15 @@ typedef struct _GLFWlibraryX11
         int         minor;
         PFN_XIQueryVersion QueryVersion;
         PFN_XISelectEvents SelectEvents;
+        PFN_XIQueryDevice QueryDevice;
+        PFN_XIFreeDeviceInfo FreeDeviceInfo;
+        // nanogui2: XI2 pointer input on our windows (smooth scrolling,
+        // emulated wheel buttons dropped, touchpad gestures)
+        GLFWbool    pointerEvents;
+        _GLFWscrollvaluatorX11 scroll[_GLFW_X11_MAX_SCROLL_VALUATORS];
+        int         scrollCount;
+        double      pinchScale;     // the gesture's scale at the last event
+        double      pinchAngle;     // and its angle, degrees
     } xi;
 
     struct {
@@ -997,6 +1023,7 @@ GLFWbool _glfwGetGammaRampX11(_GLFWmonitor* monitor, GLFWgammaramp* ramp);
 void _glfwSetGammaRampX11(_GLFWmonitor* monitor, const GLFWgammaramp* ramp);
 
 void _glfwPollMonitorsX11(void);
+void _glfwUpdateScrollValuatorsX11(void);
 void _glfwSetVideoModeX11(_GLFWmonitor* monitor, const GLFWvidmode* desired);
 void _glfwRestoreVideoModeX11(_GLFWmonitor* monitor);
 

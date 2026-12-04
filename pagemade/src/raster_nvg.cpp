@@ -14,6 +14,15 @@ namespace pagemade {
 
 #if defined(NANOGUI_USE_OPENGL) || defined(NANOGUI_USE_GLES)
 
+#if defined(NANOGUI_USE_GLES) && NANOGUI_GLES_VERSION == 2
+#  ifndef GL_RGBA8
+#    define GL_RGBA8 GL_RGBA8_OES
+#  endif
+#  ifndef GL_DEPTH24_STENCIL8
+#    define GL_DEPTH24_STENCIL8 GL_DEPTH24_STENCIL8_OES
+#  endif
+#endif
+
 namespace {
 
 /* A framebuffer the size of one tile: RGBA color and the stencil NanoVG

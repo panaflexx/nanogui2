@@ -639,6 +639,10 @@ static GLFWbool initExtensions(void)
             _glfwPlatformGetModuleSymbol(_glfw.x11.xi.handle, "XIQueryVersion");
         _glfw.x11.xi.SelectEvents = (PFN_XISelectEvents)
             _glfwPlatformGetModuleSymbol(_glfw.x11.xi.handle, "XISelectEvents");
+        _glfw.x11.xi.QueryDevice = (PFN_XIQueryDevice)
+            _glfwPlatformGetModuleSymbol(_glfw.x11.xi.handle, "XIQueryDevice");
+        _glfw.x11.xi.FreeDeviceInfo = (PFN_XIFreeDeviceInfo)
+            _glfwPlatformGetModuleSymbol(_glfw.x11.xi.handle, "XIFreeDeviceInfo");
 
         if (XQueryExtension(_glfw.x11.display,
                             "XInputExtension",
@@ -646,14 +650,31 @@ static GLFWbool initExtensions(void)
                             &_glfw.x11.xi.eventBase,
                             &_glfw.x11.xi.errorBase))
         {
+            // nanogui2: ask for 2.4 (smooth scrolling is 2.1, touchpad
+            // gestures 2.4); the server answers with what it has
+#if defined(XI_GesturePinchBegin)
             _glfw.x11.xi.major = 2;
-            _glfw.x11.xi.minor = 0;
+            _glfw.x11.xi.minor = 4;
+#else
+            _glfw.x11.xi.major = 2;
+            _glfw.x11.xi.minor = 2;
+#endif
 
             if (XIQueryVersion(_glfw.x11.display,
                                &_glfw.x11.xi.major,
                                &_glfw.x11.xi.minor) == Success)
             {
                 _glfw.x11.xi.available = GLFW_TRUE;
+
+                // nanogui2: XI2 pointer events on our windows (motion with
+                // smooth-scroll valuators, buttons) need 2.1; the device
+                // list follows devices coming and going
+                if (_glfw.x11.xi.QueryDevice && _glfw.x11.xi.FreeDeviceInfo &&
+                    (_glfw.x11.xi.major > 2 || _glfw.x11.xi.minor >= 1) &&
+                    !getenv("GLFW_X11_NO_XI_POINTER"))
+                {
+                    _glfw.x11.xi.pointerEvents = GLFW_TRUE;
+                }
             }
         }
     }
@@ -1087,6 +1108,48 @@ static int errorHandler(Display *display, XErrorEvent* event)
     return 0;
 }
 
+
+// nanogui2: the smooth-scroll valuators of every pointer device, so XI2
+// motion events can be turned into fractional scroll offsets. Values
+// accumulate per device; the first one after a change is only a baseline.
+//
+void _glfwUpdateScrollValuatorsX11(void)
+{
+    _glfw.x11.xi.scrollCount = 0;
+    if (!_glfw.x11.xi.pointerEvents)
+        return;
+
+    int count = 0;
+    XIDeviceInfo* devices = XIQueryDevice(_glfw.x11.display, XIAllDevices, &count);
+    if (!devices)
+        return;
+
+    for (int i = 0;  i < count;  i++)
+    {
+        const XIDeviceInfo* device = devices + i;
+        if (device->use != XISlavePointer && device->use != XIMasterPointer)
+            continue;
+
+        for (int j = 0;  j < device->num_classes;  j++)
+        {
+            if (device->classes[j]->type != XIScrollClass)
+                continue;
+            if (_glfw.x11.xi.scrollCount == _GLFW_X11_MAX_SCROLL_VALUATORS)
+                break;
+
+            const XIScrollClassInfo* scroll = (const XIScrollClassInfo*) device->classes[j];
+            _GLFWscrollvaluatorX11* v = _glfw.x11.xi.scroll + _glfw.x11.xi.scrollCount++;
+            v->deviceid = device->deviceid;
+            v->number = scroll->number;
+            v->vertical = scroll->scroll_type == XIScrollTypeVertical;
+            v->increment = scroll->increment != 0.0 ? scroll->increment : 1.0;
+            v->last = 0.0;
+            v->valid = GLFW_FALSE;
+        }
+    }
+
+    XIFreeDeviceInfo(devices);
+}
 
 //////////////////////////////////////////////////////////////////////////
 //////                       GLFW internal API                      //////
@@ -1549,6 +1612,16 @@ int _glfwInitX11(void)
     }
 
     _glfwPollMonitorsX11();
+
+    // nanogui2: the scroll valuators, kept current as devices come and go
+    if (_glfw.x11.xi.pointerEvents)
+    {
+        unsigned char mask[XIMaskLen(XI_HierarchyChanged)] = { 0 };
+        XIEventMask em = { XIAllDevices, sizeof(mask), mask };
+        XISetMask(mask, XI_HierarchyChanged);
+        XISelectEvents(_glfw.x11.display, _glfw.x11.root, &em, 1);
+        _glfwUpdateScrollValuatorsX11();
+    }
     return GLFW_TRUE;
 }
 

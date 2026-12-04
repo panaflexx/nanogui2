@@ -428,7 +428,11 @@ public:
     virtual void drag_finished(DropAction /* action */) { }
     ///@}
 
-    /// Handle a pinch-to-zoom gesture (default: propagate to children)
+    /// Handle a pinch-to-zoom gesture (default: propagate to children).
+    /// \p magnification is the change since the last event, as macOS reports
+    /// it: 0 is none, positive zooms in, negative out (ZoomScrollPanel scales
+    /// by 1 + 5 * magnification). Platforms that report a ratio pass
+    /// (ratio - 1) / 5.
     virtual bool zoom_event(double magnification, const Vector2i& pos);
 
     /// Handle a focus change event (default implementation: record the focus status, but do nothing)
