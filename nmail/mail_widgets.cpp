@@ -372,8 +372,11 @@ bool EmailListView::mouse_button_event(const Vector2i &p, int button,
         request_focus();
         int idx = idx_at(p.y());
         if (idx < 0 || idx >= (int)m_emails.size()) return true;
-        m_selected = idx;
-        if (m_on_select) m_on_select(idx, m_emails[idx]);
+        /* A row of a multiple selection keeps it: the menu acts on all */
+        if (!(m_marked.size() > 1 && is_marked(idx))) {
+            select_one(idx);
+            notify_selection();
+        }
         if (on_context_menu)
             on_context_menu(absolute_position() + (p - m_pos));
         if (screen()) screen()->redraw();
@@ -395,8 +398,27 @@ bool EmailListView::mouse_button_event(const Vector2i &p, int button,
         // Row hit-test
         int idx = idx_at(p.y());
         if (idx >= 0 && idx < (int)m_emails.size()) {
-            m_selected = idx;
-            if (m_on_select) m_on_select(idx, m_emails[idx]);
+            if ((mods & GLFW_MOD_SHIFT) && m_anchor >= 0 && m_anchor < (int)m_emails.size()) {
+                select_range(m_anchor, idx);
+            } else if (mods & SYSTEM_COMMAND_MOD) {
+                /* Toggle the row; the anchor moves to it */
+                const uint32_t uid = m_emails[idx].uid;
+                m_anchor = idx;
+                if (m_marked.count(uid) && m_marked.size() > 1) {
+                    m_marked.erase(uid);
+                    if (m_selected == idx) {
+                        m_selected = -1;
+                        for (int i = 0; i < (int)m_emails.size(); ++i)
+                            if (is_marked(i)) { m_selected = i; break; }
+                    }
+                } else {
+                    m_marked.insert(uid);
+                    m_selected = idx;
+                }
+            } else {
+                select_one(idx);
+            }
+            notify_selection();
             screen()->redraw();
             return true;
         }
@@ -421,6 +443,9 @@ bool EmailListView::mouse_drag_event(const Vector2i &p, const Vector2i &,
 }
 
 bool EmailListView::scroll_event(const Vector2i &, const Vector2f &rel) {
+    /* Wheel down with the bottom already showing: the user wants more */
+    if (rel.y() < 0.0f && m_scroll >= max_scroll() - 2.0f)
+        ask_older();
     m_vel = std::clamp(m_vel - rel.y() * row_h() * 4.0f, -3500.0f, 3500.0f);
     screen()->redraw();
     notify_viewport();
@@ -429,23 +454,33 @@ bool EmailListView::scroll_event(const Vector2i &, const Vector2f &rel) {
 
 bool EmailListView::keyboard_event(int key, int scancode,
                                    int action, int modifiers) {
-    (void)scancode; (void)modifiers;
+    (void)scancode;
     if (action != GLFW_PRESS && action != GLFW_REPEAT) return false;
     const int n = (int)m_emails.size();
     if (n == 0) return false;
 
+    if (key == GLFW_KEY_A && (modifiers & SYSTEM_COMMAND_MOD)) {
+        select_all();
+        return true;
+    }
     if (key == GLFW_KEY_DOWN || key == GLFW_KEY_UP) {
         int next = m_selected + (key == GLFW_KEY_DOWN ? 1 : -1);
         next = std::clamp(next, 0, n - 1);
-        if (next != m_selected) {
-            m_selected = next;
+        const bool extend = (modifiers & GLFW_MOD_SHIFT) && m_anchor >= 0 && m_anchor < n;
+        if (next != m_selected || (!extend && m_marked.size() > 1)) {
+            if (extend)
+                select_range(m_anchor, next);
+            else
+                select_one(next);
             scroll_to_show(m_selected);
-            if (m_on_select) m_on_select(m_selected, m_emails[m_selected]);
+            notify_selection();
             screen()->redraw();
         }
         notify_viewport();
         return true;
     }
+    if (key == GLFW_KEY_PAGE_DOWN && m_scroll >= max_scroll() - 2.0f)
+        ask_older();
     if (key == GLFW_KEY_PAGE_DOWN || key == GLFW_KEY_PAGE_UP) {
         float page = (float)m_size.y();
         m_vel = (key == GLFW_KEY_PAGE_DOWN ? 1.0f : -1.0f) * page * 6.0f;
@@ -462,8 +497,11 @@ bool EmailListView::keyboard_event(int key, int scancode,
         screen()->redraw(); notify_viewport(); return true;
     }
     if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
-        if (m_selected >= 0 && m_selected < n)
-            if (m_on_select) m_on_select(m_selected, m_emails[m_selected]);
+        if (m_selected >= 0 && m_selected < n) {
+            select_one(m_selected);          // Enter opens just this one
+            notify_selection();
+            screen()->redraw();
+        }
         return true;
     }
     return false;
@@ -525,13 +563,21 @@ void EmailListView::draw(NVGcontext *ctx) {
         screen()->redraw();   // keep the spinner animating
     }
 
-    // Notify when the bottom is reached (drives "load older" paging).
-    // Skip while a page is already in flight, and never treat an empty
-    // list as "at the bottom" — that used to queue FetchOlder for the
-    // *previous* folder during a switch.
-    if (m_on_hit_bottom && !m_loading_more &&
-        m_scroll >= max_scroll() - 2.0f)
-        m_on_hit_bottom();
+    // Arriving at the bottom of a list that scrolls asks for older mail,
+    // once per arrival. A list that fits (a few unread messages, say)
+    // never asks on its own -- it used to ask every frame, so each delete
+    // paged through the folder again; a wheel-down there asks instead.
+    // Never with an empty list: that queued FetchOlder for the previous
+    // folder during a switch.
+    {
+        const bool at = max_scroll() > 0.0f && m_scroll >= max_scroll() - 2.0f;
+        if (!at)
+            m_at_bottom = false;
+        else if (!m_at_bottom && !m_loading_more) {
+            m_at_bottom = true;
+            if (m_on_hit_bottom) m_on_hit_bottom();
+        }
+    }
 
     draw_scrollbar(ctx);  // drawn on top, no clip
 }
@@ -548,20 +594,39 @@ void EmailListView::update_preview(uint32_t uid, const std::string &preview) {
 }
 
 void EmailListView::set_emails(std::vector<EmailData> emails, bool keep_place) {
-    uint32_t keep_uid = 0;
+    uint32_t keep_uid = 0, anchor_uid = 0;
     float scroll = m_scroll;
     if (keep_place && m_selected >= 0 && m_selected < (int)m_emails.size())
         keep_uid = m_emails[m_selected].uid;
+    if (keep_place && m_anchor >= 0 && m_anchor < (int)m_emails.size())
+        anchor_uid = m_emails[m_anchor].uid;
     m_emails   = std::move(emails);
     m_hovered  = -1;
     m_vel      = 0.0f;
     m_selected = -1;
+    m_anchor   = -1;
     if (!keep_place) {
         m_scroll = 0.0f;
+        m_marked.clear();
+        m_at_bottom = false;
     } else {
+        /* The selected rows still listed stay selected */
+        std::unordered_set<uint32_t> still;
+        for (const EmailData &e : m_emails)
+            if (m_marked.count(e.uid)) still.insert(e.uid);
+        m_marked.swap(still);
         if (keep_uid) {
             for (int i = 0; i < (int)m_emails.size(); ++i)
                 if (m_emails[i].uid == keep_uid) { m_selected = i; break; }
+        }
+        for (int i = 0; anchor_uid && i < (int)m_emails.size(); ++i)
+            if (m_emails[i].uid == anchor_uid) { m_anchor = i; break; }
+        if (m_selected < 0)
+            for (int i = 0; i < (int)m_emails.size(); ++i)
+                if (is_marked(i)) { m_selected = i; break; }
+        if (m_selected >= 0) {
+            m_marked.insert(m_emails[m_selected].uid);
+            if (m_anchor < 0) m_anchor = m_selected;
         }
         m_scroll = std::clamp(scroll, 0.0f, max_scroll());
         if (m_selected >= 0) {
@@ -607,15 +672,83 @@ void EmailListView::set_loading_more(bool v) {
 void EmailListView::set_dark(bool dark) { m_dark = dark; screen()->redraw(); }
 
 void EmailListView::clear_selection() { // UNUSED
-    m_selected = -1; m_hovered = -1; if (screen()) screen()->redraw();
+    m_selected = -1; m_anchor = -1; m_marked.clear();
+    m_hovered = -1; if (screen()) screen()->redraw();
+}
+
+std::vector<uint32_t> EmailListView::selected_uids() const {
+    std::vector<uint32_t> out;
+    for (int i = 0; i < (int)m_emails.size(); ++i)
+        if (m_emails[i].uid && (is_marked(i) || i == m_selected))
+            out.push_back(m_emails[i].uid);
+    return out;
+}
+
+void EmailListView::select_one(int idx) {
+    m_marked.clear();
+    m_selected = idx;
+    m_anchor = idx;
+    if (idx >= 0 && idx < (int)m_emails.size())
+        m_marked.insert(m_emails[idx].uid);
+}
+
+void EmailListView::select_range(int from, int to) {
+    const int n = (int)m_emails.size();
+    from = std::clamp(from, 0, n - 1);
+    to = std::clamp(to, 0, n - 1);
+    m_marked.clear();
+    for (int i = std::min(from, to); i <= std::max(from, to); ++i)
+        m_marked.insert(m_emails[i].uid);
+    m_anchor = from;
+    m_selected = to;
+}
+
+void EmailListView::select_all() {
+    if (m_emails.empty()) return;
+    m_marked.clear();
+    for (const EmailData &e : m_emails)
+        m_marked.insert(e.uid);
+    if (m_selected < 0) m_selected = 0;
+    if (m_anchor < 0) m_anchor = m_selected;
+    notify_selection();
+    if (screen()) screen()->redraw();
+}
+
+void EmailListView::notify_selection() {
+    if (m_marked.size() > 1) {
+        if (on_multi_select) on_multi_select(m_marked.size());
+    } else if (m_selected >= 0 && m_selected < (int)m_emails.size()) {
+        if (m_on_select) m_on_select(m_selected, m_emails[m_selected]);
+    }
+}
+
+void EmailListView::ask_older() {
+    if (m_on_hit_bottom && !m_loading_more && !m_emails.empty())
+        m_on_hit_bottom();
 }
 
 bool EmailListView::remove(uint32_t uid) {
     if (uid == 0) return false;
     for (int i = 0; i < (int)m_emails.size(); ++i) {
         if (m_emails[i].uid != uid) continue;
+        const bool was_multi = m_marked.size() > 1;
+        m_marked.erase(uid);
         m_emails.erase(m_emails.begin() + i);
-        if (m_selected == i) {
+        if (m_anchor == i) m_anchor = -1;
+        else if (m_anchor > i) --m_anchor;
+        if (was_multi && !m_marked.empty()) {
+            /* Part of a multiple selection: the rest stay selected, and
+             * the first of them leads */
+            if (m_selected == i) {
+                m_selected = -1;
+                for (int k = 0; k < (int)m_emails.size(); ++k)
+                    if (is_marked(k)) { m_selected = k; break; }
+            } else if (m_selected > i) {
+                --m_selected;
+            }
+            if (m_anchor < 0) m_anchor = m_selected;
+            m_hovered = -1;
+        } else if (m_selected == i) {
             if (i < (int)m_emails.size())
                 m_selected = i;
             else
@@ -626,6 +759,12 @@ bool EmailListView::remove(uint32_t uid) {
             if (m_hovered > i) --m_hovered;
         } else if (m_hovered > i) {
             --m_hovered;
+        }
+        if (!(was_multi && !m_marked.empty())) {
+            /* One row selected now: the one the list moved to */
+            m_marked.clear();
+            if (m_selected >= 0) m_marked.insert(m_emails[m_selected].uid);
+            m_anchor = m_selected;
         }
         m_scroll = std::clamp(m_scroll, 0.0f, max_scroll());
         if (screen()) screen()->redraw();
@@ -707,7 +846,7 @@ int EmailListView::idx_at(int abs_y) const {
 
 void EmailListView::draw_row(NVGcontext *ctx, int idx,
                              float x, float y, float w) const {
-    const bool  sel = (idx == m_selected);
+    const bool  sel = (idx == m_selected) || is_marked(idx);
     const bool  hov = (idx == m_hovered) && !sel;
     const auto &d   = m_emails[idx];
 

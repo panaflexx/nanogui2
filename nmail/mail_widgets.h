@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unordered_set>
 
 #include <cstdint>
 #include <unordered_map>
@@ -217,8 +218,13 @@ public:
 
     /* ---- events ---- */
     std::function<void()> on_viewport_changed; // MailApp hooks scroll/paging prefetch
-    /* Right-click on a row. The row is selected first. The point is in
-     * screen coordinates. */
+    /* More than one row is selected now (Ctrl/Cmd-click, Shift-click,
+     * Shift+arrows, Ctrl/Cmd+A): how many. on_select fires instead
+     * whenever the selection is back to one row. */
+    std::function<void(size_t count)> on_multi_select;
+    /* Right-click on a row. The row is selected first, unless it is part
+     * of a multiple selection, which stays. The point is in screen
+     * coordinates. */
     std::function<void(const nanogui::Vector2i &screen_pos)> on_context_menu;
     void notify_viewport() { if (on_viewport_changed) on_viewport_changed(); }
 
@@ -274,7 +280,10 @@ public:
     /* Spinner strip at the bottom while older messages are fetched. */
     void set_loading_more(bool v);
 
-    /* Called from draw() whenever the list is scrolled to the bottom. */
+    /* Asks for older mail when the user reaches the bottom: once each time
+     * a scrolling list arrives there, and again on a wheel-down or Page
+     * Down at the bottom (also how a list too short to scroll asks). Never
+     * on its own just because the bottom is in view. */
     void set_on_hit_bottom(std::function<void()> cb) {
         m_on_hit_bottom = std::move(cb);
     }
@@ -312,6 +321,12 @@ public:
 
     void clear_selection(); // UNUSED
 
+    /* Every selected row's UID, in list order (the one selected row when
+     * there's a single selection; empty when none). */
+    std::vector<uint32_t> selected_uids() const;
+    size_t selection_count() const { return m_marked.size(); }
+    void select_all();
+
 private:
     /* ---- scrollbar geometry ---- */
     float thumb_h() const;
@@ -325,6 +340,15 @@ private:
 
     int idx_at(int abs_y) const;
 
+    /* ---- selection ---- */
+    bool is_marked(int idx) const {
+        return idx >= 0 && idx < (int)m_emails.size() && m_marked.count(m_emails[idx].uid);
+    }
+    void select_one(int idx);                 // just this row, the anchor
+    void select_range(int from, int to);      // anchor kept, `to` primary
+    void notify_selection();                  // on_select or on_multi_select
+    void ask_older();                         // the bottom callback, if not paging
+
     /* ---- row drawing ---- */
     void draw_row(NVGcontext *ctx, int idx, float x, float y, float w) const;
 
@@ -333,7 +357,10 @@ private:
 
     /* ---- state ---- */
     std::vector<EmailData> m_emails;
-    int    m_selected = -1;
+    int    m_selected = -1;   // primary: the row the reading pane follows
+    int    m_anchor   = -1;   // Shift extends from here
+    std::unordered_set<uint32_t> m_marked;   // every selected row's UID
+    bool   m_at_bottom = false;              // the bottom already asked for
     int    m_hovered  = -1;
     float  m_scroll   = 0.0f;
     float  m_vel      = 0.0f;   // inertia velocity (px/s)

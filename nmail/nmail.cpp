@@ -197,6 +197,7 @@ public:
      * glfwGetTime() before asking again (the list fires every frame). */
     double                   older_retry_at = 0.0;
     bool                     move_inflight  = false;
+    int                      moves_left     = 0;   // a batch's MOVEs still to land
     /* UID of a message we just MOVE'd. The server's EXPUNGE echo of that
      * MOVE must not run on_expunged after we have already removed the row. */
     std::string              local_expunge_folder;
@@ -793,8 +794,8 @@ public:
         AccountSession &acct = current_acct();
         if (acct.move_inflight) return;
         if (!m_email_list) return;
-        uint32_t uid = m_email_list->selected_uid();
-        if (!uid) { set_status("No message selected"); return; }
+        const std::vector<uint32_t> uids = m_email_list->selected_uids();
+        if (uids.empty()) { set_status("No message selected"); return; }
         if (acct.current_folder.empty()) return;
         std::string dest = current_acct().dest_folder(kind);
         if (dest.empty()) { set_status("No " + kind + " folder found"); return; }
@@ -804,17 +805,23 @@ public:
             return;
         }
         acct.move_inflight = true;
+        acct.moves_left = (int)uids.size();
         update_move_buttons();
-        set_status("Moving to " + dest + "...");
+        set_status(uids.size() == 1 ? "Moving to " + dest + "..."
+                   : "Moving " + std::to_string(uids.size()) + " messages to " + dest + "...");
         acct.worker->cancel_seen();
-        acct.worker->move_message(acct.current_folder, uid, dest);
+        /* The worker runs them in order, one cb_moved each */
+        for (uint32_t uid : uids)
+            acct.worker->move_message(acct.current_folder, uid, dest);
     }
     void on_moved(const std::string &account_id, const std::string &folder, uint32_t uid,
                  const std::string &dest) {
         AccountSession *acct_ptr = account(account_id);
         if (!acct_ptr || !uid) return;
         AccountSession &acct = *acct_ptr;
-        acct.move_inflight = false;
+        if (acct.moves_left > 0) --acct.moves_left;
+        acct.move_inflight = acct.moves_left > 0;
+        const bool batch_done = !acct.move_inflight;
         if (is_unseen(acct, folder, uid)) {
             bump_folder_unseen(acct, account_id, folder, -1);
             bump_folder_unseen(acct, account_id, dest, +1);
@@ -857,9 +864,12 @@ public:
         if (m_loading_uid == uid) m_loading_uid = 0;
         if (m_pending_uid == uid) { m_pending_uid = 0; m_preview_settle_at = 0; }
         bool removed = m_email_list && m_email_list->remove(uid);
-        if (removed && m_email_list) {
-            const EmailData* nd = m_email_list->selected_data();
-            if (nd) {
+        /* A batch: only once the last one lands does the list's selection
+         * open in the reading pane */
+        if (removed && m_email_list && batch_done) {
+            if (m_email_list->selection_count() > 1) {
+                on_multi_selected(m_email_list->selection_count());
+            } else if (const EmailData* nd = m_email_list->selected_data()) {
                 int nidx = m_email_list->selected_index();
                 on_email_selected(nidx, *nd);
             }
@@ -872,7 +882,8 @@ public:
             parse_markdown(doc, "*No messages*", text_color(), 18.f);
             m_view->set_document(std::move(doc));
         }
-        set_status("Moved to " + dest);
+        set_status(batch_done ? "Moved to " + dest
+                              : "Moving to " + dest + ": " + std::to_string(acct.moves_left) + " left...");
         update_move_buttons();
         redraw();
     }
@@ -1241,6 +1252,7 @@ public:
         list_flex->set_flex_item(m_email_list, FlexLayout::FlexItem(1.0f, 1.0f, 0));
         m_email_list->set_font_size(26);
         m_email_list->set_on_hit_bottom([this]() { maybe_fetch_older(); });
+        m_email_list->on_multi_select = [this](size_t count) { on_multi_selected(count); };
         m_email_list->on_context_menu = [this](const Vector2i &screen_pos) {
             show_message_menu(screen_pos);
         };
@@ -1421,6 +1433,7 @@ public:
         AccountSession &acct = *acct_ptr;
         acct.folders = folders;
         acct.move_inflight = false;
+        acct.moves_left = 0;
         /* Fresh connection / explicit refresh: drop all cached state. */
         acct.summary_cache.clear();
         m_body_cache.erase_prefix(acct_prefix(acct));
@@ -1576,6 +1589,7 @@ public:
         acct.older_exhausted.clear();   // a fresh newest page: older ones exist again
         acct.older_retry_at = 0.0;
         acct.move_inflight = false;
+        acct.moves_left = 0;
         m_email_list->set_loading_more(false);
         apply_filter();
         update_move_buttons();
@@ -1822,6 +1836,7 @@ public:
                 acct->older_retry_at = glfwGetTime() + 15.0;
             acct->older_inflight = false;
             acct->move_inflight = false;
+        acct->moves_left = 0;
         }
         if (account_id == current_id()) {
             if (m_email_list) m_email_list->set_loading_more(false);
@@ -1870,6 +1885,7 @@ public:
         acct.older_exhausted.clear();
         acct.older_retry_at = 0.0;
         acct.move_inflight = false;
+        acct.moves_left = 0;
         m_email_list->set_loading_more(false);
         m_reply_btn->set_enabled(false);
         if (m_save_btn) m_save_btn->set_enabled(false);
@@ -1903,6 +1919,30 @@ public:
         update_move_buttons();
         redraw();
         acct.worker->select_folder(folder);
+    }
+
+    /* Several rows selected: the reading pane says how many and nothing is
+     * opened or marked read until the selection is one row again. */
+    void on_multi_selected(size_t count) {
+        AccountSession &acct = current_acct();
+        acct.worker->cancel_seen();
+        m_pending_uid = 0;
+        m_preview_settle_at = 0;
+        m_rendered_uid = 0;
+        m_has_message = false;
+        m_hold_unread_uid = 0;
+        m_compose_after_uid = 0;
+        m_reply_btn->set_enabled(false);
+        if (m_fwd_btn) m_fwd_btn->set_enabled(false);
+        if (m_save_btn) m_save_btn->set_enabled(false);
+        Document doc;
+        parse_markdown(doc, "*" + std::to_string(count) + " messages selected*\n\n"
+                       "Delete, Junk or Mark as Read/Unread acts on all of them.",
+                       text_color(), 18.f);
+        m_view->set_document(std::move(doc));
+        m_view_scroll->set_scroll(0.0f);
+        update_move_buttons();
+        redraw();
     }
 
     void on_email_selected(int idx, const EmailData &d) {
@@ -3437,18 +3477,24 @@ public:
 
     void set_selected_seen(bool seen) {
         AccountSession &acct = current_acct();
-        uint32_t uid = m_email_list ? m_email_list->selected_uid() : 0;
-        if (!uid || acct.current_folder.empty()) {
+        const std::vector<uint32_t> uids =
+            m_email_list ? m_email_list->selected_uids() : std::vector<uint32_t>();
+        if (uids.empty() || acct.current_folder.empty()) {
             set_status("No message selected");
             return;
         }
-        uint64_t modseq = 0;
-        for (const MailSummary &s : shown())
-            if (s.uid == uid) { modseq = s.modseq; break; }
-        m_hold_unread_uid = seen ? 0 : uid;
         acct.worker->cancel_seen();
-        acct.worker->set_seen_flag(acct.current_folder, uid, modseq, seen);
-        set_status(seen ? "Marking as read..." : "Marking as unread...");
+        for (uint32_t uid : uids) {
+            uint64_t modseq = 0;
+            for (const MailSummary &s : shown())
+                if (s.uid == uid) { modseq = s.modseq; break; }
+            acct.worker->set_seen_flag(acct.current_folder, uid, modseq, seen);
+        }
+        /* Marked unread: the open message mustn't be marked read again */
+        m_hold_unread_uid = !seen && uids.size() == 1 ? uids.front() : 0;
+        const std::string what = uids.size() == 1 ? std::string()
+                                 : " " + std::to_string(uids.size()) + " messages";
+        set_status((seen ? "Marking" + what + " as read..." : "Marking" + what + " as unread..."));
     }
 
     void show_message_menu(const Vector2i &screen_pos) {
@@ -3488,13 +3534,17 @@ public:
                 });
             });
         };
-        item("Send Message Again", FA_PAPER_PLANE, true, [this]() { edit_for_send(); });
+        const size_t count = m_email_list ? m_email_list->selection_count() : 1;
+        const std::string n = count > 1 ? " " + std::to_string(count) + " Messages" : "";
+        item("Send Message Again", FA_PAPER_PLANE, count <= 1, [this]() { edit_for_send(); });
         new Separator(m_msg_popup);
-        item("Delete", FA_TRASH, !in_trash, [this]() { move_selected_to("Trash"); });
-        item("Junk", FA_BROOM, !in_junk, [this]() { move_selected_to("Junk"); });
+        item("Delete" + n, FA_TRASH, !in_trash, [this]() { move_selected_to("Trash"); });
+        item("Junk" + n, FA_BROOM, !in_junk, [this]() { move_selected_to("Junk"); });
         new Separator(m_msg_popup);
-        item("Mark as read", FA_ENVELOPE_OPEN, true, [this]() { set_selected_seen(true); });
-        item("Mark as unread", FA_ENVELOPE, true, [this]() { set_selected_seen(false); });
+        item(count > 1 ? "Mark" + n + " as Read" : "Mark as read", FA_ENVELOPE_OPEN, true,
+             [this]() { set_selected_seen(true); });
+        item(count > 1 ? "Mark" + n + " as Unread" : "Mark as unread", FA_ENVELOPE, true,
+             [this]() { set_selected_seen(false); });
 
         NVGcontext *ctx = s->nvg_context();
         Vector2i pref = m_msg_popup->preferred_size(ctx);
