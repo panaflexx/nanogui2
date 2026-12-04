@@ -30,13 +30,20 @@
 #elif defined(_WIN32)
 #  include <windows.h>
 #  include <glad/glad.h>
+#elif defined(NANOGUI_USE_GLES) && NANOGUI_GLES_VERSION == 2
+#  include <GLES2/gl2.h>
+#  include <GLES2/gl2ext.h>
 #else
 #  define GL_GLEXT_PROTOTYPES
 #  include <GL/gl.h>
 #  include <GL/glext.h>
 #endif
 #include "nanovg.h"
-#define NANOVG_GL3_IMPLEMENTATION
+#if defined(NANOGUI_USE_GLES) && NANOGUI_GLES_VERSION == 2
+#  define NANOVG_GLES2_IMPLEMENTATION
+#else
+#  define NANOVG_GL3_IMPLEMENTATION
+#endif
 #include "nanovg_gl.h"
 #include "nanovg_gl_utils.h"
 #define FONTSTASH_IMPLEMENTATION
