@@ -61,7 +61,11 @@ public:
     void clear();
 
     void set_colors(NVGcolor text, NVGcolor meta) { m_text = text; m_meta = meta; }
-    void set_background(NVGcolor bg) { m_bg = bg; }
+    /* Default page colour.  A message's own <body> background overrides it
+     * only until the next set_html()/set_plain()/set_document(). */
+    void set_background(NVGcolor bg) { m_base_bg = m_bg = bg; }
+    /* Per-document override (from <body>); reset by clear(). */
+    void set_page_background(NVGcolor bg) { m_bg = bg; }
 
     NVGcolor text_color() const { return m_text; }
     NVGcolor meta_color() const { return m_meta; }
@@ -119,9 +123,15 @@ public:
 
     /* Compose editing. Off for the reading pane. While editable, a click
      * places a caret and keyboard input changes the text. edited_html()
-     * returns the source passed to set_html() until the first edit; after
-     * that it writes paragraphs, headings, lists, links, and images.
-     * Tables and CSS do not survive an edit.
+     * returns the source passed to set_html() until the first edit.
+     * After that, only the text blocks that changed are rewritten (as
+     * paragraphs, headings, lists, links, and images); every other part of
+     * the source, tables and CSS included, is kept byte for byte.  When the
+     * source cannot be mapped back (set_plain/set_document, or markup the
+     * parser reordered), the whole document is rewritten that way instead.
+     *
+     * An element with a data-nmail-edit attribute is always an editable
+     * text block, even when empty: a reply puts one above the quote.
      *
      * Both the reader and the editor can select text (drag, double-click
      * a word, triple-click a paragraph, Ctrl/Cmd+A). Ctrl/Cmd+C copies
@@ -169,9 +179,29 @@ public:
 private:
     void touch_edit();
     void notify_caret();
+    /* Source spans of the text leaves, recorded by set_html() while
+     * editable so edited_html() can splice changed leaves back into the
+     * original markup.  `snap` is the leaf as serialized at load. */
+    struct SrcLeaf {
+        nanogui::Widget *leaf = nullptr;
+        size_t b = 0, e = 0;
+        bool   block = true;
+        bool   ok = true;
+        std::string snap;
+    };
+    std::vector<SrcLeaf> m_src_leaves;
+    bool m_track_src = false;
+    bool splice_edited(std::string &out) const;
+public:
+    /* Builder hook (set_html internals). */
+    bool tracking_source() const { return m_track_src; }
+    void note_leaf_source(nanogui::Widget *leaf, size_t b, size_t e,
+                          bool block, bool ok);
+private:
     NVGcolor m_text = NVGcolor{ { { 0.f, 0.f, 0.f, 1.f } } };
     NVGcolor m_meta = NVGcolor{ { { 0.45f, 0.45f, 0.5f, 1.f } } };
     NVGcolor m_bg   = NVGcolor{ { { 0.f, 0.f, 0.f, 0.f } } };
+    NVGcolor m_base_bg = NVGcolor{ { { 0.f, 0.f, 0.f, 0.f } } };
     bool     m_has_remote = false;
     bool     m_reflow_pending = false;
     bool     m_editable = false;

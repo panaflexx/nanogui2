@@ -20,6 +20,10 @@ public:
     struct Quote {
         std::vector<std::string> preface;
         std::vector<std::string> lines;
+        /* The original's HTML part, verbatim, when it had one we can
+         * render.  The composer then edits HTML (reply_html()) and the
+         * original is quoted whole rather than as `lines`. */
+        std::string html;
     };
 
     std::string account_id;
@@ -43,6 +47,14 @@ public:
      * and body, not a reply or a forward quote.  Format follows the part
      * that was stored: Markdown, else HTML, else plain. */
     static OutgoingMail again(const MailMessage &orig, const std::string &account_id);
+
+    /* The quote as an HTML fragment: preface paragraphs, then the
+     * original inside <blockquote type="cite">.  Uses quote.html when
+     * present, else the text lines.  Empty when there is no quote. */
+    std::string quote_html() const;
+    /* HTML document for the composer: an empty data-nmail-edit area for
+     * the new text, then quote_html(). */
+    std::string reply_html() const;
 
     /* Nothing the user typed: no recipient, subject, body, or attachment. */
     bool blank() const;

@@ -1032,17 +1032,22 @@ float Document::drawParagraph(NVGcontext* ctx, const Paragraph& para,
         }
 
         // Bullet list marker: a small filled circle left of the first line.
-        if (isFirstLine && para.isBullet && !layout_only) {
+        // Recorded in the captured layout even on a layout_only pass: later
+        // frames repaint from that cache, and a measure-first widget (an
+        // editor) would otherwise lose the marker once the line had text.
+        if (isFirstLine && para.isBullet) {
             const float br = std::max(1.5f, lineHeight * 0.10f);
             const float bcx = originX + indent - br * 3.0f;
             const float bcy = baseline - line.ascent * 0.35f;
             const NVGcolor bc = line.words.empty()
                 ? para.ruleColor
                 : line.words.front().run->style.fgColor;
-            nvgBeginPath(ctx);
-            nvgCircle(ctx, bcx, bcy, br);
-            nvgFillColor(ctx, bc);
-            nvgFill(ctx);
+            if (!layout_only) {
+                nvgBeginPath(ctx);
+                nvgCircle(ctx, bcx, bcy, br);
+                nvgFillColor(ctx, bc);
+                nvgFill(ctx);
+            }
             if (capture_layout) {
                 rich_line.bullet       = true;
                 rich_line.bullet_cx    = bcx;

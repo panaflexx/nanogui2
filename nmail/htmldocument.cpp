@@ -958,7 +958,12 @@ public:
     void place_caret(size_t para, size_t col, bool extend = false);
     Style style_for_insert() const;
     void insert_text(const std::string &s);
-    void insert_newline();
+    /* Enter: new paragraph.  soft (Ctrl/Shift+Enter): line break in the
+     * same paragraph, no paragraph gap; saved as <br>. */
+    void insert_newline(bool soft = false);
+    /* Tab / Shift+Tab: nest or un-nest a bullet; in text, Tab inserts
+     * spacing.  Always consumed so focus stays in the editor. */
+    void tab_key(bool back);
     void ensure_text_para();
     void break_paragraph();
     void delete_backward();
@@ -3284,22 +3289,107 @@ float cell_grow(GumboElement *el) {
     return 1.0f;
 }
 
+/* Byte span [b, e) of a node in the source handed to gumbo_parse.
+ * Implied tags (no original_tag) take their span from their children.
+ * False when nothing in the subtree came from the source. */
+static bool node_src_span(GumboNode *n, size_t &b, size_t &e, int depth = 0) {
+    if (depth > 200) return false;
+    switch (n->type) {
+    case GUMBO_NODE_TEXT: case GUMBO_NODE_WHITESPACE:
+    case GUMBO_NODE_CDATA: case GUMBO_NODE_COMMENT:
+        if (!n->v.text.original_text.data || !n->v.text.original_text.length)
+            return false;
+        b = n->v.text.start_pos.offset;
+        e = b + n->v.text.original_text.length;
+        return true;
+    case GUMBO_NODE_ELEMENT: case GUMBO_NODE_TEMPLATE: {
+        GumboElement *el = &n->v.element;
+        bool have = false;
+        auto take = [&](size_t x, size_t y) {
+            if (!have) { b = x; e = y; have = true; }
+            else { b = std::min(b, x); e = std::max(e, y); }
+        };
+        if (el->original_tag.length)
+            take(el->start_pos.offset, el->start_pos.offset + el->original_tag.length);
+        for (unsigned i = 0; i < el->children.length; ++i) {
+            size_t x, y;
+            if (node_src_span((GumboNode *)el->children.data[i], x, y, depth + 1))
+                take(x, y);
+        }
+        if (el->original_end_tag.length)
+            take(el->end_pos.offset, el->end_pos.offset + el->original_end_tag.length);
+        return have;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool is_block_source_tag(GumboTag t) {
+    switch (t) {
+    case GUMBO_TAG_P: case GUMBO_TAG_DIV: case GUMBO_TAG_H1: case GUMBO_TAG_H2:
+    case GUMBO_TAG_H3: case GUMBO_TAG_H4: case GUMBO_TAG_H5: case GUMBO_TAG_H6:
+    case GUMBO_TAG_UL: case GUMBO_TAG_OL: case GUMBO_TAG_LI: case GUMBO_TAG_DL:
+    case GUMBO_TAG_BLOCKQUOTE: case GUMBO_TAG_PRE: case GUMBO_TAG_TABLE:
+    case GUMBO_TAG_HR: case GUMBO_TAG_ADDRESS: case GUMBO_TAG_SECTION:
+    case GUMBO_TAG_ARTICLE: case GUMBO_TAG_HEADER: case GUMBO_TAG_FOOTER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Record which source bytes kids[first..last] produced `leaf` from. */
+static void note_leaf_nodes(Builder &B, Widget *leaf, GumboVector *kids,
+                            int first, int last) {
+    if (!B.view->tracking_source()) return;
+    bool ok = first >= 0 && last >= first;
+    size_t b = 0, e = 0;
+    bool have = false, block = false, seen = false;
+    for (int i = first; ok && i <= last; ++i) {
+        GumboNode *n = (GumboNode *)kids->data[i];
+        size_t x, y;
+        if (node_src_span(n, x, y)) {
+            if (!have) { b = x; e = y; have = true; }
+            else if (x < e) ok = false;          // parser reordered
+            else e = y;
+        }
+        if (!seen && n->type != GUMBO_NODE_WHITESPACE &&
+            n->type != GUMBO_NODE_COMMENT) {
+            seen = true;
+            block = n->type == GUMBO_NODE_ELEMENT &&
+                    is_block_source_tag(n->v.element.tag);
+        }
+    }
+    B.view->note_leaf_source(leaf, b, e, block, ok && have);
+}
+
 void build_children(Widget *container, GumboVector *kids, Style st,
                     Builder &B, int list_depth, TextAlignment align, int depth) {
     if (depth > 80) return;
     Flow F;
     F.align = align;
+    /* kids[] indices walked into F since the last flush. */
+    int run_first = -1, run_last = -1;
+    auto into_flow = [&](unsigned i) {
+        if (run_first < 0) run_first = (int)i;
+        run_last = (int)i;
+    };
 
     auto flush = [&]() {
-        if (F.has_content())
-            new HtmlText(container, std::move(F.doc), NVGcolor{ { { 0,0,0,0 } } });
+        if (F.has_content()) {
+            auto *ht = new HtmlText(container, std::move(F.doc), NVGcolor{ { { 0,0,0,0 } } });
+            note_leaf_nodes(B, ht, kids, run_first, run_last);
+        }
         F = Flow();
         F.align = align;
+        run_first = run_last = -1;
     };
 
     for (unsigned i = 0; i < kids->length; ++i) {
         GumboNode *node = (GumboNode *)kids->data[i];
         if (node->type != GUMBO_NODE_ELEMENT) {
+            into_flow(i);
             walk_inline(node, st, F, B, list_depth, depth+1);
             continue;
         }
@@ -3313,6 +3403,42 @@ void build_children(Widget *container, GumboVector *kids, Style st,
         if (host_embed_id(el, embed_id)) {
             flush();
             try_host_embed(container, el, embed_id, B);
+            continue;
+        }
+
+        /* Compose area (a reply's new text above the quote): always one
+         * editable leaf, even when empty.  Its source span is the element's
+         * inner markup, so an edit rewrites only what is inside it. */
+        if (attr(el, "data-nmail-edit")) {
+            flush();
+            Flow EF;
+            EF.align = align;
+            walk_inline_children(&el->children, st, EF, B, list_depth, depth+1);
+            if (!EF.has_content()) {
+                /* Empty: one blank line per child element (<p><br></p>),
+                 * so the caller can open with spare lines before what
+                 * follows.  At least one, for the caret. */
+                EF = Flow();
+                EF.align = align;
+                int lines = 0;
+                for (unsigned k = 0; k < el->children.length; ++k)
+                    if (((GumboNode *)el->children.data[k])->type == GUMBO_NODE_ELEMENT)
+                        ++lines;
+                lines = std::max(lines, 1);
+                for (int k = 0; k < lines; ++k) {
+                    Paragraph *bp = EF.doc.addParagraph();
+                    bp->alignment = align;
+                    bp->addText(Text("", st));
+                }
+            }
+            auto *ht = new HtmlText(container, std::move(EF.doc),
+                                    NVGcolor{ { { 0, 0, 0, 0 } } });
+            if (B.view->tracking_source()) {
+                const bool ok = el->original_tag.length && el->original_end_tag.length;
+                const size_t b = el->start_pos.offset + el->original_tag.length;
+                const size_t e = el->end_pos.offset;
+                B.view->note_leaf_source(ht, b, e, true, ok && e >= b);
+            }
             continue;
         }
 
@@ -3334,6 +3460,7 @@ void build_children(Widget *container, GumboVector *kids, Style st,
 
         if ((!is_container_tag(tag) || is_skipped_tag(tag)) && !block_anchor &&
             !block_quote) {
+            into_flow(i);
             walk_inline(node, st, F, B, list_depth, depth+1);
             continue;
         }
@@ -3886,9 +4013,11 @@ void build_children(Widget *container, GumboVector *kids, Style st,
                 Flow listF;
                 listF.align = align;
                 walk_inline(node, st, listF, B, list_depth, depth+1);
-                if (listF.has_content())
-                    new HtmlText(container, std::move(listF.doc),
-                                 NVGcolor{ { { 0, 0, 0, 0 } } });
+                if (listF.has_content()) {
+                    auto *ht = new HtmlText(container, std::move(listF.doc),
+                                            NVGcolor{ { { 0, 0, 0, 0 } } });
+                    note_leaf_nodes(B, ht, kids, (int)i, (int)i);
+                }
             }
             break;
         }
@@ -3933,7 +4062,7 @@ void build_children(Widget *container, GumboVector *kids, Style st,
             if (tag == GUMBO_TAG_BODY && bg.a > 0.0f) {
                 if (auto *hb = dynamic_cast<HtmlBlock *>(container))
                     hb->m_bg = bg;
-                B.view->set_background(bg);
+                B.view->set_page_background(bg);
             }
             build_children(container, &el->children, st, B, list_depth, align, depth+1);
             break;
@@ -4422,19 +4551,25 @@ void HtmlText::insert_text(const std::string &s) {
     after_edit();
 }
 
-void HtmlText::insert_newline() {
+void HtmlText::insert_newline(bool soft) {
     if (!editing()) return;
     if (HtmlDocument *hd = owner()) {
         if (hd->has_text_selection()) {
             HtmlText *t = dynamic_cast<HtmlText *>(hd->delete_selection());
             if (t != this) {
-                if (t) t->insert_newline();
+                if (t) t->insert_newline(soft);
                 return;
             }
         }
     }
     ensure_text_para();
     Paragraph *p = m_doc.paragraphs[m_caret_para].get();
+    if (soft) {
+        break_paragraph();
+        m_doc.paragraphs[m_caret_para]->softBreak = true;
+        after_edit();
+        return;
+    }
     if (p->isBullet && p->byte_length() == 0) {
         if (p->leftIndent > 16.f) p->leftIndent -= 16.f;
         else { p->isBullet = false; p->leftIndent = 0.f; }
@@ -4587,6 +4722,30 @@ void HtmlText::move_caret(int key, int mods) {
     if (key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT) {
         int dir = key == GLFW_KEY_LEFT ? -1 : 1;
         std::string text = p->plain_text();
+        /* Ctrl (Option on macOS) + Left/Right: word jump.  Right skips any
+         * spaces, then the word, stopping at the next space; Left mirrors
+         * it, stopping just after the previous space.  At a paragraph
+         * edge it falls through to an ordinary step into the neighbour. */
+        const bool word = (mods & (GLFW_MOD_CONTROL | GLFW_MOD_ALT)) != 0;
+        auto is_space = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        };
+        if (word && dir > 0 && m_caret_col < text.size()) {
+            size_t i = m_caret_col;
+            while (i < text.size() && is_space(text[i])) ++i;
+            while (i < text.size() && !is_space(text[i])) ++i;
+            m_caret_col = i;
+            finish();
+            return;
+        }
+        if (word && dir < 0 && m_caret_col > 0) {
+            size_t i = std::min(m_caret_col, text.size());
+            while (i > 0 && is_space(text[i - 1])) --i;
+            while (i > 0 && !is_space(text[i - 1])) --i;
+            m_caret_col = i;
+            finish();
+            return;
+        }
         if (dir < 0 && m_caret_col > 0) {
             m_caret_col = utf8_step_prev(text, m_caret_col);
             finish();
@@ -4621,14 +4780,30 @@ void HtmlText::move_caret(int key, int mods) {
         move_to_leaf(neighbor_leaf(this, dir), dir < 0, extend);
         return;
     }
-    float x = info.x;
-    float y = dir < 0 ? info.y_top - 3.f : info.y_bottom + 3.f;
-    const Document::RichLine &first = m_doc.m_rich_layout.front();
-    const Document::RichLine &last = m_doc.m_rich_layout.back();
-    if ((dir < 0 && y < first.y_top) || (dir > 0 && y >= last.y_bottom)) {
+    /* Step to the adjacent laid-out line, not to a point 3px past this
+     * one: between paragraphs that point lands in the paragraph gap, and
+     * the nearest-line fallback in richHitTest snaps back to the current
+     * line, so the caret never moved. */
+    const auto &lines = m_doc.m_rich_layout;
+    int cur = -1;
+    for (size_t li = 0; li < lines.size(); ++li)
+        if (lines[li].para_idx == m_caret_para &&
+            lines[li].y_top == info.y_top) { cur = (int)li; break; }
+    if (cur < 0) {   // fall back to the line nearest the caret
+        float best = 1e9f;
+        const float cy = (info.y_top + info.y_bottom) * 0.5f;
+        for (size_t li = 0; li < lines.size(); ++li) {
+            float d = std::abs((lines[li].y_top + lines[li].y_bottom) * 0.5f - cy);
+            if (d < best) { best = d; cur = (int)li; }
+        }
+    }
+    const int target = cur + dir;
+    if (cur < 0 || target < 0 || target >= (int)lines.size()) {
         move_to_leaf(neighbor_leaf(this, dir), dir < 0, extend);
         return;
     }
+    float x = info.x;
+    float y = (lines[(size_t)target].y_top + lines[(size_t)target].y_bottom) * 0.5f;
     std::pair<size_t, size_t> hit = m_doc.richHitTest(ctx, x, y);
     m_caret_para = hit.first;
     m_caret_col = hit.second;
@@ -4680,6 +4855,30 @@ void HtmlText::toggle_header_level(int level) {
     after_edit();
 }
 
+void HtmlText::tab_key(bool back) {
+    if (!editing()) return;
+    ensure_text_para();
+    Paragraph *p = m_doc.paragraphs[m_caret_para].get();
+    if (p->isImage || p->isRule) return;
+    static constexpr float kStep = 16.f;     // one list level (leaves_to_html)
+    static constexpr float kMaxIndent = 6 * kStep;
+    if (p->isBullet) {
+        if (back) {
+            if (p->leftIndent > kStep) p->leftIndent -= kStep;
+            else return;
+        } else {
+            if (p->leftIndent + kStep <= kMaxIndent) p->leftIndent += kStep;
+            else return;
+        }
+        after_edit();
+        return;
+    }
+    if (back) return;
+    /* A tab character collapses to one space in HTML; four no-break
+     * spaces keep the gap in the editor and for the recipient. */
+    insert_text("\xC2\xA0\xC2\xA0\xC2\xA0\xC2\xA0");
+}
+
 void HtmlText::toggle_bullet_para() {
     if (!editing()) return;
     ensure_text_para();
@@ -4723,30 +4922,52 @@ void HtmlText::scroll_caret() {
     ensure_layout(ctx);
     Document::CaretInfo info = m_doc.richCaretInfo(ctx, m_caret_para, m_caret_col);
     if (!info.valid) return;
+    /* The editor sits in a ScrollPanel or, when it can zoom, a
+     * ZoomScrollPanel; the latter's content is scaled by its zoom. */
     ScrollPanel *sp = nullptr;
-    for (Widget *p = parent(); p && !sp; p = p->parent())
+    ZoomScrollPanel *zp = nullptr;
+    for (Widget *p = parent(); p && !sp && !zp; p = p->parent()) {
         sp = dynamic_cast<ScrollPanel *>(p);
-    if (!sp || sp->child_count() < 1) return;
-    Widget *content = sp->child_at(0);
-    int content_h = content->height();
-    int view_h = sp->height();
-    if (view_h <= 0 || content_h <= view_h + 1) return;
-    int y = (int)info.y_top;
-    for (Widget *p = parent(); p && p != content; p = p->parent())
+        if (!sp) zp = dynamic_cast<ZoomScrollPanel *>(p);
+    }
+    Widget *panel = sp ? static_cast<Widget *>(sp) : static_cast<Widget *>(zp);
+    if (!panel || panel->child_count() < 1) return;
+    const double z = zp ? std::max(zp->zoom(), 1e-6) : 1.0;
+    Widget *content = panel->child_at(0);
+    /* Caret box in content space, then scaled to panel pixels. */
+    int x = (int)info.x, y = (int)info.y_top;
+    for (Widget *p = parent(); p && p != content; p = p->parent()) {
+        x += p->position().x();
         y += p->position().y();
-    int y1 = y + std::max(12, (int)(info.y_bottom - info.y_top));
-    int span = content_h - view_h;
-    int view_top = (int)(sp->scroll().y() * (float)span);
-    float frac = sp->scroll().y();
-    if (y < view_top)
-        frac = (float)std::max(0, y) / (float)span;
-    else if (y1 > view_top + view_h)
-        frac = (float)std::max(0, y1 - view_h) / (float)span;
-    else
+    }
+    const int y1 = y + std::max(12, (int)(info.y_bottom - info.y_top));
+    const int x0 = x - 8, x1 = x + 8;   // a little context either side
+
+    /* New scroll fraction on one axis that brings [a, b) into view, or
+     * `cur` when it already is (or the content fits). */
+    auto bring = [z](int a, int b, int content_len, int view_len, float cur) {
+        int clen = (int)std::lround(content_len * z);
+        if (view_len <= 0 || clen <= view_len + 1) return cur;
+        a = (int)std::lround(a * z);
+        b = (int)std::lround(b * z);
+        int span = clen - view_len;
+        int top = (int)(cur * (float)span);
+        float f = cur;
+        if (a < top) f = (float)std::max(0, a) / (float)span;
+        else if (b > top + view_len) f = (float)std::max(0, b - view_len) / (float)span;
+        return std::clamp(f, 0.f, 1.f);
+    };
+
+    if (sp) {
+        float fy = bring(y, y1, content->height(), sp->height(), sp->scroll().y());
+        if (fy != sp->scroll().y()) sp->set_scroll(fy);
         return;
-    if (frac < 0.f) frac = 0.f;
-    if (frac > 1.f) frac = 1.f;
-    sp->set_scroll(frac);
+    }
+    const Vector2f cur = zp->scroll();
+    float fy = bring(y, y1, content->height(), zp->height(), cur.y());
+    float fx = bring(x0, x1, content->width(), zp->width(), cur.x());
+    if (fx != cur.x() || fy != cur.y())
+        zp->set_scroll(Vector2f(fx, fy));
 }
 
 void HtmlText::after_edit() {
@@ -4773,7 +4994,7 @@ bool HtmlText::keyboard_event(int key, int, int action, int mods) {
     if (action != GLFW_PRESS && action != GLFW_REPEAT) {
         switch (key) {
         case GLFW_KEY_BACKSPACE: case GLFW_KEY_DELETE:
-        case GLFW_KEY_ENTER: case GLFW_KEY_KP_ENTER:
+        case GLFW_KEY_ENTER: case GLFW_KEY_KP_ENTER: case GLFW_KEY_TAB:
         case GLFW_KEY_LEFT: case GLFW_KEY_RIGHT:
         case GLFW_KEY_UP: case GLFW_KEY_DOWN:
         case GLFW_KEY_HOME: case GLFW_KEY_END:
@@ -4788,9 +5009,12 @@ bool HtmlText::keyboard_event(int key, int, int action, int mods) {
     if (cmd && key == GLFW_KEY_U) { toggle_inline(&Style::underline); return true; }
     switch (key) {
     case GLFW_KEY_BACKSPACE: delete_backward(); return true;
+    case GLFW_KEY_TAB:       tab_key((mods & GLFW_MOD_SHIFT) != 0); return true;
     case GLFW_KEY_DELETE:    delete_forward();  return true;
     case GLFW_KEY_ENTER:
-    case GLFW_KEY_KP_ENTER:  insert_newline();  return true;
+    case GLFW_KEY_KP_ENTER:
+        insert_newline((mods & (GLFW_MOD_CONTROL | GLFW_MOD_SHIFT)) != 0);
+        return true;
     case GLFW_KEY_LEFT: case GLFW_KEY_RIGHT:
     case GLFW_KEY_UP: case GLFW_KEY_DOWN:
     case GLFW_KEY_HOME: case GLFW_KEY_END:
@@ -5076,6 +5300,9 @@ void HtmlDocument::clear() {
     while (!m_children.empty())
         remove_child(m_children.back());
     m_has_remote = false;
+    m_bg = m_base_bg;   // drop the previous message's <body> background
+    m_src_leaves.clear();
+    m_track_src = false;
     m_reflow_budget = kReflowBudgetMax;
 }
 
@@ -5393,8 +5620,76 @@ static HtmlText *need_caret_leaf(HtmlDocument *doc) {
 
 void HtmlDocument::set_editable(bool on) { m_editable = on; }
 
+void HtmlDocument::note_leaf_source(Widget *leaf, size_t b, size_t e,
+                                    bool block, bool ok) {
+    SrcLeaf s;
+    s.leaf = leaf;
+    s.b = b;
+    s.e = e;
+    s.block = block;
+    s.ok = ok && b <= e && e <= m_source_html.size();
+    m_src_leaves.push_back(std::move(s));
+}
+
+/* A changed leaf, in place of its source span.  A span that began with
+ * block markup gets block markup back; text that sat inline (in a <td>,
+ * after a <br>) stays inline so it does not gain paragraph margins. */
+static std::string leaf_replacement(HtmlText *ht, bool block) {
+    if (!block) {
+        bool plain = true;
+        for (const auto &pp : ht->m_doc.paragraphs)
+            if (pp->isImage || pp->isRule || pp->isBullet ||
+                pp->headerLevel || pp->leftIndent > 0.f)
+                plain = false;
+        if (plain) {
+            std::string out;
+            for (size_t i = 0; i < ht->m_doc.paragraphs.size(); ++i) {
+                const Paragraph &p = *ht->m_doc.paragraphs[i];
+                if (i) out += p.softBreak ? "<br>" : "<br><br>";
+                out += inline_to_html(p, false);
+            }
+            return out;
+        }
+    }
+    return leaves_to_html({ ht });
+}
+
+bool HtmlDocument::splice_edited(std::string &out) const {
+    if (m_src_leaves.empty()) return false;
+    std::vector<HtmlText *> leaves;
+    collect_text_leaves(const_cast<HtmlDocument *>(this), leaves);
+    std::vector<const SrcLeaf *> spans;
+    for (HtmlText *ht : leaves) {
+        const SrcLeaf *found = nullptr;
+        for (const SrcLeaf &s : m_src_leaves)
+            if (s.leaf == ht) { found = &s; break; }
+        if (!found || !found->ok) return false;
+        spans.push_back(found);
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const SrcLeaf *a, const SrcLeaf *b) { return a->b < b->b; });
+    const std::string &src = m_source_html;
+    size_t pos = 0;
+    out.clear();
+    out.reserve(src.size() + 256);
+    for (const SrcLeaf *s : spans) {
+        if (s->b < pos) return false;            // overlapping spans
+        out.append(src, pos, s->b - pos);
+        HtmlText *ht = static_cast<HtmlText *>(s->leaf);
+        if (leaves_to_html({ ht }) == s->snap)
+            out.append(src, s->b, s->e - s->b);  // untouched: original bytes
+        else
+            out += leaf_replacement(ht, s->block);
+        pos = s->e;
+    }
+    out.append(src, pos, std::string::npos);
+    return true;
+}
+
 std::string HtmlDocument::edited_html() const {
     if (!m_edit_dirty) return m_source_html;
+    std::string spliced;
+    if (splice_edited(spliced)) return spliced;
     std::vector<HtmlText *> leaves;
     collect_text_leaves(const_cast<HtmlDocument *>(this), leaves);
     return "<!DOCTYPE html>\n<html><body>\n" + leaves_to_html(leaves) +
@@ -5477,6 +5772,10 @@ void HtmlDocument::caret_moved() { notify_caret(); }
 
 void HtmlDocument::touch_edit() {
     m_edit_dirty = true;
+    /* An edit is new content, not layout oscillation: refill the reflow
+     * budget, or after a few keystrokes request_reflow() goes quiet and
+     * the blocks below a grown paragraph stay where they were. */
+    m_reflow_budget = kReflowBudgetMax;
     notify_caret();
 }
 
@@ -5841,6 +6140,7 @@ void HtmlDocument::set_html(const std::string &html) {
                                    : nvgRGBA(228, 229, 236, 255);
     B.dark = dark_text_is_light;
 
+    m_track_src = m_editable;
     GumboOutput *out = gumbo_parse(html.c_str());
     if (!out || !out->root) { relayout(); return; }
     std::string css;
@@ -5854,6 +6154,8 @@ void HtmlDocument::set_html(const std::string &html) {
                    TextAlignment::Left);
     elem_memo_clear();
     gumbo_destroy_output(&kGumboDefaultOptions, out);
+    for (SrcLeaf &sl : m_src_leaves)
+        sl.snap = leaves_to_html({ static_cast<HtmlText *>(sl.leaf) });
 
     if (m_children.empty())
         new HtmlText(this, Document(), NVGcolor{ { { 0, 0, 0, 0 } } });

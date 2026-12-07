@@ -1,5 +1,6 @@
 #include "outgoing_mail.h"
 #include "attachment_widgets.h"
+#include "mail_format.h"
 
 #include <algorithm>
 #include <cctype>
@@ -42,6 +43,37 @@ std::vector<std::string> body_lines(const std::string &body) {
     return lines;
 }
 
+std::string lower(std::string s) {
+    for (char &c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+/* Contents of the original's <body>, preceded by any <style> blocks from
+ * its <head> so its CSS still applies inside the quote.  Without a <body>
+ * the markup is taken as a fragment. */
+std::string quotable_body(const std::string &html) {
+    const std::string low = lower(html);
+    size_t body = low.find("<body");
+    size_t open_end = body == std::string::npos ? std::string::npos
+                                                : low.find('>', body);
+    if (open_end == std::string::npos)
+        return html;
+    size_t close = low.rfind("</body");
+    if (close == std::string::npos || close < open_end) close = html.size();
+
+    std::string styles;
+    size_t p = 0;
+    while ((p = low.find("<style", p)) != std::string::npos && p < body) {
+        size_t end = low.find("</style", p);
+        if (end == std::string::npos) break;
+        size_t gt = low.find('>', end);
+        if (gt == std::string::npos) break;
+        styles += html.substr(p, gt + 1 - p) + "\n";
+        p = gt + 1;
+    }
+    return styles + html.substr(open_end + 1, close - open_end - 1);
+}
+
 void copy_visible_attachments(OutgoingMail &mail, const MailMessage &orig) {
     for (const MailAttachment *a : visible_attachments(orig))
         mail.attachments.push_back(*a);
@@ -64,6 +96,10 @@ OutgoingMail OutgoingMail::reply(const MailMessage &orig, const std::string &acc
     mail.in_reply_to = orig.message_id;
     mail.quote.preface.push_back("On " + orig.date + ", " + orig.from + " wrote:");
     mail.quote.lines = body_lines(orig.body);
+    if (!orig.html.empty() && html_is_parseable(orig.html)) {
+        mail.quote.html = orig.html;
+        mail.format = MailFormat::Html;
+    }
     copy_visible_attachments(mail, orig);
     return mail;
 }
@@ -82,6 +118,10 @@ OutgoingMail OutgoingMail::forward(const MailMessage &orig, const std::string &a
         mail.quote.preface.push_back("Subject: " + orig.subject);
     mail.quote.preface.push_back("");
     mail.quote.lines = body_lines(orig.body);
+    if (!orig.html.empty() && html_is_parseable(orig.html)) {
+        mail.quote.html = orig.html;
+        mail.format = MailFormat::Html;
+    }
     copy_visible_attachments(mail, orig);
     return mail;
 }
@@ -114,4 +154,30 @@ bool OutgoingMail::blank() const {
 std::string OutgoingMail::rfc822(const std::string &from) const {
     return build_rfc822_message(from, to, subject, body, in_reply_to,
                                 format, attachments);
+}
+
+std::string OutgoingMail::quote_html() const {
+    if (quote.preface.empty() && quote.lines.empty() && quote.html.empty())
+        return std::string();
+    std::string out = "<div class=\"nmail-quote\">\n";
+    for (const std::string &line : quote.preface)
+        out += line.empty() ? "<p><br></p>\n"
+                            : "<p>" + html_escape(line) + "</p>\n";
+    out += "<blockquote type=\"cite\" style=\"margin:0 0 0 0.8ex;"
+           "border-left:2px solid #c8c8d0;padding-left:1ex\">\n";
+    if (!quote.html.empty()) {
+        out += quotable_body(quote.html);
+    } else {
+        for (const std::string &line : quote.lines)
+            out += "<p>" + html_escape(line) + "</p>\n";
+    }
+    out += "\n</blockquote>\n</div>\n";
+    return out;
+}
+
+std::string OutgoingMail::reply_html() const {
+    return "<!DOCTYPE html>\n<html><body>\n"
+           /* Caret line plus two blank lines above the quote. */
+           "<div data-nmail-edit><p><br></p><p><br></p><p><br></p></div>\n" +
+           quote_html() + "</body></html>\n";
 }

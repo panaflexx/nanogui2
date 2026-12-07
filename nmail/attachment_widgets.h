@@ -389,6 +389,21 @@ inline std::string ellipsize(NVGcontext *ctx, const std::string &s, float max_w)
     return "\xE2\x80\xA6";
 }
 
+/* Dark styling for an attachment widget.  Inside an HtmlDocument it follows
+ * that document's text colour (the message view is always light); elsewhere,
+ * e.g. the compose window, it follows the UI theme. */
+inline bool att_widget_dark(const Widget *w) {
+    for (const Widget *p = w ? w->parent() : nullptr; p; p = p->parent())
+        if (auto *hd = dynamic_cast<const HtmlDocument *>(p)) {
+            NVGcolor t = hd->text_color();
+            return (t.r + t.g + t.b) > 1.5f;
+        }
+    if (const Theme *t = w ? w->theme() : nullptr)
+        return (t->m_text_color.r() + t->m_text_color.g() +
+                t->m_text_color.b()) > 1.5f;
+    return false;
+}
+
 class AttachmentChip : public Widget {
 public:
     std::function<void()> on_open;
@@ -476,10 +491,7 @@ public:
     virtual void draw(NVGcontext *ctx) override {
         const float x = (float)m_pos.x(), y = (float)m_pos.y();
         const float w = (float)m_size.x(), h = (float)m_size.y();
-        bool dark = false;
-        if (Theme *t = theme())
-            dark = (t->m_text_color.r() + t->m_text_color.g() +
-                    t->m_text_color.b()) > 1.5f;
+        const bool dark = att_widget_dark(this);
 
         const float sc = m_scale;
         if (m_hover || m_selected) {

@@ -460,6 +460,9 @@ public:
     /* ---- inline/remote images in the reading pane ---- */
     std::unordered_map<std::string, int>         m_img_tex;        // src -> nvg id
     std::unordered_map<std::string, std::string> m_remote_bytes;   // url -> bytes
+    /* HTML bodies of open composers; re-bound when a remote image lands.
+     * Each removes itself when its window goes (ComposeBodySlot). */
+    std::vector<HtmlDocument *>                  m_compose_docs;
     std::unordered_set<std::string>              m_remote_pending;
     std::unordered_set<std::string>              m_remote_failed;
     std::unordered_set<std::string>              m_doc_remotes;
@@ -857,7 +860,7 @@ public:
             if (m_save_btn) m_save_btn->set_enabled(false);
             m_images_btn->set_enabled(m_show_remote_images);
             Document doc;
-            parse_markdown(doc, "*Message moved to " + dest + "*", text_color(), 18.f);
+            parse_markdown(doc, "*Message moved to " + dest + "*", view_text_color(), 18.f);
             m_view->set_document(std::move(doc));
             m_view_scroll->set_scroll(0.0f);
         }
@@ -879,7 +882,7 @@ public:
             m_rendered_uid = 0;
             m_pending_uid = 0;
             Document doc;
-            parse_markdown(doc, "*No messages*", text_color(), 18.f);
+            parse_markdown(doc, "*No messages*", view_text_color(), 18.f);
             m_view->set_document(std::move(doc));
         }
         set_status(batch_done ? "Moved to " + dest
@@ -1102,6 +1105,8 @@ public:
                  * until each texture arrives. */
                 if (m_view)
                     m_view->bind_loaded_images();
+                for (HtmlDocument *d : m_compose_docs)
+                    d->bind_loaded_images();
                 update_image_status();
             } else {
                 /* Stop future loading: drop queued fetches that have not
@@ -1385,10 +1390,16 @@ public:
         return m_dark ? nvgRGBA(150, 152, 166, 255) : nvgRGBA(110, 110, 125, 255);
     }
 
+    /* The message view always stays light: mail HTML is authored for a
+     * light page, and we have no real dark-mode rendering for it.  Anything
+     * drawn into m_view uses these, not text_color()/meta_color(). */
+    static NVGcolor view_text_color() { return nvgRGBA(20, 20, 25, 255); }
+    static NVGcolor view_meta_color() { return nvgRGBA(110, 110, 125, 255); }
+    static NVGcolor view_bg_color()   { return nvgRGBA(250, 250, 252, 255); }
+
     void style_editor() {
-        m_view->set_background(m_dark ? nvgRGBA(30, 31, 38, 255)
-                                      : nvgRGBA(250, 250, 252, 255));
-        m_view->set_colors(text_color(), meta_color());
+        m_view->set_background(view_bg_color());
+        m_view->set_colors(view_text_color(), view_meta_color());
     }
 
     void show_welcome() {
@@ -1399,7 +1410,7 @@ public:
             "to begin.\n\n"
             "Messages and folders are pulled live from the server; "
             "nothing is cached locally.",
-            text_color(), 18.0f);
+            view_text_color(), 18.0f);
         m_view->set_document(std::move(doc));
     }
 
@@ -1410,11 +1421,8 @@ public:
         m_theme->m_split_divider_width = 2;
         m_theme_btn->set_icon(m_dark ? FA_SUN : FA_MOON);
         m_email_list->set_dark(m_dark);
-        style_editor();
-        if (m_has_message)
-            render_current();
-        else
-            show_welcome();
+        /* The message view is theme-independent (see style_editor()), so
+         * no re-render: that would also reset the scroll position. */
         perform_layout();
         redraw();
         /* Persist alongside the account settings (only once a config
@@ -1911,7 +1919,7 @@ public:
             shown().clear();
             m_email_list->set_emails({});
             Document doc;
-            parse_markdown(doc, "*Loading " + folder + "...*", text_color(), 18.0f);
+            parse_markdown(doc, "*Loading " + folder + "...*", view_text_color(), 18.0f);
             m_view->set_document(std::move(doc));
             set_folder_busy(true, "Opening " + folder + "..." + compressSuffix());
         }
@@ -1938,7 +1946,7 @@ public:
         Document doc;
         parse_markdown(doc, "*" + std::to_string(count) + " messages selected*\n\n"
                        "Delete, Junk or Mark as Read/Unread acts on all of them.",
-                       text_color(), 18.f);
+                       view_text_color(), 18.f);
         m_view->set_document(std::move(doc));
         m_view_scroll->set_scroll(0.0f);
         update_move_buttons();
@@ -2155,7 +2163,7 @@ public:
             if (m_save_btn) m_save_btn->set_enabled(false);
             if (show_placeholder) {
                 Document doc;
-                parse_markdown(doc, "*Message deleted*", text_color(), 18.f);
+                parse_markdown(doc, "*Message deleted*", view_text_color(), 18.f);
                 m_view->set_document(std::move(doc));
                 m_view_scroll->set_scroll(0.0f);
             }
@@ -2174,7 +2182,7 @@ public:
             m_rendered_uid = 0;
             m_pending_uid = 0;
             Document doc;
-            parse_markdown(doc, "*No messages*", text_color(), 18.f);
+            parse_markdown(doc, "*No messages*", view_text_color(), 18.f);
             m_view->set_document(std::move(doc));
         }
         update_move_buttons();
@@ -2351,12 +2359,10 @@ public:
         return ri;
     }
 
-    int create_image_texture(const std::string &src, const std::string &bytes) {
+    /* Decode image bytes to a new texture the caller owns (not cached). */
+    int decode_texture(const std::string &bytes) {
         if (bytes.empty())
             return 0;
-        auto cached = m_img_tex.find(src);
-        if (cached != m_img_tex.end())
-            return cached->second;
         int id = nvgCreateImageMem(nvg_context(), NVG_IMAGE_PREMULTIPLIED,
                                    (unsigned char *)bytes.data(),
                                    (int)bytes.size());
@@ -2369,6 +2375,16 @@ public:
                                        bytes.size(), rgba, w, h))
                 id = nvgCreateImageRGBA(nvg_context(), w, h, 0, rgba.data());
         }
+        return id > 0 ? id : 0;
+    }
+
+    int create_image_texture(const std::string &src, const std::string &bytes) {
+        if (bytes.empty())
+            return 0;
+        auto cached = m_img_tex.find(src);
+        if (cached != m_img_tex.end())
+            return cached->second;
+        int id = decode_texture(bytes);
         if (id <= 0)
             return 0;
         m_img_tex[src] = id;
@@ -2493,6 +2509,8 @@ public:
             if (m_view_scroll)
                 m_view_scroll->set_scroll(sc.y());
         }
+        for (HtmlDocument *d : m_compose_docs)
+            d->bind_loaded_images();
         update_image_status();
         pump_fetches();
     }
@@ -3689,19 +3707,40 @@ public:
         /* Preferred height is a comfortable editor. The minimum is lower
          * so this stretch row absorbs a short screen and the Send row stays
          * inside the window whether or not the formatting buttons are up. */
+        /* The body is always light, like the reading pane: mail HTML is
+         * authored for a light page. */
         struct ComposeBodySlot : Widget {
             TextEditor *editor = nullptr;
-            ScrollPanel *scroll = nullptr;
+            ZoomScrollPanel *scroll = nullptr;
             HtmlDocument *doc = nullptr;
-            Color bg;
-            ComposeBodySlot(Widget *parent, bool dark) : Widget(parent),
-                bg(dark ? Color(30, 31, 38, 255) : Color(250, 250, 252, 255)) {
+            NVGcontext *vg = nullptr;
+            /* Images in the HTML body.  Owned here, not in m_img_tex, so
+             * switching messages in the main window cannot free them while
+             * this window still draws them. */
+            std::vector<int> textures;
+            Color bg = Color(250, 250, 252, 255);
+            ComposeBodySlot(Widget *parent, NVGcontext *ctx)
+                : Widget(parent), vg(ctx) {
                 set_min_height(140);
                 editor = new TextEditor(this, TextEditor::Mode::RichText);
-                scroll = new ScrollPanel(this, ScrollPanel::ScrollTypes::Vertical);
+                /* Pinch, Ctrl+wheel and Ctrl +/-/0 zoom the HTML body.
+                 * Visual zoom like the reading pane (no re-wrap): zoomed
+                 * in, the page is wider than the window and two-finger
+                 * left/right pans it.  The caret pans the view to stay
+                 * visible while typing (HtmlText::scroll_caret). */
+                scroll = new ZoomScrollPanel(this, ZoomScrollPanel::ScrollTypes::Both);
+                scroll->set_reflow_on_zoom(false);
+                scroll->set_zoom_range(0.5, 3.0);
+                scroll->set_zoom_enabled(true);
                 doc = new HtmlDocument(scroll);
                 doc->set_editable(true);
                 scroll->set_visible(false);
+            }
+            std::function<void()> on_destroy;
+            ~ComposeBodySlot() override {
+                if (on_destroy) on_destroy();
+                if (vg)
+                    for (int id : textures) nvgDeleteImage(vg, id);
             }
             Vector2i preferred_size(NVGcontext *) const override {
                 return Vector2i(640, 300);
@@ -3723,14 +3762,17 @@ public:
                 Widget::draw(ctx);
             }
         };
-        auto *slot = new ComposeBodySlot(win, m_dark);
+        auto *slot = new ComposeBodySlot(win, nvg_context());
         TextEditor *body = slot->editor;
         HtmlDocument *html_doc = slot->doc;
         auto html_view = std::make_shared<bool>(false);
         body->set_read_only(false);
         body->set_background_color(slot->bg);
+        /* TextEditor defaults to a dark-page caret; the body is light. */
+        body->set_caret_color(Color(20, 20, 25, 255));
+        body->set_selection_color(Color(70, 110, 180, 90));
         Style bs;
-        bs.fgColor = text_color();
+        bs.fgColor = view_text_color();
         bs.fontSize = (float)m_config.compose_font_size;
         body->set_default_style(bs);
         body->set_padding(10);
@@ -3981,20 +4023,59 @@ public:
             Document *doc = body->document().get();
             const bool quoted = !mail.quote.preface.empty() || !mail.quote.lines.empty();
             if (!quoted && !mail.body.empty() && mail.format == MailFormat::Markdown) {
-                parse_markdown(*doc, mail.body, text_color(),
+                parse_markdown(*doc, mail.body, view_text_color(),
                                (float)m_config.compose_font_size);
-            } else if (!quoted && !mail.body.empty() && mail.format == MailFormat::Html) {
+            } else if ((!quoted && !mail.body.empty() && mail.format == MailFormat::Html)
+                       || !mail.quote.html.empty()) {
+                /* HTML is edited in place.  A reply or forward of an HTML
+                 * message is one document: an empty compose area, then the
+                 * original in a <blockquote type="cite">.  Only the blocks
+                 * the user changes are rewritten; the rest of the original
+                 * markup (tables, CSS) is sent as it came. */
                 *html_view = true;
                 body->set_visible(false);
                 slot->scroll->set_visible(true);
-                html_doc->set_colors(text_color(), meta_color());
-                html_doc->set_background(m_dark ? nvgRGBA(30, 31, 38, 255)
-                                                : nvgRGBA(250, 250, 252, 255));
-                html_doc->image_resolver = [this](const std::string &src) {
-                    return resolve_image(src);
+                html_doc->set_colors(view_text_color(), view_meta_color());
+                html_doc->set_background(view_bg_color());
+                auto inline_parts = std::make_shared<std::vector<MailAttachment>>();
+                for (const MailAttachment &a : m_current_message.attachments)
+                    if (!a.cid.empty() && !a.data.empty())
+                        inline_parts->push_back(a);
+                /* Inline cid: parts, and remote images when the user has
+                 * opted in to loading them (the same switch as the reading
+                 * pane): bytes already fetched for the message show at
+                 * once; the rest are fetched and bound as they land. */
+                html_doc->image_resolver = [this, slot, inline_parts](const std::string &src) {
+                    auto own = [this, slot](const std::string &bytes) {
+                        int id = decode_texture(bytes);
+                        if (id <= 0) return HtmlImageInfo{};
+                        slot->textures.push_back(id);
+                        return make_image_info(id);
+                    };
+                    if (src.rfind("cid:", 0) == 0) {
+                        const std::string cid = src.substr(4);
+                        for (const MailAttachment &a : *inline_parts)
+                            if (a.cid == cid) return own(a.data);
+                        return HtmlImageInfo{};
+                    }
+                    if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+                        if (!m_show_remote_images) return HtmlImageInfo{};
+                        auto it = m_remote_bytes.find(src);
+                        if (it != m_remote_bytes.end()) return own(it->second);
+                        queue_remote_fetch(src);
+                    }
+                    return HtmlImageInfo{};
+                };
+                m_compose_docs.push_back(html_doc);
+                auto alive = m_alive;
+                slot->on_destroy = [this, alive, html_doc] {
+                    if (!*alive) return;
+                    m_compose_docs.erase(std::remove(m_compose_docs.begin(),
+                                                     m_compose_docs.end(), html_doc),
+                                         m_compose_docs.end());
                 };
                 html_doc->set_editable(true);
-                html_doc->set_html(mail.body);
+                html_doc->set_html(quoted ? mail.reply_html() : mail.body);
             } else if (!quoted && !mail.body.empty()) {
                 doc->paragraphs.clear();
                 std::istringstream iss(mail.body);
@@ -4010,7 +4091,7 @@ public:
                 if (quoted) {
                     doc->addParagraph();
                     Style meta_s = bs;
-                    meta_s.fgColor = meta_color();
+                    meta_s.fgColor = view_meta_color();
                     for (const std::string &line : mail.quote.preface) {
                         if (line.empty()) doc->addParagraph();
                         else doc->addParagraph(line, meta_s);
@@ -4177,6 +4258,10 @@ public:
         win->set_size(Vector2i(0, 0));
         win->center();
         win->request_focus();
+        /* A reply or forward of HTML: caret in the compose area above the
+         * quote (the first editable block). */
+        if (*html_view && !mail.quote.html.empty())
+            html_doc->focus_editor();
     }
 
     /* Send on a one-shot thread (SMTP is a separate connection from the
@@ -4265,6 +4350,23 @@ public:
         }).detach();
     }
 
+    /* The non-root window holding keyboard focus (a composer, Accounts),
+     * or null when focus is in the main window. */
+    Window *focused_dialog() const {
+        for (Widget *w : m_focus_path)
+            if (auto *win = dynamic_cast<Window *>(w))
+                return win->is_root() ? nullptr : win;
+        return nullptr;
+    }
+
+    static ZoomScrollPanel *find_zoom_panel(Widget *w) {
+        if (!w || !w->visible()) return nullptr;
+        if (auto *z = dynamic_cast<ZoomScrollPanel *>(w)) return z;
+        for (Widget *c : w->children())
+            if (ZoomScrollPanel *z = find_zoom_panel(c)) return z;
+        return nullptr;
+    }
+
     virtual bool keyboard_event(int key, int scancode,
                                 int action, int modifiers) override {
         /* Quit before a focused text field can swallow the key. Command+Q
@@ -4304,23 +4406,30 @@ public:
             save_current_email();
             return true;
         }
-        // Ctrl/Cmd +/-/0 zoom (20% per step, visual via ZoomScrollPanel, not reflow)
-        if ((modifiers & SYSTEM_COMMAND_MOD) && action == GLFW_PRESS && m_view_scroll) {
-            Vector2i anchor = Vector2i(m_view_scroll->width()/2, m_view_scroll->height()/2);
-            if (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD) {
-                m_view_scroll->zoom_by(1.2, anchor);
-                char buf[64]; std::snprintf(buf, sizeof(buf), "Zoom %.0f%%", m_view_scroll->zoom()*100.0);
-                set_status(buf); redraw(); return true;
+        // Ctrl/Cmd +/-/0 zoom (20% per step) whichever window has focus:
+        // the reading pane, or a composer's HTML body.  A dialog with
+        // nothing zoomable takes the key and does nothing, rather than
+        // zooming the message behind it.
+        if ((modifiers & SYSTEM_COMMAND_MOD) && action == GLFW_PRESS &&
+            (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD ||
+             key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT ||
+             key == GLFW_KEY_0 || key == GLFW_KEY_KP_0)) {
+            Window *dlg = focused_dialog();
+            ZoomScrollPanel *zt = dlg ? find_zoom_panel(dlg) : m_view_scroll;
+            if (!zt) return dlg != nullptr;
+            Vector2i anchor = Vector2i(zt->width()/2, zt->height()/2);
+            if (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0)
+                zt->reset_view();
+            else
+                zt->zoom_by(key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD
+                                ? 1.2 : 1.0/1.2, anchor);
+            if (!dlg) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "Zoom %.0f%%", zt->zoom()*100.0);
+                set_status(buf);
             }
-            if (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT) {
-                m_view_scroll->zoom_by(1.0/1.2, anchor);
-                char buf[64]; std::snprintf(buf, sizeof(buf), "Zoom %.0f%%", m_view_scroll->zoom()*100.0);
-                set_status(buf); redraw(); return true;
-            }
-            if (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0) {
-                m_view_scroll->reset_view();
-                set_status("Zoom 100%"); redraw(); return true;
-            }
+            redraw();
+            return true;
         }
         return false;
     }

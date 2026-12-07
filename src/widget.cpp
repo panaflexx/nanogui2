@@ -281,8 +281,14 @@ bool Widget::zoom_event(double magnification, const Vector2i& pos) {
         if (!child->visible())
             continue;
         Vector2i rel = pos - m_pos;
-        if (child->contains(rel) && child->zoom_event(magnification, rel))
+        if (!child->contains(rel))
+            continue;
+        if (child->zoom_event(magnification, rel))
             return true;
+        /* Windows are opaque: a pinch over a window it declines must not
+         * fall through to the window underneath. */
+        if (dynamic_cast<Window *>(child))
+            return false;
     }
     return false;
 }

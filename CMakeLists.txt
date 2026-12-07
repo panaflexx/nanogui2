@@ -686,6 +686,11 @@ if (NANOGUI_BUILD_GLFW)
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ext/glfw/include")
 endif()
 
+# dlopen (libdbus-1 for the XDG portal file chooser); libc on glibc >= 2.34.
+if (UNIX AND NOT APPLE)
+  list(APPEND NANOGUI_LIBS ${CMAKE_DL_LIBS})
+endif()
+
 if (NANOGUI_BUILD_SHARED)
   target_link_libraries(nanogui PRIVATE ${NANOGUI_LIBS})
   set_property(TARGET nanogui PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
