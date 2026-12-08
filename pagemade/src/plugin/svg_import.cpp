@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <unordered_map>
 
 namespace pagemade {
 
@@ -1416,7 +1417,16 @@ bool shape_geometry(const XmlNode &el, const Style &st, const Viewport &vp, Path
     return true;
 }
 
+/* Interned clips by content hash: finding an equal clip was a scan of
+ * every clip so far (k clipped elements: k^2 path comparisons). Clips are
+ * only appended during an import, and never change once made. */
+struct ClipIndex {
+    std::unordered_multimap<uint64_t, int> by_hash;
+    size_t indexed = 0;                  // scene.clips[0, indexed) are in by_hash
+};
+
 struct Decode {
+    ClipIndex *clip_index = nullptr;     // owned by the import; written through a const Decode
     const Viewport *vp = nullptr;
     const std::vector<Rule> *rules = nullptr;
     const std::map<std::string, Grad> *grads = nullptr;
@@ -1499,6 +1509,50 @@ bool same_clip(const ClipLayers &a, const ClipLayers &b) {
     return true;
 }
 
+uint64_t clip_hash(const ClipLayers &c) {
+    uint64_t h = 1469598103934665603ull;            // FNV-1a
+    auto mix = [&](const void *p, size_t n) {
+        const unsigned char *b = (const unsigned char *) p;
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+    };
+    const size_t layers = c.size();
+    mix(&layers, sizeof layers);
+    for (const auto &layer : c) {
+        const size_t paths = layer.size();
+        mix(&paths, sizeof paths);
+        for (const ClipPath &cp : layer) {
+            const int rule = (int) cp.rule;
+            mix(&rule, sizeof rule);
+            for (const PathCmd &p : cp.path) {
+                const int kind = (int) p.kind;
+                const float v[6] = {p.x, p.y, p.cx1, p.cy1, p.cx2, p.cy2};
+                mix(&kind, sizeof kind);
+                mix(v, sizeof v);
+            }
+        }
+    }
+    return h;
+}
+
+/* The index of a clip equal to `layers`, adding it when there is none */
+int intern_clip(VectorScene &scene, ClipIndex &ix, ClipLayers &&layers) {
+    for (; ix.indexed < scene.clips.size(); ++ix.indexed)
+        ix.by_hash.emplace(clip_hash(scene.clips[ix.indexed]), (int) ix.indexed);
+    const uint64_t h = clip_hash(layers);
+    auto range = ix.by_hash.equal_range(h);
+    for (auto it = range.first; it != range.second; ++it)
+        if (same_clip(scene.clips[(size_t) it->second], layers))
+            return it->second;
+    scene.clips.push_back(std::move(layers));
+    const int idx = (int) scene.clips.size() - 1;
+    ix.by_hash.emplace(h, idx);
+    ix.indexed = scene.clips.size();
+    return idx;
+}
+
 /* Drop paint-order entries for content an empty clip erased. Shape
  * indices at or after `first` are the tail that is about to be removed.
  * Text from `text0` and pictures whose stand-in is in that tail go too. */
@@ -1574,6 +1628,8 @@ void apply_clip(VectorScene &scene, size_t first, size_t text0, const std::strin
     /* Shapes that shared a clip share the new one, and so do siblings
      * that name the same <clipPath> in the same space: a renderer sets a
      * clip up once for a run of shapes that share it. */
+    ClipIndex local_ix;
+    ClipIndex &ix = dc.clip_index ? *dc.clip_index : local_ix;
     std::map<int, int> made;
     for (size_t i = first; i < scene.shapes.size(); ++i) {
         const int old = scene.shapes[i].clip;
@@ -1582,15 +1638,7 @@ void apply_clip(VectorScene &scene, size_t first, size_t text0, const std::strin
             ClipLayers layers = old >= 0 && (size_t) old < scene.clips.size() ? scene.clips[(size_t) old]
                                                                               : ClipLayers();
             layers.insert(layers.end(), add.begin(), add.end());
-            int idx = -1;
-            for (size_t k = 0; k < scene.clips.size() && idx < 0; ++k)
-                if (same_clip(scene.clips[k], layers))
-                    idx = (int) k;
-            if (idx < 0) {
-                scene.clips.push_back(std::move(layers));
-                idx = (int) scene.clips.size() - 1;
-            }
-            m = made.emplace(old, idx).first;
+            m = made.emplace(old, intern_clip(scene, ix, std::move(layers))).first;
         }
         scene.shapes[i].clip = m->second;
     }
@@ -1598,11 +1646,7 @@ void apply_clip(VectorScene &scene, size_t first, size_t text0, const std::strin
         ClipLayers layers = old >= 0 && (size_t) old < scene.clips.size() ? scene.clips[(size_t) old]
                                                                           : ClipLayers();
         layers.insert(layers.end(), add.begin(), add.end());
-        for (size_t k = 0; k < scene.clips.size(); ++k)
-            if (same_clip(scene.clips[k], layers))
-                return (int) k;
-        scene.clips.push_back(std::move(layers));
-        return (int) scene.clips.size() - 1;
+        return intern_clip(scene, ix, std::move(layers));
     };
     for (size_t i = text0; i < scene.texts.size(); ++i)
         scene.texts[i].clip = intern(scene.texts[i].clip);
@@ -1916,6 +1960,8 @@ void walk(const XmlNode &el, const Transform &parent, float parent_a, const Styl
 }
 
 bool sniff_svg(const uint8_t *data, size_t n) {
+    if (!data)
+        return false;
     size_t i = 0;
     if (n >= 3 && data && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
         i = 3;
@@ -2008,7 +2054,9 @@ public:
                 px_to_pt = 1.f;
         }
         const Viewport vp = make_viewport(root, nullptr, px_to_pt);
+        ClipIndex clip_index;
         Decode dc;
+        dc.clip_index = &clip_index;
         dc.vp = &vp;
         dc.rules = &rules;
         dc.grads = &grads;

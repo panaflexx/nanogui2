@@ -105,7 +105,9 @@
 #include <map>
 #include <cctype>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -116,6 +118,7 @@
 #include <direct.h>
 #else
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -1222,20 +1225,32 @@ public:
             m_pdf_job->cancel = true;
         if (m_import_job)
             m_import_job->cancel = true;
-        while (m_import_thread.joinable() || m_import_job) {
-            nanogui::process_async();        // the completion joins the thread
-            if (!m_import_thread.joinable() && !m_import_job)
-                break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+        /* Cancel is only seen between steps; a step stuck in a read (a
+         * linked file on a dead network mount) never comes back. Past the
+         * deadline the worker can't be joined, and freeing the stores it
+         * uses would crash it, so end the process instead of hanging quit.
+         * Nothing after this point writes the user's data. */
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        auto pump_until = [&](const std::function<bool()> &busy, const char *what) {
+            while (busy()) {
+                nanogui::process_async();    // the completion joins the thread
+                if (!busy())
+                    break;
+                if (std::chrono::steady_clock::now() > deadline) {
+                    std::fprintf(stderr, "pagemade: the %s didn't stop; quitting without it\n",
+                                 what);
+                    std::fflush(stderr);
+                    std::_Exit(0);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        };
+        pump_until([this] { return m_import_thread.joinable() || m_import_job != nullptr; },
+                   "import");
         /* Also an export not yet started (its start is two async turns
          * away): start_pdf_job sees m_shutting_down and only clears up. */
-        while (m_pdf_thread.joinable() || m_pdf_job) {
-            nanogui::process_async();
-            if (!m_pdf_thread.joinable() && !m_pdf_job)
-                break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+        pump_until([this] { return m_pdf_thread.joinable() || m_pdf_job != nullptr; },
+                   "PDF export");
         /* Tool windows' loaders read m_images. Dispose them before the
          * members die: Screen destroys its children afterwards. A torn-off
          * tab is its own window, so every live one parented here goes. */
@@ -1474,8 +1489,10 @@ public:
             ImportedPublication r = import_publication(std::move(bytes), name, file_uri(path), &m_fonts);
             return finish_import(name, r);
         }
-        if (m_import_job)
-            return false;                    // one at a time
+        if (m_import_job) {                  // one at a time
+            set_note("wait for the import that's already running");
+            return false;
+        }
         auto job = std::make_shared<ImportJob>();
         m_import_job = job;
         auto *d = new ModalDialog(this, "Importing “" + name + "”");
@@ -4093,8 +4110,10 @@ public:
 
     void run_pdf_export(const std::string &path, const PdfSettings &settings,
                         const std::string &title, std::function<void(bool ok, bool cancelled)> done) {
-        if (m_pdf_job)
-            return;                      // one at a time
+        if (m_pdf_job) {                 // one at a time
+            set_note("wait for the PDF that's already being written");
+            return;
+        }
         auto job = std::make_shared<PdfJob>();
         m_pdf_job = job;
 
@@ -4384,8 +4403,12 @@ public:
         /* file_dialog() returns ACP paths (GetSaveFileNameA), same as this. */
         ShellExecuteA(nullptr, "open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
+        /* Double fork: the middle child exits at once and is reaped here;
+         * the viewer is re-parented to init, so no zombie is left behind. */
         pid_t pid = fork();
         if (pid == 0) {
+            if (fork() != 0)
+                _exit(0);
             setsid();
             int fd = open("/dev/null", O_RDWR);
             if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
@@ -4395,6 +4418,13 @@ public:
             execlp("xdg-open", "xdg-open", path.c_str(), (char *) nullptr);
 #endif
             _exit(127);
+        }
+        if (pid < 0) {
+            set_note("couldn't open " + nanogui::fs::filename(path) + ": " + std::strerror(errno));
+            return;
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
 #endif
     }
@@ -4462,24 +4492,45 @@ public:
             print.first_page = first;
             print.last_page = last;
         }
+        /* The whole document goes to this file: a private place, unique to
+         * this process and print, so another user can't read it and two
+         * instances can't remove each other's. */
 #if defined(_WIN32)
-        const std::string path = "pagemade-print.pdf";
+        char tmp_dir[MAX_PATH + 1] = {0};
+        const DWORD tn = GetTempPathA(sizeof tmp_dir, tmp_dir);
+        const std::string spool_dir;     // the user's own %TEMP%: nothing to remove
+        const std::string path = std::string(tn > 0 && tn <= MAX_PATH ? tmp_dir : ".\\") +
+                                 "pagemade-print-" + std::to_string((unsigned long) GetCurrentProcessId()) +
+                                 "-" + std::to_string(++m_print_seq) + ".pdf";
 #else
-        const std::string path = "/tmp/pagemade-print-" + std::to_string((int) getpid()) + "-"
-                                 + std::to_string(++m_print_seq) + ".pdf";
+        const char *tmp_env = std::getenv("TMPDIR");
+        std::string dir_template = std::string(tmp_env && tmp_env[0] ? tmp_env : "/tmp") +
+                                   "/pagemade-print-XXXXXX";
+        if (!mkdtemp(dir_template.data())) {     // 0700: only this user
+            set_note(std::string("print failed: couldn't make a spool folder: ") +
+                     std::strerror(errno));
+            return;
+        }
+        const std::string spool_dir = dir_template;
+        const std::string path = spool_dir + "/print-" + std::to_string(++m_print_seq) + ".pdf";
 #endif
         const std::string printer = choice.printer;
         const int copies = std::clamp(choice.copies, 1, 99);
         const std::string title = doc_name();
         run_pdf_export(path, print, "Preparing to Print",
-                       [this, path, printer, copies, title](bool ok, bool cancelled) {
-            if (cancelled) {
+                       [this, path, spool_dir, printer, copies, title](bool ok, bool cancelled) {
+            auto clean_up = [&] {
                 std::remove(path.c_str());
+                if (!spool_dir.empty())
+                    std::remove(spool_dir.c_str());     // empty by now
+            };
+            if (cancelled) {
+                clean_up();
                 set_note("print cancelled");
                 return;
             }
             if (!ok) {
-                std::remove(path.c_str());
+                clean_up();
                 set_note("print failed: could not write the PDF");
                 return;
             }
@@ -4488,7 +4539,7 @@ public:
             req.copies = copies;
             req.title = title;
             const std::string err = print_pdf(path, req);
-            std::remove(path.c_str());
+            clean_up();
             if (!err.empty())
                 set_note("print failed: " + err);
             else if (printer.empty())

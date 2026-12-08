@@ -6,6 +6,7 @@
 #include "composer/font.h"
 #include "composer/utf8.h"
 #include "drawlist.h"
+#include "file_replace.h"
 #include "image.h"
 #include "image_color.h"
 #include "page.h"
@@ -177,10 +178,10 @@ struct Writer {
             std::remove(m_tmp.c_str());
             return false;
         }
-#if defined(_WIN32)
-        std::remove(m_path.c_str());     // rename doesn't replace on Windows
-#endif
-        if (std::rename(m_tmp.c_str(), m_path.c_str()) != 0) {
+        /* Replaces without deleting the old PDF first; a failure leaves
+         * the old one and drops the temporary (the export can be redone). */
+        std::string why;
+        if (!flush_and_replace(m_tmp, m_path, &why)) {
             std::remove(m_tmp.c_str());
             return false;
         }

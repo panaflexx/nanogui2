@@ -1364,6 +1364,9 @@ size_t PageDoc::duplicate_pages(size_t first, size_t count) {
         copy.hidden = pages[p].hidden;
         copy.guides = pages[p].guides;
         copy.master = pages[p].master;   // a section doesn't start again
+        /* Master item ids (not page ids): the copy keeps the master items
+         * the source let go of, or the next sync would bring them back. */
+        copy.master_hidden = pages[p].master_hidden;
         for (const Item &o : pages[p].items) {
             Item it = o;
             it.id = next_id++;

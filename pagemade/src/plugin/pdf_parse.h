@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -154,7 +155,10 @@ private:
     bool rebuild();                      // scan for "n g obj" when the xref is broken
     bool parse_at(size_t offset, int num, Object &out) const;
     bool load_object_stream(int num) const;
-    void collect_pages(const Object &node, const Object &inherited, int depth);
+    /* `seen`: the /Pages nodes already walked. A tree shares none; a DAG
+     * that does would be walked once per path (exponential). */
+    void collect_pages(const Object &node, const Object &inherited, int depth,
+                       std::set<const Object *> &seen);
 
     /* The file, borrowed */
     struct View {
@@ -168,6 +172,14 @@ private:
     Object m_trailer;
     mutable std::map<int, Object> m_cache;
     mutable std::map<int, bool> m_loading;     // cycle guard
+    /* How deep object() is nested: an object stream inside an object
+     * stream, or a /Length that names a stream with its own /Length,
+     * recurses once per link; a long chain would overflow the stack. */
+    mutable int m_object_depth = 0;
+    /* Decoded bytes this document may still produce, all streams and all
+     * filter stages together: the per-stream cap alone lets a few KB of
+     * file ask for 1 GiB again and again. Set by open(). */
+    mutable uint64_t m_decode_budget = 0;
     std::vector<Object> m_pages;
 };
 

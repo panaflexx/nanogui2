@@ -2509,6 +2509,32 @@ static void test_docfile(const FontLibrary &fonts) {
           "write a foreign package");
     OpenResult foreign = open_document(bad, fonts);
     CHECK(!foreign.ok, "the wrong mimetype is refused");
+    {
+        const std::string big(1u << 20, 'x');
+        CHECK(write_zip(bad, big.c_str(), "{\"format\":\"pagemade\",\"version\":1}"),
+              "write a package with a huge mimetype");
+        OpenResult huge = open_document(bad, fonts);
+        CHECK(!huge.ok && huge.error.size() < 200,
+              "a huge mimetype is refused with a short message (%zu)", huge.error.size());
+    }
+    {
+        const char *odd_json =
+            "{\"format\":\"pagemade\",\"version\":1,\"pages\":[{\"items\":["
+            "{\"id\":3,\"type\":\"shape\",\"shape\":\"rectangle\",\"w\":10,\"h\":10,"
+            "\"xf\":[1e999,0,0,1,5,5],\"fill\":{\"tint\":500}}]}]}";
+        CHECK(write_zip(bad, kPublicationMimeType, odd_json), "write a package with odd numbers");
+        OpenResult odd = open_document(bad, fonts);
+        CHECK(odd.ok && odd.doc.pages.size() == 1 && odd.doc.pages[0].items.size() == 1,
+              "a package with odd numbers opens: %s", odd.error.c_str());
+        if (odd.ok && !odd.doc.pages.empty() && !odd.doc.pages[0].items.empty()) {
+            const Item &it = odd.doc.pages[0].items[0];
+            CHECK(std::isfinite(it.xf.a) && std::isfinite(it.xf.e),
+                  "a non-finite transform is dropped on open");
+            const Shape *sh = it.shape();
+            CHECK(sh && sh->fill.tint == 100.f, "a tint is clamped on open (%g)",
+                  sh ? sh->fill.tint : -1.f);
+        }
+    }
     CHECK(write_zip(bad, kPublicationMimeType, "{\"format\":\"other\",\"version\":1}"),
           "write a package with the wrong document");
     CHECK(!open_document(bad, fonts).ok, "a non-pagemade document.json is refused");
@@ -6716,6 +6742,79 @@ static void test_pdf_import(const FontLibrary &fonts) {
     CHECK(spot == 1, "the spot color goes through its PostScript tint transform");
     CHECK(gs.skipped.empty(), "nothing skipped (%s)", gs.skipped.empty() ? "" : gs.skipped[0].c_str());
 
+    /* Hostile PDFs: each of these crashed, hung or ran out of memory */
+    {
+        auto pdf_page = [](const std::string &resources, const std::string &body,
+                           const std::string &extra) {
+            std::string p = "%PDF-1.4\n";
+            p += "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n";
+            p += "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n";
+            p += "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+                 "/Resources << " + resources + " >> >> endobj\n";
+            p += "4 0 obj << /Length " + std::to_string(body.size()) + " >> stream\n" + body +
+                 "\nendstream endobj\n";
+            p += extra;
+            p += "trailer << /Root 1 0 R >>\n%%EOF\n";
+            return p;
+        };
+        /* INT64_MIN / -1 in a type 4 function trapped (SIGFPE) */
+        const std::string fpe = "{ 9.3e18 -1 idiv pop 9.3e18 -1 mod pop 1e300 70 bitshift pop "
+                                "0 exch dup 0 exch }";
+        std::string p = pdf_page("/ColorSpace << /CS1 [/Separation /Spot /DeviceCMYK 5 0 R] >>",
+                                 "/CS1 cs 0.5 scn 0 0 50 50 re f",
+                                 "5 0 obj << /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] /Length " +
+                                     std::to_string(fpe.size()) + " >> stream\n" + fpe + "\nendstream endobj\n");
+        VectorScene hs;
+        CHECK(vector_loader().decode((const uint8_t *) p.data(), p.size(), &hs, &err),
+              "a PostScript function dividing INT64_MIN by -1 doesn't crash: %s", err.c_str());
+
+        /* A page tree whose nodes share their kids: 2^60 paths to an empty
+         * node, so no page ever trips the page-count cap */
+        std::string dag = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 9 0 R >> endobj\n"
+                          "9 0 obj << /Type /Pages /Kids [10 0 R 3 0 R] >> endobj\n";
+        for (int i = 10; i < 70; ++i)
+            dag += std::to_string(i) + " 0 obj << /Type /Pages /Kids [" + std::to_string(i + 1) + " 0 R " +
+                   std::to_string(i + 1) + " 0 R] >> endobj\n";
+        dag += "70 0 obj << /Type /Pages /Kids [] >> endobj\n"
+               "3 0 obj << /Type /Page /MediaBox [0 0 100 100] >> endobj\n"
+               "trailer << /Root 1 0 R >>\n%%EOF\n";
+        VectorScene ds;
+        CHECK(vector_loader().decode((const uint8_t *) dag.data(), dag.size(), &ds, &err),
+              "a page tree that shares its kids opens at once: %s", err.c_str());
+
+        /* A /Length that names a stream whose /Length names the next: one
+         * stack frame per link */
+        std::string chain = pdf_page("", "0 0 10 10 re f", "");
+        chain.erase(chain.rfind("trailer"));
+        for (int i = 100; i < 100100; ++i)
+            chain += std::to_string(i) + " 0 obj << /Length " + std::to_string(i + 1) +
+                     " 0 R >> stream\nx\nendstream endobj\n";
+        chain += "4 0 obj << /Length 100 0 R >> stream\n0 0 10 10 re f\nendstream endobj\n";
+        chain += "trailer << /Root 1 0 R >>\n%%EOF\n";
+        VectorScene cs;
+        vector_loader().decode((const uint8_t *) chain.data(), chain.size(), &cs, &err);
+        CHECK(true, "a 100000-link /Length chain doesn't overflow the stack");
+
+        /* An absurd BitsPerComponent sized a buffer in exabytes, or looped
+         * a million times a sample */
+        p = pdf_page("/XObject << /Im1 5 0 R >>", "q 100 0 0 100 0 0 cm /Im1 Do Q",
+                     "5 0 obj << /Type /XObject /Subtype /Image /Width 10000 /Height 10000 "
+                     "/ColorSpace /DeviceGray /BitsPerComponent 1000000 /Length 1 >> stream\nx\nendstream endobj\n");
+        VectorScene bs;
+        CHECK(vector_loader().decode((const uint8_t *) p.data(), p.size(), &bs, &err) && bs.images.empty(),
+              "an image with an illegal BitsPerComponent is refused (%zu)", bs.images.size());
+
+        /* Two million `q`: each copied the graphics state */
+        std::string qs;
+        for (int i = 0; i < 2000000; ++i)
+            qs += "q ";
+        qs += "0 0 10 10 re f";
+        p = pdf_page("", qs, "");
+        VectorScene qsc;
+        CHECK(vector_loader().decode((const uint8_t *) p.data(), p.size(), &qsc, &err) && qsc.shapes.size() == 1,
+              "a flood of q is bounded and the page still draws (%zu)", qsc.shapes.size());
+    }
+
     /* Extend: an axial shading without it paints nothing past its axis
      * (PDF's default); with [true true] the end colors go on */
     {
@@ -7846,6 +7945,17 @@ static void test_masters(const FontLibrary &fonts) {
     for (const Item &it : doc.pages[0].items)
         rules0 += it.master_item == rule_id;
     CHECK(rules0 == 0, "a deleted override doesn't come back on the next sync");
+    {
+        /* Two pages copied, so page 0's copy (index 2) is a right page too */
+        PageDoc dup = doc;
+        CHECK(dup.duplicate_pages(0, 2) == 2, "duplicate a page that let a master item go");
+        dup.sync_masters();
+        size_t rules_dup = 0;
+        for (const Item &it : dup.pages[2].items)
+            rules_dup += it.master_item == rule_id;
+        CHECK(rules_dup == 0 && dup.pages[2].master_hidden == doc.pages[0].master_hidden,
+              "a duplicated page keeps the master items its source let go (%zu)", rules_dup);
+    }
     ItemId on2 = 0;
     for (const Item &it : doc.pages[2].items)
         if (it.master_item == rule_id)

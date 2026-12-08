@@ -88,7 +88,7 @@ bool Lexer::token(Object &out) {
     const uint8_t c = m_d[m_pos];
     if (c == '(') {                      // a literal string, parentheses balanced
         ++m_pos;
-        int depth = 1;
+        size_t depth = 1;                // can't wrap: bounded by the input size
         std::string s;
         while (m_pos < m_n) {
             uint8_t ch = m_d[m_pos++];
@@ -202,6 +202,9 @@ bool Lexer::token(Object &out) {
     if (numeric && s != "-" && s != "+" && s != ".") {
         out.type = dot ? Type::Real : Type::Int;
         out.number = std::strtod(s.c_str(), nullptr);
+        /* A few hundred digits overflow to inf; drawing takes these as
+         * float, so keep them inside float's finite range */
+        out.number = std::clamp(out.number, -3.0e38, 3.0e38);
         return true;
     }
     if (s == "true" || s == "false") {
@@ -567,6 +570,9 @@ bool Document::open(const uint8_t *data, size_t n, std::string *error) {
     m_bytes = View{data, n};
     m_xref.clear();
     m_cache.clear();
+    m_loading.clear();
+    m_object_depth = 0;
+    m_decode_budget = ((uint64_t) 4 << 30) + 64 * (uint64_t) n;
     m_pages.clear();
     m_trailer = Object();
     const size_t head = std::min<size_t>(n, 1024);
@@ -602,7 +608,8 @@ bool Document::open(const uint8_t *data, size_t n, std::string *error) {
     }
     const Object &root = get(m_trailer, "Root");
     const Object &pages = get(root, "Pages");
-    collect_pages(pages, Object(), 0);
+    std::set<const Object *> seen;
+    collect_pages(pages, Object(), 0, seen);
     if (m_pages.empty()) {
         if (error)
             *error = "the PDF has no pages";
@@ -731,6 +738,10 @@ bool Document::read_xref_stream(size_t at, std::string *error, int depth) {
                 e.kind = Entry::Plain;
                 e.offset = (size_t) f2;
             } else if (type == 2) {
+                /* Object numbers are int: a wider value can't name a real
+                 * stream, and a narrowed one would name the wrong one */
+                if (f2 > 2147483647u || f3 > 2147483647u)
+                    continue;
                 e.kind = Entry::InStream;
                 e.stream = (int) f2;
                 e.index = (int) f3;
@@ -831,9 +842,15 @@ const Object &Document::object(int num) const {
     if (c != m_cache.end())
         return c->second;
     auto e = m_xref.find(num);
-    if (e == m_xref.end() || e->second.kind == Entry::Free || m_loading[num])
+    if (e == m_xref.end() || e->second.kind == Entry::Free || m_loading[num] ||
+        m_object_depth >= 32)
         return null_object();
     m_loading[num] = true;
+    struct Depth {
+        int &d;
+        explicit Depth(int &d_) : d(d_) { ++d; }
+        ~Depth() { --d; }
+    } depth_guard(m_object_depth);
     Object o;
     if (e->second.kind == Entry::Plain) {
         if (parse_at(e->second.offset, num, o))
@@ -923,7 +940,8 @@ bool Document::rebuild() {
     return m_trailer.get("Root") != nullptr;
 }
 
-void Document::collect_pages(const Object &node, const Object &inherited, int depth) {
+void Document::collect_pages(const Object &node, const Object &inherited, int depth,
+                             std::set<const Object *> &seen) {
     if (depth > 64 || !node.dict || m_pages.size() > 100000)
         return;
     /* What a page inherits from its ancestors */
@@ -939,11 +957,14 @@ void Document::collect_pages(const Object &node, const Object &inherited, int de
             (*inh.dict)[k] = *v;
     const Object &kids = get(node, "Kids");
     if (kids.is(Type::Array) && !get(node, "Type").is_name("Page")) {
+        /* Cached objects live in a std::map, so the address is the identity */
+        if (!seen.insert(&node).second)
+            return;
         for (size_t i = 0; i < kids.size(); ++i) {
             const Object &kid = resolve(kids[i]);
             if (&kid == &node)
                 continue;
-            collect_pages(kid, inh, depth + 1);
+            collect_pages(kid, inh, depth + 1, seen);
         }
         return;
     }
@@ -978,10 +999,14 @@ bool Document::stream_bytes(const Object &stream, std::string &out, std::string 
             parms.push_back(p.is(Type::Array) ? &resolve(p[i]) : &p);
         }
     }
+    if (filters.size() > 8)
+        return false;                    // real files chain one to three
     for (size_t i = 0; i < filters.size(); ++i) {
         const std::string &name = filters[i];
         const Object &parm = *parms[i];
         std::string next;
+        if (m_decode_budget == 0)
+            return false;                // this document has decoded enough
         if (name == "FlateDecode" || name == "Fl" || name == "LZWDecode" || name == "LZW") {
             const bool flate = name[0] == 'F';
             const bool ok = flate ? flate_decode(out, next)
@@ -1010,6 +1035,12 @@ bool Document::stream_bytes(const Object &stream, std::string &out, std::string 
         } else {
             return false;                // a filter this reader doesn't know
         }
+        if (next.size() > m_decode_budget) {
+            m_decode_budget = 0;
+            out.clear();
+            return false;
+        }
+        m_decode_budget -= next.size();
         out = std::move(next);
     }
     return true;

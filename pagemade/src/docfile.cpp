@@ -6,6 +6,7 @@
  * with dict.h.
  */
 #include "docfile.h"
+#include "file_replace.h"
 #include "json_util.h"
 #include "uri.h"
 
@@ -296,6 +297,7 @@ struct FontRef {
 
 std::vector<FontRef> used_fonts(const PageDoc &doc, const FontLibrary &fonts) {
     std::vector<FontRef> out;
+    std::set<std::pair<std::string, std::string>> seen;   // family, style
     for (const StoryEntry &se : doc.stories)
         for (const Paragraph &p : se.story.paragraphs)
             for (const Run &r : p.runs) {
@@ -317,10 +319,7 @@ std::vector<FontRef> used_fonts(const PageDoc &doc, const FontLibrary &fonts) {
                     name = r.style.face.empty()
                         ? FontLibrary::style_name(r.style.bold, r.style.italic)
                         : r.style.face;
-                bool seen = false;
-                for (const FontRef &f : out)
-                    seen |= f.family == r.style.family && f.style == name;
-                if (!seen)
+                if (seen.emplace(r.style.family, name).second)
                     out.push_back({r.style.family, name, font});
             }
     return out;
@@ -965,6 +964,7 @@ ParaStyle read_para_style(const DictValue *o) {
 Paint read_paint(const DictValue *o, Paint p) {
     get(o, "swatch", p.swatch);
     get(o, "tint", p.tint);
+    p.tint = std::isfinite(p.tint) ? std::clamp(p.tint, 0.f, 100.f) : 100.f;
     return p;
 }
 
@@ -1036,6 +1036,10 @@ bool read_item(const DictValue *o, Item &it) {
     get(o, "h", it.h);
     float xf[6] = {1, 0, 0, 1, 0, 0};
     floats(o, "xf", xf, 6);
+    if (!std::all_of(xf, xf + 6, [](float v) { return std::isfinite(v); })) {
+        const float identity[6] = {1, 0, 0, 1, 0, 0};
+        std::copy(identity, identity + 6, xf);
+    }
     it.xf = {xf[0], xf[1], xf[2], xf[3], xf[4], xf[5]};
     std::string type;
     get(o, "type", type);
@@ -1318,23 +1322,46 @@ void repair_pages(PageDoc &d, std::vector<std::string> &warnings) {
 /* Refuse absurd entries (a zip bomb claims gigabytes of plain data). */
 constexpr size_t kMaxEntry = 512u * 1024u * 1024u;
 
-std::vector<char> extract(mz_zip_archive &zip, const std::string &entry, bool *found) {
+/* What a whole package may inflate to. Pictures and fonts are already
+ * compressed, so a real package inflates to about its own size; a bomb
+ * claims far more than it occupies. Budget: 1 GB plus twice the bytes the
+ * entries take in the file. */
+struct ExtractBudget {
+    uint64_t left = 0;
+    explicit ExtractBudget(mz_zip_archive &zip) {
+        uint64_t stored = 0;
+        const mz_uint n = mz_zip_reader_get_num_files(&zip);
+        for (mz_uint i = 0; i < n; ++i) {
+            mz_zip_archive_file_stat st;
+            if (mz_zip_reader_file_stat(&zip, i, &st))
+                stored += st.m_comp_size;
+        }
+        left = (1ull << 30) + 2 * stored;
+    }
+};
+
+/* One entry, inflated straight into the returned vector (no heap copy).
+ * T is char or uint8_t. */
+template <typename T = char>
+std::vector<T> extract(mz_zip_archive &zip, const std::string &entry, bool *found,
+                       ExtractBudget *budget = nullptr, size_t max_size = kMaxEntry) {
     if (found)
         *found = false;
     mz_zip_archive_file_stat st;
     const int index = mz_zip_reader_locate_file(&zip, entry.c_str(), nullptr, 0);
     if (index < 0 || !mz_zip_reader_file_stat(&zip, (mz_uint) index, &st) ||
-        st.m_uncomp_size > kMaxEntry)
+        st.m_uncomp_size > max_size)
         return {};
-    size_t n = 0;
-    void *p = mz_zip_reader_extract_file_to_heap(&zip, entry.c_str(), &n, 0);
-    std::vector<char> out;
-    if (p) {
-        if (found)
-            *found = true;
-        out.assign((const char *) p, (const char *) p + n);
-        mz_free(p);
+    if (budget) {
+        if (st.m_uncomp_size > budget->left)
+            return {};
+        budget->left -= st.m_uncomp_size;
     }
+    std::vector<T> out((size_t) st.m_uncomp_size);
+    if (!mz_zip_reader_extract_to_mem(&zip, (mz_uint) index, out.data(), out.size(), 0))
+        return {};
+    if (found)
+        *found = true;
     return out;
 }
 
@@ -1418,11 +1445,14 @@ bool save_document(const PageDoc &edited, const FontLibrary &fonts, const std::s
     mz_zip_writer_end(&zip);
     if (!ok)
         return fail("couldn't write the publication: " + zip_error);
-#if defined(_WIN32)
-    std::remove(path.c_str());           // rename doesn't replace on Windows
-#endif
-    if (std::rename(tmp.c_str(), path.c_str()) != 0)
-        return fail("couldn't replace " + path + ": " + std::strerror(errno));
+    /* Never delete the old file first, and on failure keep the temporary:
+     * it may be the only copy of the new data. */
+    std::string why;
+    if (!flush_and_replace(tmp, path, &why)) {
+        if (error)
+            *error = "couldn't replace " + path + ": " + why + ". The new version is in " + tmp;
+        return false;
+    }
     return true;
 }
 
@@ -1440,13 +1470,27 @@ OpenResult open_document(const std::string &path, const FontLibrary &installed,
         ~Closer() { mz_zip_reader_end(&z); }
     } closer{zip};
 
+    ExtractBudget budget(zip);
     bool found = false;
-    std::vector<char> mime = extract(zip, "mimetype", &found);
-    if (found && std::string(mime.begin(), mime.end()) != kPublicationMimeType) {
-        r.error = "not a pagemade publication (" + std::string(mime.begin(), mime.end()) + ")";
+    /* A real mimetype is a few dozen bytes; don't inflate a big one at all. */
+    bool mime_present = mz_zip_reader_locate_file(&zip, "mimetype", nullptr, 0) >= 0;
+    std::vector<char> mime = extract(zip, "mimetype", &found, &budget, 4096);
+    const std::string mime_s(mime.begin(), mime.end());
+    if (mime_present && mime_s != kPublicationMimeType) {
+        /* Shown in an alert: a short, printable excerpt only. */
+        std::string shown;
+        for (char c : mime_s) {
+            if (shown.size() >= 80) {
+                shown += "...";
+                break;
+            }
+            shown += (c >= 0x20 && c < 0x7f) ? c : '?';
+        }
+        r.error = "not a pagemade publication (" +
+                  (found ? shown : std::string("unreadable mimetype")) + ")";
         return r;
     }
-    std::vector<char> json = extract(zip, "document.json", &found);
+    std::vector<char> json = extract(zip, "document.json", &found, &budget);
     if (!found || json.empty()) {
         r.error = "the package has no document.json";
         return r;
@@ -1834,11 +1878,8 @@ OpenResult open_document(const std::string &path, const FontLibrary &installed,
             const std::string entry = package_entry(uri);
             where = entry;
             bool found_entry = false;
-            std::vector<char> raw = extract(zip, entry, &found_entry);
-            if (found_entry) {
-                bytes.assign(raw.begin(), raw.end());
-                got = true;
-            }
+            bytes = extract<uint8_t>(zip, entry, &found_entry, &budget);
+            got = found_entry;
         } else if (std::string path; file_path_from_uri(uri, path)) {
             link_path = path;
             if (!load_linked) {
@@ -1893,11 +1934,8 @@ OpenResult open_document(const std::string &path, const FontLibrary &installed,
                 const std::string entry = package_entry(uri);
                 where = entry;
                 bool found_entry = false;
-                std::vector<char> raw = extract(zip, entry, &found_entry);
-                if (found_entry) {
-                    bytes.assign(raw.begin(), raw.end());
-                    got = true;
-                }
+                bytes = extract<uint8_t>(zip, entry, &found_entry, &budget);
+                got = found_entry;
             } else if (std::string path; file_path_from_uri(uri, path)) {
                 link_path = path;
                 where = path;
@@ -1953,7 +1991,7 @@ OpenResult open_document(const std::string &path, const FontLibrary &installed,
         std::string file_path;
         if (is_package_ref(uri)) {
             const std::string entry = package_entry(uri);
-            std::vector<char> bytes = extract(zip, entry, &found);
+            std::vector<char> bytes = extract(zip, entry, &found, &budget);
             const size_t slash = entry.find_last_of('/');
             font = found ? Font::load_bytes(std::move(bytes), entry.substr(slash + 1)) : nullptr;
             embedded = true;

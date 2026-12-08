@@ -1152,6 +1152,7 @@ if (NANOGUI_BUILD_EXAMPLES)
         pagemade/src/drawlist.cpp
         pagemade/src/uri.cpp
         pagemade/src/docfile.cpp
+        pagemade/src/file_replace.cpp
         pagemade/src/image.cpp
         pagemade/src/image_color.cpp
         pagemade/src/vector.cpp
@@ -1193,6 +1194,7 @@ if (NANOGUI_BUILD_EXAMPLES)
         pagemade/src/drawlist.cpp
         pagemade/src/uri.cpp
         pagemade/src/docfile.cpp
+        pagemade/src/file_replace.cpp
         pagemade/src/image.cpp
         pagemade/src/image_color.cpp
         pagemade/src/vector.cpp
@@ -1221,6 +1223,7 @@ if (NANOGUI_BUILD_EXAMPLES)
         pagemade/src/drawlist.cpp
         pagemade/src/uri.cpp
         pagemade/src/docfile.cpp
+        pagemade/src/file_replace.cpp
         pagemade/src/image.cpp
         pagemade/src/image_color.cpp
         pagemade/src/vector.cpp
@@ -1246,6 +1249,7 @@ if (NANOGUI_BUILD_EXAMPLES)
         pagemade/src/drawlist.cpp
         pagemade/src/uri.cpp
         pagemade/src/docfile.cpp
+        pagemade/src/file_replace.cpp
         pagemade/src/image.cpp
         pagemade/src/image_color.cpp
         pagemade/src/vector.cpp

@@ -6,6 +6,7 @@
  * hand-written template only says what it means.
  */
 #include "layout_templates.h"
+#include "file_replace.h"
 
 #include "geometry.h"
 #include "json_util.h"
@@ -402,10 +403,11 @@ bool layout_templates_save(const std::vector<LayoutTemplate> &templates, const s
             return false;
         }
     }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        std::remove(tmp.c_str());
+    std::string why;
+    if (!flush_and_replace(tmp, path, &why)) {
+        std::remove(tmp.c_str());        // templates are re-made from memory
         if (error)
-            *error = "can't replace " + path;
+            *error = "can't replace " + path + ": " + why;
         return false;
     }
     return true;

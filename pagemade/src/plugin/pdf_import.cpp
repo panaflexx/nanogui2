@@ -257,10 +257,17 @@ void parse_cmap(const std::string &s, PdfFont &f, bool to_unicode) {
         std::string out;
         for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
             uint32_t u = ((unsigned char) bytes[i] << 8) | (unsigned char) bytes[i + 1];
-            if (u >= 0xD800 && u < 0xDC00 && i + 3 < bytes.size()) {
-                const uint32_t lo = ((unsigned char) bytes[i + 2] << 8) | (unsigned char) bytes[i + 3];
-                u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
-                i += 2;
+            if (u >= 0xD800 && u < 0xDC00) {
+                const uint32_t lo = i + 3 < bytes.size()
+                    ? (((unsigned char) bytes[i + 2] << 8) | (unsigned char) bytes[i + 3]) : 0;
+                if (lo >= 0xDC00 && lo < 0xE000) {
+                    u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 2;
+                } else {
+                    u = 0xFFFD;          // a high surrogate with no low one after it
+                }
+            } else if (u >= 0xDC00 && u < 0xE000) {
+                u = 0xFFFD;              // a low surrogate on its own
             }
             append_utf8(out, u);
         }
@@ -598,6 +605,20 @@ private:
         return depth == 0;
     }
 
+    /* PostScript calculator integers are 32-bit (PDF 32000 7.10.5). Clamp
+     * before converting: an out-of-range or NaN double -> integer cast is
+     * undefined, and INT64_MIN / -1 traps (SIGFPE) on x86-64. */
+    static int64_t ps_int(double v) {
+        if (!(v == v))
+            return 0;
+        if (v >= 2147483647.0)
+            return 2147483647;
+        if (v <= -2147483648.0)
+            return -2147483647 - 1;
+        return (int64_t) v;
+    }
+    static constexpr size_t kMaxPsStack = 100;   // the spec's operand stack limit
+
     static bool exec_ps(const std::vector<PsOp> &prog, std::vector<double> &st, int depth) {
         if (depth > 32)
             return false;
@@ -609,6 +630,8 @@ private:
             return true;
         };
         for (size_t k = 0; k < prog.size(); ++k) {
+            if (st.size() > kMaxPsStack)
+                return false;            // `copy` / `dup` runaway
             const PsOp &p = prog[k];
             if (p.kind == PsOp::Num) {
                 st.push_back(p.value);
@@ -643,8 +666,8 @@ private:
             else if (o == "sub") { if (!two()) return false; st.push_back(a - b); }
             else if (o == "mul") { if (!two()) return false; st.push_back(a * b); }
             else if (o == "div") { if (!two()) return false; st.push_back(b != 0 ? a / b : 0); }
-            else if (o == "idiv") { if (!two()) return false; st.push_back((long) b != 0 ? (double) ((long) a / (long) b) : 0); }
-            else if (o == "mod") { if (!two()) return false; st.push_back((long) b != 0 ? (double) ((long) a % (long) b) : 0); }
+            else if (o == "idiv") { if (!two()) return false; const int64_t x = ps_int(a), y = ps_int(b); st.push_back(y != 0 ? (double) (x / y) : 0); }
+            else if (o == "mod") { if (!two()) return false; const int64_t x = ps_int(a), y = ps_int(b); st.push_back(y != 0 ? (double) (x % y) : 0); }
             else if (o == "exp") { if (!two()) return false; st.push_back(std::pow(a, b)); }
             else if (o == "atan") { if (!two()) return false; double d = std::atan2(a, b) * 180.0 / 3.14159265358979; st.push_back(d < 0 ? d + 360 : d); }
             else if (o == "eq") { if (!two()) return false; st.push_back(a == b); }
@@ -653,10 +676,17 @@ private:
             else if (o == "ge") { if (!two()) return false; st.push_back(a >= b); }
             else if (o == "lt") { if (!two()) return false; st.push_back(a < b); }
             else if (o == "le") { if (!two()) return false; st.push_back(a <= b); }
-            else if (o == "and") { if (!two()) return false; st.push_back((double) ((long) a & (long) b)); }
-            else if (o == "or") { if (!two()) return false; st.push_back((double) ((long) a | (long) b)); }
-            else if (o == "xor") { if (!two()) return false; st.push_back((double) ((long) a ^ (long) b)); }
-            else if (o == "bitshift") { if (!two()) return false; long v = (long) a; int sh = (int) b; st.push_back((double) (sh >= 0 ? v << sh : v >> -sh)); }
+            else if (o == "and") { if (!two()) return false; st.push_back((double) (ps_int(a) & ps_int(b))); }
+            else if (o == "or") { if (!two()) return false; st.push_back((double) (ps_int(a) | ps_int(b))); }
+            else if (o == "xor") { if (!two()) return false; st.push_back((double) (ps_int(a) ^ ps_int(b))); }
+            else if (o == "bitshift") {
+                /* On a 32-bit integer, as the spec has it; shifts of 32 or more give 0 */
+                if (!two()) return false;
+                const uint32_t v = (uint32_t) ps_int(a);
+                const int64_t sh = ps_int(b);
+                const uint32_t r = sh >= 32 || sh <= -32 ? 0u : sh >= 0 ? v << sh : v >> -sh;
+                st.push_back((double) (int32_t) r);
+            }
             else if (o == "exch") { if (!two()) return false; st.push_back(b); st.push_back(a); }
             else if (o == "neg") { if (!pop(a)) return false; st.push_back(-a); }
             else if (o == "abs") { if (!pop(a)) return false; st.push_back(std::fabs(a)); }
@@ -677,17 +707,19 @@ private:
             else if (o == "dup") { if (st.empty()) return false; st.push_back(st.back()); }
             else if (o == "copy") {
                 if (!pop(a)) return false;
-                const size_t n = (size_t) std::max(0.0, a);
-                if (n > st.size()) return false;
+                const int64_t n0 = ps_int(a);
+                if (n0 < 0 || (size_t) n0 > st.size()) return false;
+                const size_t n = (size_t) n0;
                 for (size_t i = st.size() - n, e = st.size(); i < e; ++i) st.push_back(st[i]);
             } else if (o == "index") {
                 if (!pop(a)) return false;
-                const size_t n = (size_t) std::max(0.0, a);
-                if (n >= st.size()) return false;
+                const int64_t n0 = ps_int(a);
+                if (n0 < 0 || (size_t) n0 >= st.size()) return false;
+                const size_t n = (size_t) n0;
                 st.push_back(st[st.size() - 1 - n]);
             } else if (o == "roll") {
                 if (!two()) return false;
-                const long n = (long) a, j = (long) b;
+                const int64_t n = ps_int(a), j = ps_int(b);
                 if (n <= 0 || (size_t) n > st.size()) continue;
                 const long shift = ((j % n) + n) % n;
                 std::rotate(st.end() - n, st.end() - shift, st.end());
@@ -886,6 +918,9 @@ public:
             for (size_t i = 0; i < contents.size(); ++i) {
                 std::string part;
                 if (m_doc.stream_bytes(m_doc.resolve(contents[i]), part)) {
+                    /* All the parts together are held to one stream's cap */
+                    if (data.size() + part.size() + 1 > pdf::kMaxDecodedStream)
+                        break;
                     data += part;
                     data += '\n';        // a token can't run across streams
                 }
@@ -997,6 +1032,14 @@ private:
                               y1 >= m_scene.trim_y + m_scene.trim_h - slack;
             if (all || trim)
                 return;
+        }
+        /* Each clip copies its parent's layers, so k nested clips cost k^2.
+         * Real files stay far below these; past them a clip is dropped
+         * (it draws more than it should, but stays bounded). */
+        if (m_scene.clips.size() >= 100000 ||
+            (gs.clip >= 0 && m_scene.clips[(size_t) gs.clip].size() >= 64)) {
+            note(m_scene, "clipping nested past the limit");
+            return;
         }
         ClipLayers layers = gs.clip >= 0 ? m_scene.clips[(size_t) gs.clip] : ClipLayers();
         layers.push_back({ClipPath{path, rule}});
@@ -1508,7 +1551,7 @@ private:
                         run.fill = gs.fill;
                         run.fill.a *= gs.fill_alpha;
                         run.has_x = run.has_y = true;
-                        run.x = pen / gs.hscale;  // the run's space has the horizontal scale in it
+                        run.x = gs.hscale != 0.f ? pen / gs.hscale : 0.f;  // the run's space has the horizontal scale in it
                         run.y = 0.f;
                         run_text.runs.push_back(std::move(run));
                     }
@@ -1520,7 +1563,7 @@ private:
             pen += tx * gs.hscale;
         }
         if (as_text && all_known && !chars.empty()) {
-            embedded_text(gs, *f, std::move(chars), std::move(ink), run_text.xf, pen / gs.hscale);
+            embedded_text(gs, *f, std::move(chars), std::move(ink), run_text.xf, gs.hscale != 0.f ? pen / gs.hscale : 0.f);
             m_tm = m_tm * Transform::translate(pen, 0.f);
             return;
         }
@@ -1723,6 +1766,13 @@ private:
         h = key("Height", "H").as_int(0);
         if (w <= 0 || h <= 0 || (int64_t) w * h > 100000000)
             return false;
+        /* Each picture is held to 100 MP, and a page to a total: an image
+         * mask or inline image is decoded again at every use. */
+        if ((uint64_t) w * (uint64_t) h > m_pixel_budget) {
+            note(m_scene, "pictures past the page's memory limit");
+            return false;
+        }
+        m_pixel_budget -= (uint64_t) w * (uint64_t) h;
         std::string data;
         std::string stopped;
         if (inline_image) {
@@ -1776,11 +1826,20 @@ private:
             note(m_scene, stopped == "JPXDecode" ? "JPEG 2000 images" : "fax and JBIG2 images");
             return false;
         } else {
-            const int bpc = mask ? 1 : std::max(1, key("BitsPerComponent", "BPC").as_int(8));
+            const int bpc = mask ? 1 : key("BitsPerComponent", "BPC").as_int(8);
+            /* Only these are legal; anything else is a damaged (or hostile)
+             * file: a huge one would size the buffer below in exabytes, and
+             * shift `packed` by 64 or more */
+            if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)
+                return false;
             std::shared_ptr<ColorSpace> cs = mask ? m_device_gray : color_space(key("ColorSpace", "CS"), res);
             const int n = mask ? 1 : std::max(1, cs->n);
+            if (n > 32)                  // DeviceN's own limit
+                return false;
             const Object &decode = key("Decode", "D");
             const size_t row = ((size_t) w * (size_t) n * (size_t) bpc + 7) / 8;
+            if (row * (size_t) h > pdf::kMaxDecodedStream)
+                return false;
             if (data.size() < row * (size_t) h)
                 data.resize(row * (size_t) h, '\0');   // short data: the rest blank
             const double maxv = std::pow(2.0, bpc) - 1.0;
@@ -1999,7 +2058,9 @@ private:
     void run(const std::string &data, const Object &res, GState &gs_in, int depth) {
         if (depth > 16)
             return;
+        static constexpr size_t kMaxSaveDepth = 1024;
         std::vector<GState> stack;
+        size_t ignored_q = 0;
         GState gs = gs_in;
         pdf::Lexer lx((const uint8_t *) data.data(), data.size());
         std::vector<Object> args;
@@ -2039,9 +2100,17 @@ private:
             }
             const std::string &op = o.str;
             if (op == "q") {
-                stack.push_back(gs);
+                /* Real files nest a few dozen deep; a stream of nothing but
+                 * `q` would otherwise copy the state until memory runs out.
+                 * Past the cap, q and its Q are both ignored (still paired). */
+                if (stack.size() < kMaxSaveDepth)
+                    stack.push_back(gs);
+                else
+                    ++ignored_q;
             } else if (op == "Q") {
-                if (!stack.empty()) {
+                if (ignored_q > 0) {
+                    --ignored_q;
+                } else if (!stack.empty()) {
                     gs = stack.back();
                     stack.pop_back();
                 }
@@ -2248,6 +2317,7 @@ private:
     FT_Library m_ft = nullptr;
     std::map<const void *, std::unique_ptr<PdfFont>> m_fonts;
     std::map<const void *, CachedImage> m_images;
+    uint64_t m_pixel_budget = 400000000; // pixels this page may decode, all pictures together
     std::shared_ptr<ColorSpace> m_device_gray, m_device_rgb, m_device_cmyk;
     Path m_path;
     Point m_cur{0, 0}, m_start{0, 0};
