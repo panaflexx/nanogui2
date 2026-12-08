@@ -165,23 +165,43 @@ inline bool nmail_http_get_once(const std::string &url, std::string &out,
     }
 
     std::string body = raw.substr(he + 4);
-    size_t te = ci_find("transfer-encoding:");
-    if (te != std::string::npos && ci_find("chunked", te) != std::string::npos) {
+    /* Only the Transfer-Encoding header line's own value counts — not a
+     * "chunked" somewhere later in the head. */
+    bool chunked = false;
+    size_t te = ci_find("\ntransfer-encoding:");
+    if (te != std::string::npos) {
+        size_t vs = te + 19;
+        size_t ve = head.find('\n', vs);
+        std::string v = head.substr(vs, ve == std::string::npos ? std::string::npos : ve - vs);
+        for (char &c : v) c = (char)std::tolower((unsigned char)c);
+        chunked = v.find("chunked") != std::string::npos;
+    }
+    if (chunked) {
         std::string dec;
         size_t pos = 0;
-        while (pos < body.size()) {
+        for (;;) {
             size_t eol = body.find("\r\n", pos);
             if (eol == std::string::npos)
-                break;
-            long n = std::strtol(body.substr(pos, eol - pos).c_str(),
-                                 nullptr, 16);
-            if (n <= 0)
-                break;
+                return false;                       /* truncated */
+            /* chunk-size [; ext] — hex digits must be present. */
+            size_t hx = pos;
+            while (hx < eol && std::isxdigit((unsigned char)body[hx])) ++hx;
+            if (hx == pos || hx - pos > 8)
+                return false;                       /* malformed / absurd */
+            if (hx < eol && body[hx] != ';' && body[hx] != ' ' && body[hx] != '\t')
+                return false;
+            size_t n = (size_t)std::strtoul(body.substr(pos, hx - pos).c_str(),
+                                            nullptr, 16);
             pos = eol + 2;
-            if (pos + (size_t)n > body.size())
-                break;
-            dec.append(body, pos, (size_t)n);
-            pos += (size_t)n + 2;
+            if (n == 0)
+                break;                              /* last-chunk */
+            if (n > body.size() - pos || body.size() - pos - n < 2)
+                return false;                       /* truncated */
+            dec.append(body, pos, n);
+            pos += n;
+            if (body.compare(pos, 2, "\r\n") != 0)
+                return false;                       /* chunk not CRLF-terminated */
+            pos += 2;
         }
         out = std::move(dec);
     } else {

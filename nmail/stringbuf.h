@@ -85,6 +85,7 @@ bool stringbuf_init(StringBuf* sb, size_t capacity_hint)
 bool stringbuf_init_buf(StringBuf* sb, char* src, size_t srclen)
 {
     if (!sb) return false;
+    if (!src || srclen == 0) return stringbuf_init(sb, 0);
     sb->data = src;
     sb->capacity = srclen;
     sb->size = 0;

@@ -236,7 +236,9 @@ static std::string lower_copy(std::string s) {
 }
 
 std::string AccountSession::dest_folder(const std::string &kind) const {
-    if (folders.empty()) return kind;
+    /* Before LIST has succeeded there is nothing to match against; do not
+     * fabricate a mailbox name (TRYCREATE would then create it). */
+    if (folders.empty()) return "";
     std::string want = lower_copy(kind);
     for (const auto &f : folders) {
         std::string low = lower_copy(f.name);
@@ -642,7 +644,11 @@ public:
             Button *b = new Button(m_taskbar, "", icon);
             b->set_tooltip(tip);
             b->set_fixed_size(Vector2i(30, 22));
-            b->set_callback([this, w] {
+            /* Hold a reference: a disposed window cannot be freed (and its
+             * address reused by a new window) while this button exists. */
+            ref<Window> wref(w);
+            b->set_callback([this, wref]() mutable {
+                Window *w = wref.get();
                 /* The window may have been disposed between the rebuild that
                  * created this button and the click. */
                 if (!is_live_window(w)) { sync_taskbar(); return; }
@@ -1844,7 +1850,7 @@ public:
                 acct->older_retry_at = glfwGetTime() + 15.0;
             acct->older_inflight = false;
             acct->move_inflight = false;
-        acct->moves_left = 0;
+            acct->moves_left = 0;
         }
         if (account_id == current_id()) {
             if (m_email_list) m_email_list->set_loading_more(false);

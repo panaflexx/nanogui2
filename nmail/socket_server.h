@@ -340,6 +340,11 @@ static inline void socket_server_init_hash(void) {
     shdefault(ip_conn_counts, 0);
 }
 
+/* get_conn() returns a slot index after dropping the lock.  That is safe
+ * for nmail's client sockets because each fd is owned by exactly one
+ * thread, and only that thread calls conn_del() for it; clients[] is a
+ * static array, so the slot cannot move or be reassigned while the owner
+ * is still using it.  Do not use a slot index for an fd you do not own. */
 static inline int get_conn(int fd) {
     clients_lock();
     int idx = hmget(fd_to_index, fd);
@@ -360,36 +365,17 @@ static inline int conn_add(int loopfd, int fd, bool is_listen) {
         clients_unlock();
         return -1;
     }
+    /* Start from a zeroed slot: a reused slot must not inherit proxy/
+     * forward/prefix state from the previous connection. */
+    memset(&clients[i], 0, sizeof(clients[i]));
     clients[i].fd = fd;
-    clients[i].on_data = NULL;
     clients[i].is_listen = is_listen;
-    clients[i].bytes_read = 0;
-    clients[i].bytes_written = 0;
-    memset(&clients[i].peer_addr, 0, sizeof(clients[i].peer_addr));
-    clients[i].peer_len = 0;
-    clients[i].connected = false;
-    clients[i].info = (struct client_info){0};
-#ifdef HAVE_OPENSSL
-    clients[i].ssl = NULL;
-#endif
-	// File sending state
-	clients[i].sending_body = false;
     clients[i].send_file_fd = -1;
-    clients[i].send_offset = 0;
-    clients[i].send_remaining = 0;
-    clients[i].use_sendfile = false;
-    clients[i].send_buffer = NULL;
-    clients[i].send_buf_len = 0;
-    clients[i].send_buf_pos = 0;
+    clients[i].forward_peer_fd = -1;
     clients[i].loopfd = loopfd;
     clients[i].accept_time = time(NULL);
     clients[i].last_activity = clients[i].accept_time;
-
-    clients[i].is_http = false;
-    memset(&clients[i].parser, 0, sizeof(clients[i].parser));
     clients[i].handshake_done = true;
-    clients[i].listen_uri = NULL;
-    clients[i].si = NULL;
     hmput(fd_to_index, fd, i);
     clients_unlock();
     return 0;
@@ -454,12 +440,15 @@ static inline int socket_write(int fd, const void *buf, size_t len) {
 		LOG_DEBUG(SERVER, "SSL_write client idx=%d buf=%p len=%lu", idx, buf, len);
         if (sent <= 0) {
             int sslerr = SSL_get_error(clients[idx].ssl, sent);
-            if (sslerr == SSL_ERROR_WANT_WRITE || (sslerr == SSL_ERROR_SYSCALL && errno == EPIPE)) {
-                sent = 0;
-            } else {
-                return -1;
-            }
+            /* Recoverable / peer-closed: report "nothing written" rather
+             * than falling through to the -1 hard-error path below. */
+            if (sslerr == SSL_ERROR_WANT_WRITE || sslerr == SSL_ERROR_WANT_READ ||
+                (sslerr == SSL_ERROR_SYSCALL && errno == EPIPE))
+                return 0;
+            return -1;
         }
+        clients[idx].bytes_written += sent;
+        return sent;
     } else
 #endif
     if (clients[idx].is_listen) {

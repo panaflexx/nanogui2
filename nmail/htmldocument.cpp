@@ -27,6 +27,7 @@
 #include <functional>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <errno.h>
 #ifdef _WIN32
@@ -36,6 +37,7 @@
 #else
 #include <fcntl.h> // open() for /dev/null redirect in open_url_secure child
 #include <unistd.h>
+#include <sys/wait.h>
 #endif
 
 using namespace nanogui;
@@ -451,9 +453,12 @@ static void (*handler_for(PropId id))(const std::string&,Style&,TextAlignment&,b
 }
 // Per-property implementations — moved verbatim from old if/else
 static void handle_color(const std::string &val, Style &st, TextAlignment&, bool&, BoxProps*, const char*, size_t){ bool ok=false; NVGcolor c=parse_html_color(val.c_str(),ok); if(ok) st.fgColor=c; }
-static void handle_bg(const std::string &val, Style &st, TextAlignment&, bool&, BoxProps*, const char*, size_t){
+static void handle_bg(const std::string &val, Style &st, TextAlignment &a, bool &ha, BoxProps *box, const char *decl_raw, size_t colon){
     std::string lower=val; std::vector<std::string> toks; { size_t p=0; while(p<lower.size()){ while(p<lower.size() && std::isspace((unsigned char)lower[p])) ++p; if(p>=lower.size()) break; if(lower.compare(p,4,"url(")==0){ size_t q=lower.find(')',p); if(q==std::string::npos) q=lower.size()-1; toks.push_back(lower.substr(p,q-p+1)); p=q+1; } else { size_t q=lower.find_first_of(" \t",p); toks.push_back(lower.substr(p,q==std::string::npos?std::string::npos:q-p)); if(q==std::string::npos) break; p=q; } } }
     for(auto &tok:toks){ if(tok.rfind("url(",0)==0) continue; if(tok=="no-repeat"||tok=="repeat"||tok=="repeat-x"||tok=="repeat-y"||tok=="cover"||tok=="contain"||tok=="center"||tok=="left"||tok=="right"||tok=="top"||tok=="bottom"||tok.rfind("center/",0)==0) continue; bool ok=false; NVGcolor c=parse_html_color(tok.c_str(),ok); if(ok){ st.bgColor=c; break; } }
+    /* "background: url(hero.jpg) #fff" — the shorthand carries the image
+     * too.  handle_bg_image re-reads decl_raw so the URL keeps its case. */
+    if(box && decl_raw && lower.find("url(")!=std::string::npos) handle_bg_image(val, st, a, ha, box, decl_raw, colon);
 }
 static void handle_bg_image(const std::string &val, Style &st, TextAlignment&, bool&, BoxProps *box, const char *decl_raw, size_t colon) {
     (void)val; (void)st;
@@ -779,8 +784,13 @@ static bool open_url_secure(const std::string &raw) {
 #if defined(_WIN32)
     return (int)(intptr_t)ShellExecuteA(NULL, "open", url.c_str(), NULL, NULL, SW_SHOWNORMAL) > 32;
 #else
+    /* Double fork: the intermediate child exits at once and is reaped
+     * here, the grandchild (the browser launcher) is re-parented to init.
+     * Without this every clicked link leaves a zombie behind. */
     pid_t pid = fork();
     if (pid == 0) {
+        if (fork() != 0)
+            _exit(0);
         setsid();
         int fd = open("/dev/null", O_RDWR);
         if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd>2) close(fd); }
@@ -795,8 +805,12 @@ static bool open_url_secure(const std::string &raw) {
         _exit(127);
     }
     if (pid > 0) {
-        fprintf(stderr, "[nmail] open_url_secure: forked pid=%d for url=%s\n", (int)pid, url.c_str());
-        fflush(stderr);
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+#if NMAIL_IMAP_DEBUG
+        /* Full URLs can carry tracking / unsubscribe tokens: debug only. */
+        fprintf(stderr, "[nmail] open_url_secure: url=%s\n", url.c_str());
+#endif
         return true;
     }
     return false;
@@ -895,18 +909,21 @@ private:
  * gets the release, then the block under the pointer does too. */
 static bool follow_link(Widget *from, const std::string &url) {
     if (url.empty()) return false;
+    HtmlDocument *hd = nullptr;
+    for (Widget *pp = from; pp && !hd; pp = pp->parent())
+        hd = dynamic_cast<HtmlDocument *>(pp);
+    /* Debounce per document: the same URL clicked in another window is a
+     * separate click. */
     static double last_t = -1.0;
     static std::string last_u;
+    static const HtmlDocument *last_doc = nullptr;
     double now = glfwGetTime();
-    if (last_t >= 0.0 && url == last_u && now - last_t < 0.05)
+    if (last_t >= 0.0 && url == last_u && hd == last_doc && now - last_t < 0.05)
         return true;
     last_t = now;
     last_u = url;
-    for (Widget *pp = from; pp; pp = pp->parent())
-        if (auto *hd = dynamic_cast<HtmlDocument *>(pp)) {
-            if (hd->notify_link_click(url)) return true;
-            break;
-        }
+    last_doc = hd;
+    if (hd && hd->notify_link_click(url)) return true;
     std::string n;
     if (is_allowed_url(url, n)) {
         open_url_secure(n);
@@ -1958,25 +1975,23 @@ void apply_css(GumboElement *el, Style &st, TextAlignment &align,
     // They are genuinely universal w.r.t the leaf (e.g. ".ancestor .leaf" where leaf has
     // no id/class/tag match). Probe those buckets directly on miss.
     if (hits.empty() && cand.size() < sheet.rules.size()) {
+        /* `seen` (not cand) tracks visited rules: the same rule can sit in
+         * several ancestor buckets, and cand must stay sorted for nothing. */
+        std::unordered_set<const CssRule *> seen(cand.begin(), cand.end());
         auto probe_ancestor = [&](const auto &map){
             for (auto &kv : map) {
                 for (auto *rp : kv.second) {
-                    if (std::binary_search(cand.begin(), cand.end(), rp)) continue;
+                    if (!seen.insert(rp).second) continue;
                     const auto &r=*rp;
                     if (r.media==CssMedia::Skip) continue;
                     if (r.media==CssMedia::Dark && !dark) continue;
                     if (r.media==CssMedia::Light && dark) continue;
                     if (!css_sel_matches(r.sel, el, node)) continue;
                     hits.push_back({r.sel.spec, r.order, &r});
-                    cand.push_back(rp); // mark seen for second map
                 }
             }
         };
-        // Sort cand first so binary_search above is valid; if we added, keep sorted invariant cheap
-        // (size small, just sort again before second probe)
-        if (!cand.empty()) std::sort(cand.begin(), cand.end());
         probe_ancestor(sheet.by_ancestor_class);
-        if (!cand.empty()) std::sort(cand.begin(), cand.end());
         probe_ancestor(sheet.by_ancestor_tag);
     }
     std::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
@@ -2461,7 +2476,7 @@ void walk_inline(GumboNode *node, Style st, Flow &F, Builder &B,
                 B.view->note_remote_image();
             HtmlImageInfo ri;
             if (B.view->image_resolver)
-                ri = B.view->image_resolver(src);
+                ri = B.view->image_resolver(s);
 
             float hint_w = 0.0f, hint_h = 0.0f;
             mso_size_hint(node, hint_w, hint_h);

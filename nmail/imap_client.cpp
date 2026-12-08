@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <climits>
 #include <cstring>
 #include <map>
 #include <sstream>
@@ -692,7 +693,7 @@ struct ImapCursor {
             if (pos < s.size() && s[pos] == '\r') ++pos;
             if (pos < s.size() && s[pos] == '\n') ++pos;
             else if (pos > start + 1) return ""; // missing line break
-            if (pos + n > s.size()) n = s.size() - pos;
+            if (n > s.size() - pos) n = s.size() - pos;
             std::string out = s.substr(pos, n);
             pos += n;
             // Optional CRLF terminating the literal content (some re-assembly
@@ -725,6 +726,17 @@ struct ImapCursor {
 };
 
 /* Parse the item list of a FETCH response into key/value pairs. */
+/* atoi() replacement for server-supplied numbers: saturates at INT_MAX
+ * instead of signed-overflow UB. */
+static int sat_atoi(const char *p) {
+    long long v = 0;
+    while (std::isdigit((unsigned char)*p)) {
+        if (v < INT_MAX) v = v * 10 + (*p - '0');
+        ++p;
+    }
+    return v > INT_MAX ? INT_MAX : (int)v;
+}
+
 static std::vector<std::pair<std::string, std::string>>
 parse_fetch_items(const std::string &line) {
     std::vector<std::pair<std::string, std::string>> items;
@@ -1185,17 +1197,23 @@ std::string message_preview(const MailMessage &msg) {
 
 ImapClient::~ImapClient() {
     close();
+    /* Wipe the reconnect password (volatile: not optimized away). */
+    volatile char *pw = m_pass.empty() ? nullptr : &m_pass[0];
+    for (size_t i = 0; pw && i < m_pass.size(); ++i) pw[i] = 0;
 }
 
 void ImapClient::abort() {
-    nmail_sock_abort(m_fd);
+    std::lock_guard<std::mutex> lk(m_fd_mutex);
+    if (m_fd >= 0)
+        nmail_sock_abort(m_fd);
 }
 
 void ImapClient::cancel() {
+    /* Called from the GUI thread: only touch atomics and the fd under
+     * m_fd_mutex (m_selected_folder belongs to the worker thread). */
     m_op_gen.fetch_add(1, std::memory_order_acq_rel);
-    imap_dbg("CANCEL gen=%llu fd=%d selected='%s'",
-             (unsigned long long)m_op_gen.load(std::memory_order_acquire),
-             m_fd, m_selected_folder.c_str());
+    imap_dbg("CANCEL gen=%llu",
+             (unsigned long long)m_op_gen.load(std::memory_order_acquire));
     abort();
 }
 
@@ -1248,9 +1266,12 @@ void ImapClient::close() {
         if (m_deflate_state) { mz_deflateEnd((mz_stream*)m_deflate_state); delete (mz_stream*)m_deflate_state; m_deflate_state = nullptr; }
         m_compressed = false;
     }
-    if (m_fd >= 0) {
-        nmail_sock_close(m_fd);
-        m_fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(m_fd_mutex);
+        if (m_fd >= 0) {
+            nmail_sock_close(m_fd);
+            m_fd = -1;
+        }
     }
     m_rbuf.clear();
     m_compress_rbuf.clear();
@@ -1300,13 +1321,14 @@ ImapClient::IdleEvent ImapClient::parse_idle_line(const std::string &line) {
      * caller resyncs on ev.raw containing "VANISHED". */
     size_t p = 2;
     long num = 0;
-    bool digits = false;
+    int ndigits = 0;
     while (p < line.size() && std::isdigit((unsigned char)line[p])) {
         num = num * 10 + (line[p] - '0');
-        digits = true;
+        ++ndigits;
         ++p;
+        if (ndigits > 9) return ev;   /* > INT_MAX range: not a real seq/count */
     }
-    if (!digits || p >= line.size() || line[p] != ' ')
+    if (!ndigits || p >= line.size() || line[p] != ' ')
         return ev;
     size_t w0 = ++p;
     std::string word;
@@ -1557,10 +1579,14 @@ bool ImapClient::reconnect(std::string &err, bool reselect) {
         close();
         m_caps.clear();
         char ebuf[512] = {0};
-        m_fd = nmail_sock_connect(m_host.c_str(), m_port, ebuf, sizeof(ebuf));
+        {
+            int fd = nmail_sock_connect(m_host.c_str(), m_port, ebuf, sizeof(ebuf));
+            std::lock_guard<std::mutex> lk(m_fd_mutex);
+            m_fd = fd;
+        }
         if (m_fd < 0) { e = ebuf; err = e; return false; }
         if (m_port == 993) {
-            if (nmail_sock_starttls(m_fd, ebuf, sizeof(ebuf)) < 0) {
+            if (nmail_sock_starttls_host(m_fd, m_host.c_str(), ebuf, sizeof(ebuf)) < 0) {
                 err = ebuf; close(); return false;
             }
         }
@@ -1583,10 +1609,10 @@ bool ImapClient::reconnect(std::string &err, bool reselect) {
             }
         };
         read_caps();
-        if (m_port != 993 && m_caps.count("LOGINDISABLED") && m_caps.count("STARTTLS")) {
+        if (m_port != 993 && m_caps.count("STARTTLS")) {
             std::vector<std::string> un; std::string tls_err;
-            if (!run_once("STARTTLS", un, tls_err)) { err = "server requires TLS but refused STARTTLS: " + tls_err; close(); return false; }
-            if (nmail_sock_starttls(m_fd, ebuf, sizeof(ebuf)) < 0) { err = ebuf; close(); return false; }
+            if (!run_once("STARTTLS", un, tls_err)) { err = "server refused STARTTLS: " + tls_err; close(); return false; }
+            if (nmail_sock_starttls_host(m_fd, m_host.c_str(), ebuf, sizeof(ebuf)) < 0) { err = ebuf; close(); return false; }
             read_caps();
         }
         if (!starts_with(greeting, "* PREAUTH")) {
@@ -1832,13 +1858,25 @@ bool ImapClient::read_bytes(size_t n, std::string &out, std::string &err) {
 }
 
 bool ImapClient::read_crlf_line(std::string &out, std::string &err) {
+    /* A protocol line (excluding literals, which read_bytes() caps) is never
+     * legitimately this long; a server streaming bytes with no LF would
+     * otherwise grow m_rbuf without bound. */
+    static const size_t kMaxLineBytes = 16u << 20;
+    size_t scanned = 0;
     for (;;) {
-        size_t nl = m_rbuf.find('\n');
+        size_t nl = m_rbuf.find('\n', scanned);
         if (nl != std::string::npos) {
             out = m_rbuf.substr(0, nl);
             m_rbuf.erase(0, nl + 1);
             if (!out.empty() && out.back() == '\r') out.pop_back();
             return true;
+        }
+        scanned = m_rbuf.size();
+        if (scanned > kMaxLineBytes) {
+            err = "server sent an over-long line (" + std::to_string(scanned) +
+                  " bytes without a line break)";
+            m_rbuf.clear();
+            return false;
         }
         if (m_compressed) {
             if (!inflate_more(err)) return false;
@@ -1867,6 +1905,11 @@ bool ImapClient::read_logical_line(std::string &out, std::string &err) {
             n = n * 10 + (size_t)(out[i] - '0');
         }
         if (!digits || close == open + 1) return true;
+        /* More than 12 digits (> ~1 TB) would wrap size_t silently. */
+        if (close - open - 1 > 12) {
+            err = "server sent an impossible literal size";
+            return false;
+        }
 
         std::string lit, rest;
         if (n > 4096)
@@ -1991,6 +2034,29 @@ bool ImapClient::run_once(const std::string &cmd,
         return false;
     }
     return wait_tagged(tag, untagged, err);
+}
+
+bool ImapClient::run_nonidempotent(const std::string &cmd,
+                                   std::vector<std::string> &untagged,
+                                   std::string &err) {
+    m_last_write_ambiguous = false;
+    /* Probe first: a stale connection is detected (and transparently
+     * reconnected + reselected by run()) before the real command goes out. */
+    {
+        std::vector<std::string> un;
+        if (!run("NOOP", un, err)) return false;
+    }
+    const uint64_t gen = m_op_gen.load(std::memory_order_acquire);
+    if (run_once(cmd, untagged, err)) return true;
+    if (m_op_gen.load(std::memory_order_acquire) == gen &&
+        !is_cancelled_error(err) && is_connection_error(err)) {
+        /* The server may or may not have executed the command; replaying
+         * it could duplicate data.  Drop the connection, do not retry. */
+        m_last_write_ambiguous = true;
+        close();
+        err += " (not retried: the server may already have applied it)";
+    }
+    return false;
 }
 
 bool ImapClient::run(const std::string &cmd,
@@ -2146,12 +2212,16 @@ bool ImapClient::open(const std::string &host, int port,
     m_caps.clear();
     m_selected_folder.clear();
     char ebuf[512] = {0};
-    m_fd = nmail_sock_connect(host.c_str(), port, ebuf, sizeof(ebuf));
+    {
+        int fd = nmail_sock_connect(host.c_str(), port, ebuf, sizeof(ebuf));
+        std::lock_guard<std::mutex> lk(m_fd_mutex);
+        m_fd = fd;
+    }
     if (m_fd < 0) { err = ebuf; return false; }
 
     /* Implicit TLS (imaps, port 993) before the greeting. */
     if (port == 993) {
-        if (nmail_sock_starttls(m_fd, ebuf, sizeof(ebuf)) < 0) {
+        if (nmail_sock_starttls_host(m_fd, host.c_str(), ebuf, sizeof(ebuf)) < 0) {
             err = ebuf;
             close();
             return false;
@@ -2185,18 +2255,17 @@ bool ImapClient::open(const std::string &host, int port,
     };
     read_caps();
 
-    /* Plaintext auth disabled but STARTTLS offered: upgrade, then the
-     * capabilities must be re-read (they differ once TLS is active). */
-    if (port != 993 && m_caps.count("LOGINDISABLED") &&
-        m_caps.count("STARTTLS")) {
+    /* STARTTLS offered: always upgrade before credentials are sent, then
+     * the capabilities must be re-read (they differ once TLS is active). */
+    if (port != 993 && m_caps.count("STARTTLS")) {
         std::vector<std::string> un;
         std::string tls_err;
         if (!run_once("STARTTLS", un, tls_err)) {
-            err = "server requires TLS but refused STARTTLS: " + tls_err;
+            err = "server refused STARTTLS: " + tls_err;
             close();
             return false;
         }
-        if (nmail_sock_starttls(m_fd, ebuf, sizeof(ebuf)) < 0) {
+        if (nmail_sock_starttls_host(m_fd, host.c_str(), ebuf, sizeof(ebuf)) < 0) {
             err = ebuf;
             close();
             return false;
@@ -2301,8 +2370,10 @@ bool ImapClient::list_folders(std::vector<MailFolder> &out, std::string &err) {
                 std::string key = to_lower(inner.substr(start, c2.pos - start));
                 c2.skip_ws();
                 int val = 0;
-                while (!c2.eof() && std::isdigit((unsigned char)c2.peek()))
-                    val = val * 10 + (c2.s[c2.pos++] - '0');
+                while (!c2.eof() && std::isdigit((unsigned char)c2.peek())) {
+                    int d = c2.s[c2.pos++] - '0';
+                    val = val > (INT_MAX - d) / 10 ? INT_MAX : val * 10 + d;
+                }
                 if (key == "messages") f.messages = val;
                 else if (key == "unseen") f.unseen = val;
             }
@@ -2357,7 +2428,6 @@ void ImapClient::update_qresync_from_select(const std::vector<std::string> &unta
         if (extract_code_number(line, "UIDVALIDITY", v)) m_qresync.uidvalidity = (uint32_t)v;
         if (extract_code_number(line, "UIDNEXT", v)) m_qresync.uidnext = (uint32_t)v;
         if (extract_code_number(line, "HIGHESTMODSEQ", v)) m_qresync.highestmodseq = v;
-        if (extract_code_number(line, "HIGHESTMODSEQ", v)) {} // keep above
     }
     m_qresync.messages = (uint32_t)(exists > 0 ? exists : 0);
     imap_dbg("SELECT qresync state uidvalidity=%u uidnext=%u modseq=%llu exists=%d",
@@ -2390,7 +2460,7 @@ bool ImapClient::select_folder(const std::string &name, int &exists,
         const char *p = line.c_str() + 1;
         while (*p == ' ') ++p;
         if (!std::isdigit((unsigned char)*p)) continue;
-        int n = std::atoi(p);
+        int n = sat_atoi(p);
         while (std::isdigit((unsigned char)*p)) ++p;
         if (*p != ' ') continue;
         ++p;
@@ -2426,8 +2496,10 @@ bool ImapClient::status_counts(const std::string &name, int &messages,
             std::string key = to_lower(inner.substr(start, c2.pos - start));
             c2.skip_ws();
             int val = 0;
-            while (!c2.eof() && std::isdigit((unsigned char)c2.peek()))
-                val = val * 10 + (c2.s[c2.pos++] - '0');
+            while (!c2.eof() && std::isdigit((unsigned char)c2.peek())) {
+                int d = c2.s[c2.pos++] - '0';
+                val = val > (INT_MAX - d) / 10 ? INT_MAX : val * 10 + d;
+            }
             if (key == "messages") messages = val;
             else if (key == "unseen") unseen = val;
         }
@@ -2441,7 +2513,7 @@ static bool parse_summaries(const std::vector<std::string> &untagged,
         if (!starts_with(line, "* ") || line.find(" FETCH") == std::string::npos)
             continue;
         MailSummary sum;
-        sum.seq = std::atoi(line.c_str() + 2);
+        sum.seq = sat_atoi(line.c_str() + 2);
         std::string headers, text;
         for (auto &kv : parse_fetch_items(line)) {
             const std::string &key = kv.first;
@@ -2710,80 +2782,9 @@ bool parse_rfc822_message(std::string &&raw, MailMessage &msg) {
     return ok;
 }
 
-bool ImapClient::move_message(int seq, const std::string &dest_folder,
-                              std::string &err) {
-    if (dest_folder.empty()) { err = "no destination folder"; return false; }
-    const std::string dest_q = quote(dest_folder);
-    const std::string seq_s  = std::to_string(seq);
-
-    // Prefer IMAP MOVE (RFC 6851) when the server advertises it.
-    if (m_caps.count("MOVE")) {
-        std::vector<std::string> un;
-        if (run("MOVE " + seq_s + " " + dest_q, un, err))
-            return true;
-        std::string low = to_lower(err);
-        // If the destination does not exist and the server hints TRYCREATE,
-        // create it and retry the MOVE once.
-        if (low.find("[trycreate]") != std::string::npos) {
-            std::vector<std::string> cu; std::string ce;
-            if (run("CREATE " + dest_q, cu, ce)) {
-                err.clear();
-                std::vector<std::string> un2;
-                if (run("MOVE " + seq_s + " " + dest_q, un2, err))
-                    return true;
-            }
-        }
-        // If the server genuinely rejected MOVE (not just unknown command),
-        // surface the error instead of silently falling back to COPY.
-        std::string le = to_lower(err);
-        bool unknown = le.find("unknown") != std::string::npos ||
-                       le.find("invalid") != std::string::npos ||
-                       le.find("bad") != std::string::npos;
-        if (!unknown)
-            return false;
-        err.clear(); // fall through to COPY fallback
-    }
-
-    // COPY + STORE \Deleted + EXPUNGE fallback (works on any IMAP4rev1 server).
-    {
-        std::vector<std::string> un; std::string copy_err;
-        if (!run("COPY " + seq_s + " " + dest_q, un, copy_err)) {
-            std::string low = to_lower(copy_err);
-            if (low.find("[trycreate]") != std::string::npos) {
-                std::vector<std::string> cu; std::string ce;
-                if (run("CREATE " + dest_q, cu, ce)) {
-                    copy_err.clear();
-                    if (!run("COPY " + seq_s + " " + dest_q, un, copy_err)) {
-                        err = copy_err; return false;
-                    }
-                } else {
-                    err = copy_err; return false;
-                }
-            } else {
-                err = copy_err; return false;
-            }
-        }
-    }
-    {
-        std::vector<std::string> un; std::string e2;
-        if (!run("STORE " + seq_s + " +FLAGS (\\Deleted)", un, e2)) {
-            err = e2; return false;
-        }
-    }
-    {
-        std::vector<std::string> un; std::string e3;
-        if (!run("EXPUNGE", un, e3)) {
-            err = e3; return false;
-        }
-        // Expunge resequences the mailbox; SELECT state remains valid but
-        // callers should refresh summaries afterwards.
-    }
-    err.clear();
-    return true;
-}
-
 bool ImapClient::move_uid(uint32_t uid, const std::string &dest_folder,
                           std::string &err) {
+    m_last_write_ambiguous = false;
     if (uid == 0) { err = "invalid uid"; return false; }
     if (dest_folder.empty()) { err = "no destination folder"; return false; }
     if (!is_open()) { err = "not connected"; return false; }
@@ -2815,13 +2816,13 @@ bool ImapClient::move_uid(uint32_t uid, const std::string &dest_folder,
 
     {
         std::vector<std::string> un; std::string copy_err;
-        if (!run("UID COPY " + uid_s + " " + dest_q, un, copy_err)) {
+        if (!run_nonidempotent("UID COPY " + uid_s + " " + dest_q, un, copy_err)) {
             std::string low = to_lower(copy_err);
             if (low.find("[trycreate]") != std::string::npos) {
                 std::vector<std::string> cu; std::string ce;
                 if (run("CREATE " + dest_q, cu, ce)) {
                     copy_err.clear();
-                    if (!run("UID COPY " + uid_s + " " + dest_q, un, copy_err)) {
+                    if (!run_nonidempotent("UID COPY " + uid_s + " " + dest_q, un, copy_err)) {
                         err = copy_err; return false;
                     }
                 } else {
@@ -2910,8 +2911,9 @@ std::vector<uint32_t> ImapClient::seqset_to_uids(const std::string &seqset) {
             while (r < seqset.size() && isdigit((unsigned char)seqset[r])) ++r;
             if (r > p) {
                 uint32_t b = seqset_num(seqset.substr(p, r - p));
-                for (uint32_t v = a; v <= b && out.size() < kMaxSeqsetUids; ++v)
-                    out.push_back(v);
+                /* 64-bit counter: b == UINT32_MAX must not wrap to 0. */
+                for (uint64_t v = a; v <= b && out.size() < kMaxSeqsetUids; ++v)
+                    out.push_back((uint32_t)v);
                 p = r;
             } else out.push_back(a);
         } else out.push_back(a);
@@ -2990,7 +2992,7 @@ bool ImapClient::select_qresync(const std::string &name, const QResyncState &kno
         if (line.size() >= 2 && line[0] == '*' && isdigit((unsigned char)line[2])) {
             const char *p = line.c_str() + 1; while (*p == ' ') ++p;
             if (isdigit((unsigned char)*p)) {
-                int n = atoi(p); while (isdigit((unsigned char)*p)) ++p;
+                int n = sat_atoi(p); while (isdigit((unsigned char)*p)) ++p;
                 if (*p == ' ' && strncmp(p+1, "EXISTS", 6) == 0) exists = n;
             }
         }

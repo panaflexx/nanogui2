@@ -314,7 +314,7 @@ bool SmtpClient::send(const SmtpConfig &cfg,
 
     /* Implicit TLS (smtps, port 465) before the greeting. */
     if (cfg.port == 465) {
-        if (nmail_sock_starttls(m_fd, ebuf, sizeof(ebuf)) < 0) {
+        if (nmail_sock_starttls_host(m_fd, cfg.host.c_str(), ebuf, sizeof(ebuf)) < 0) {
             err = ebuf;
             close();
             return false;
@@ -372,7 +372,7 @@ bool SmtpClient::send(const SmtpConfig &cfg,
     /* STARTTLS upgrade, then the extension list must be re-read. */
     if (cfg.port != 465 && has_starttls) {
         if (!command("STARTTLS", 2, reply, err)) { close(); return false; }
-        if (nmail_sock_starttls(m_fd, ebuf, sizeof(ebuf)) < 0) {
+        if (nmail_sock_starttls_host(m_fd, cfg.host.c_str(), ebuf, sizeof(ebuf)) < 0) {
             err = ebuf;
             close();
             return false;

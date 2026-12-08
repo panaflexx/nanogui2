@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -26,6 +27,7 @@
 
 class MailWorker {
 public:
+    ~MailWorker();
     /* GUI-thread callbacks (set before start(), each invoked via
      * nanogui::async so they always run on the main thread). */
     std::function<void(const std::vector<MailFolder> &)>        cb_folders;
@@ -186,6 +188,9 @@ private:
     static std::vector<uint32_t> seqset_to_uids_vec(const std::string &seqset);
 
     std::thread             m_thread;
+    /* GUI-thread-only liveness flag: deliver() callbacks still queued in
+     * nanogui::async when the worker is destroyed check it and do nothing. */
+    std::shared_ptr<bool>   m_alive = std::make_shared<bool>(true);
     mutable std::mutex      m_mutex;
     std::condition_variable m_cv;
     std::deque<Cmd>         m_queue;

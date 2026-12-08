@@ -50,58 +50,10 @@ std::string MailWorker::qresync_key(const std::string &folder) const {
     return cfg.host + "|" + cfg.username + "|" + folder;
 }
 std::string MailWorker::uids_to_seqset_str(const std::vector<uint32_t> &uids) {
-    if (uids.empty()) return "";
-    std::vector<uint32_t> s = uids;
-    std::sort(s.begin(), s.end());
-    s.erase(std::unique(s.begin(), s.end()), s.end());
-    std::string out;
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t j = i + 1;
-        while (j < s.size() && s[j] == s[j-1] + 1) ++j;
-        if (!out.empty()) out += ",";
-        if (j - i == 1) out += std::to_string(s[i]);
-        else out += std::to_string(s[i]) + ":" + std::to_string(s[j-1]);
-        i = j;
-    }
-    return out;
+    return ImapClient::uids_to_seqset(uids);
 }
-/* "1:4294967295" is a legal VANISHED range but would expand to a 16 GB vector. */
-static const size_t kMaxSeqsetUids = 1u << 20;
-
-/* The digit scan guarantees digits, so only an over-long run can throw.  Out of
- * range is not a valid UID: return 0 rather than a value that spans the cap. */
-static uint32_t seqset_num(const std::string &s) {
-    try {
-        unsigned long long v = std::stoull(s);
-        return v > 0xFFFFFFFFull ? 0u : (uint32_t)v;
-    } catch (...) { return 0u; }
-}
-
 std::vector<uint32_t> MailWorker::seqset_to_uids_vec(const std::string &seqset) {
-    std::vector<uint32_t> out;
-    size_t p = 0;
-    while (p < seqset.size()) {
-        while (p < seqset.size() && (seqset[p] == ',' || isspace((unsigned char)seqset[p]))) ++p;
-        if (p >= seqset.size()) break;
-        size_t q = p;
-        while (q < seqset.size() && isdigit((unsigned char)seqset[q])) ++q;
-        if (q == p) { ++p; continue; }
-        uint32_t a = seqset_num(seqset.substr(p, q - p));
-        p = q;
-        if (p < seqset.size() && seqset[p] == ':') {
-            ++p;
-            size_t r = p;
-            while (r < seqset.size() && isdigit((unsigned char)seqset[r])) ++r;
-            if (r > p) {
-                uint32_t b = seqset_num(seqset.substr(p, r - p));
-                for (uint32_t v = a; v <= b && out.size() < kMaxSeqsetUids; ++v)
-                    out.push_back(v);
-                p = r;
-            } else out.push_back(a);
-        } else out.push_back(a);
-    }
-    return out;
+    return ImapClient::seqset_to_uids(seqset);
 }
 /* qresync.json is one file shared by every account's MailWorker (each keyed
  * by its own qresync_key()). With a single worker this read-modify-write was
@@ -408,8 +360,17 @@ void MailWorker::drop_stale_mailbox_work_locked() {
 }
 
 void MailWorker::deliver(std::function<void()> fn) {
-    nanogui::async(std::move(fn));
+    std::shared_ptr<bool> alive = m_alive;
+    nanogui::async([alive, fn = std::move(fn)]() {
+        if (*alive) fn();
+    });
     glfwPostEmptyEvent();
+}
+
+MailWorker::~MailWorker() {
+    /* Runs on the GUI thread, as do the deliver() callbacks. */
+    *m_alive = false;
+    stop();
 }
 
 bool MailWorker::quitting() {
@@ -494,14 +455,15 @@ bool MailWorker::do_connect() {
         report_status("Not connected");
         return false;
     }
-    m_selected_folder.clear();
-    m_first_loaded = 0;
-    m_last_known_exists = 0;
     m_idle_disabled = false;   // a fresh connection may accept IDLE
     {
-        /* The INBOX baseline (and EXISTS above) belonged to the old
+        /* m_selected_folder is read under m_mutex from the GUI thread.
+         * The INBOX baseline (and EXISTS) belonged to the old
          * connection; the next background check re-takes it. */
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_selected_folder.clear();
+        m_first_loaded = 0;
+        m_last_known_exists = 0;
         m_inbox_baseline = false;
     }
     return do_list_folders();
@@ -688,9 +650,12 @@ void MailWorker::do_select(const std::string &folder) {
                 return;
         }
     }
-    m_selected_folder   = folder;
-    m_first_loaded      = 0;
-    m_last_known_exists = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_selected_folder   = folder;
+        m_first_loaded      = 0;
+        m_last_known_exists = 0;
+    }
     if (exists <= 0)
         report_status("Fetching " + folder + " (empty?)...", folder);
     else
@@ -1258,7 +1223,8 @@ bool MailWorker::do_move(const Cmd &cmd) {
     report_status("Moving message to " + dest + "...");
     std::string err;
     bool ok = m_imap.move_uid(uid, dest, err);
-    if (!ok && ImapClient::is_connection_error(err)) {
+    if (!ok && ImapClient::is_connection_error(err) &&
+        !m_imap.last_write_ambiguous()) {
         std::string re;
         if (m_imap.reconnect(re) && m_imap.ensure_selected(folder, re)) {
             err.clear();
@@ -1399,7 +1365,7 @@ void MailWorker::do_prefetch(const Cmd &cmd) {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         bool has_priority = false;
-        for (auto &c : m_queue) if (c.type != Type::Prefetch && c.type != Type::Prefetch) { has_priority = true; break; }
+        for (auto &c : m_queue) if (c.type != Type::Prefetch) { has_priority = true; break; }
         if (has_priority) {
             m_queue.push_back(cmd);
             return;
@@ -1690,9 +1656,12 @@ void MailWorker::run() {
                             status_n > 0)
                             exists = status_n;
                     }
-                    m_selected_folder   = want;
-                    m_first_loaded      = 0;
-                    m_last_known_exists = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        m_selected_folder   = want;
+                        m_first_loaded      = 0;
+                        m_last_known_exists = 0;
+                    }
                     report_status("Fetching " + want + " (" +
                                   std::to_string(exists) + " on server)...",
                                   want);

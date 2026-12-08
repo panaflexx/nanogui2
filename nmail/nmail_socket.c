@@ -12,6 +12,9 @@
 #include <poll.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+#ifdef HAVE_OPENSSL
+#include <openssl/x509v3.h>
+#endif
 
 static pthread_once_t g_sock_init_once = PTHREAD_ONCE_INIT;
 
@@ -92,14 +95,19 @@ int nmail_sock_recv(int fd, char *buf, int maxlen) {
 #ifdef HAVE_OPENSSL
     int idx = get_conn(fd);
     if (idx >= 0 && clients[idx].ssl) {
+        errno = 0;
         int n = SSL_read(clients[idx].ssl, buf, maxlen);
         if (n > 0)
             return n;
+        int saved = errno;
         int e = SSL_get_error(clients[idx].ssl, n);
         if (e == SSL_ERROR_ZERO_RETURN)
             return 0;   /* orderly TLS close */
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
             return -2;  /* timeout */
+        /* Some OpenSSL builds surface an SO_RCVTIMEO expiry as SYSCALL. */
+        if (e == SSL_ERROR_SYSCALL && (saved == EAGAIN || saved == EWOULDBLOCK))
+            return -2;
         return -1;
     }
 #endif
@@ -114,17 +122,48 @@ int nmail_sock_recv(int fd, char *buf, int maxlen) {
 
 #ifdef HAVE_OPENSSL
 /* Process-wide client context, built exactly once (concurrent fetch
- * threads raced the previous lazy init).  Certificate verification
- * intentionally disabled for now — same "don't worry about SSL" policy
- * as the rest of nmail. */
+ * threads raced the previous lazy init).  Peers are verified against the
+ * system CA store and (in nmail_sock_starttls_host) the expected hostname.
+ * NMAIL_TLS_INSECURE=1 in the environment disables verification for
+ * servers with self-signed certificates. */
 static SSL_CTX *g_tls_ctx = NULL;
+static int g_tls_insecure = 0;
 static pthread_once_t g_tls_ctx_once = PTHREAD_ONCE_INIT;
 static void tls_ctx_init(void) {
     OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS |
                      OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL);
     g_tls_ctx = SSL_CTX_new(TLS_client_method());
-    if (g_tls_ctx)
+    if (!g_tls_ctx)
+        return;
+    SSL_CTX_set_min_proto_version(g_tls_ctx, TLS1_2_VERSION);
+    const char *ins = getenv("NMAIL_TLS_INSECURE");
+    g_tls_insecure = ins && ins[0] && strcmp(ins, "0") != 0;
+    if (g_tls_insecure) {
+        fprintf(stderr, "nmail: NMAIL_TLS_INSECURE set — TLS certificates "
+                        "are NOT verified\n");
         SSL_CTX_set_verify(g_tls_ctx, SSL_VERIFY_NONE, NULL);
+    } else {
+        SSL_CTX_set_default_verify_paths(g_tls_ctx);
+        SSL_CTX_set_verify(g_tls_ctx, SSL_VERIFY_PEER, NULL);
+    }
+}
+
+/* Bind the expected peer identity (SNI + certificate name check). */
+static int tls_set_peer_name(SSL *ssl, const char *hostname) {
+    if (!hostname || !hostname[0])
+        return g_tls_insecure ? 0 : -1;
+    unsigned char tmp[sizeof(struct in6_addr)];
+    int is_ip = inet_pton(AF_INET, hostname, tmp) == 1 ||
+                inet_pton(AF_INET6, hostname, tmp) == 1;
+    if (!is_ip)
+        SSL_set_tlsext_host_name(ssl, hostname);
+    if (g_tls_insecure)
+        return 0;
+    X509_VERIFY_PARAM *vp = SSL_get0_param(ssl);
+    if (is_ip)
+        return X509_VERIFY_PARAM_set1_ip_asc(vp, hostname) == 1 ? 0 : -1;
+    X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    return SSL_set1_host(ssl, hostname) == 1 ? 0 : -1;
 }
 #endif
 
@@ -151,12 +190,26 @@ int nmail_sock_starttls_host(int fd, const char *hostname,
         if (ssl) SSL_free(ssl);
         return -1;
     }
-    if (hostname && hostname[0])
-        SSL_set_tlsext_host_name(ssl, hostname);
+    if (tls_set_peer_name(ssl, hostname) < 0) {
+        snprintf(errbuf, (size_t)errlen,
+                 "TLS: no valid hostname to verify the certificate against");
+        SSL_free(ssl);
+        return -1;
+    }
     SSL_set_connect_state(ssl);
-    if (SSL_connect(ssl) != 1) {
-        int e = SSL_get_error(ssl, -1);
-        snprintf(errbuf, (size_t)errlen, "TLS handshake failed (SSL error %d)", e);
+    int rc = SSL_connect(ssl);
+    if (rc != 1) {
+        int e = SSL_get_error(ssl, rc);
+        long vr = SSL_get_verify_result(ssl);
+        if (vr != X509_V_OK)
+            snprintf(errbuf, (size_t)errlen,
+                     "TLS certificate verification failed for %s: %s "
+                     "(set NMAIL_TLS_INSECURE=1 to bypass)",
+                     hostname ? hostname : "?",
+                     X509_verify_cert_error_string(vr));
+        else
+            snprintf(errbuf, (size_t)errlen,
+                     "TLS handshake failed (SSL error %d)", e);
         SSL_free(ssl);
         return -1;
     }

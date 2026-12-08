@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <functional>
 #include <atomic>
+#include <mutex>
 #include <cstdint>
 
 struct MailFolder {
@@ -162,17 +163,20 @@ public:
     size_t max_body_bytes() const { return m_max_body_bytes.load(); }
     static constexpr size_t kPeekLimit    = 512; // preview-only_bytes in FETCH summaries
 
-    /* Move a single message (by sequence number) to another folder.
+    /* Move a single message (by UID) to another folder.
      * Tries IMAP MOVE when advertised, otherwise falls back to
      * COPY + STORE +FLAGS \Deleted + EXPUNGE.  Creates the
      * destination folder on TRYCREATE.  Caller must have the source
      * folder SELECTed. */
-    bool move_message(int seq, const std::string &dest_folder,
-                      std::string &err);
-    /* Same, addressed by UID. Sequence numbers from a previous
-     * connection are meaningless after a reconnect. */
     bool move_uid(uint32_t uid, const std::string &dest_folder,
                   std::string &err);
+    /* True when the last move_uid() lost the connection after sending a
+     * non-idempotent command (COPY): it must not be blindly retried. */
+    bool last_write_ambiguous() const { return m_last_write_ambiguous; }
+
+    /* IMAP sequence-set helpers ("1:4,7"), shared with MailWorker. */
+    static std::string uids_to_seqset(const std::vector<uint32_t> &uids);
+    static std::vector<uint32_t> seqset_to_uids(const std::string &seqset);
 
     /* Upload one RFC822 message into `folder`, flagged \Seen. Creates the
      * mailbox when the server answers [TRYCREATE]. Does not SELECT it.
@@ -313,6 +317,10 @@ public:
 
 private:
     int m_fd = -1;
+    /* Serializes m_fd changes (worker: connect/close) against abort()/
+     * cancel() from the GUI thread, so a closed fd number that the kernel
+     * has already handed to another connection is never shut down. */
+    std::mutex m_fd_mutex;
     int m_tag = 0;
     std::string m_rbuf;        // pending bytes from the socket (decompressed if m_compressed)
     std::string m_compress_rbuf; // raw deflated bytes waiting to inflate (unused, kept for compat)
@@ -328,8 +336,6 @@ private:
     // COMPRESS=DEFLATE helpers (raw DEFLATE, RFC 4978)
     bool deflate_and_send(const std::string &wire, std::string &err);
     bool inflate_more(std::string &err); // read compressed chunk and inflate into m_rbuf
-    static std::string uids_to_seqset(const std::vector<uint32_t> &uids);
-    static std::vector<uint32_t> seqset_to_uids(const std::string &seqset);
     static bool parse_vanished_line(const std::string &line, std::vector<uint32_t> &out, bool &earlier);
     static bool extract_code_number(const std::string &line, const char *code, uint64_t &out);
     void update_qresync_from_select(const std::vector<std::string> &untagged, int exists);
@@ -358,6 +364,13 @@ private:
              std::string &err);
     bool run_once(const std::string &cmd, std::vector<std::string> &untagged,
                   std::string &err);
+    /* For commands that are unsafe to replay (COPY): verifies the
+     * connection with NOOP (reconnecting if needed), then sends `cmd`
+     * exactly once.  Sets m_last_write_ambiguous on a lost reply. */
+    bool run_nonidempotent(const std::string &cmd,
+                           std::vector<std::string> &untagged,
+                           std::string &err);
+    bool m_last_write_ambiguous = false;
 
     /* Lower-level command plumbing (used by multi-step AUTHENTICATE). */
     std::string send_with_tag(const std::string &cmd);

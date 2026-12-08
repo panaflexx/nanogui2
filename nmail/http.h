@@ -89,6 +89,12 @@ static inline void http_parser_init(struct http_parser *parser, int fd) {
 }
 
 static inline void http_parser_reset(struct http_parser *parser) {
+    /* The hash stores the strndup'ed key/value pointers as-is; shfree()
+     * only releases the table itself. */
+    for (ptrdiff_t i = 0; i < shlen(parser->req.headers); i++) {
+        free(parser->req.headers[i].key);
+        free(parser->req.headers[i].value);
+    }
     shfree(parser->req.headers);
     free(parser->req.method);
     free(parser->req.uri);
@@ -191,6 +197,11 @@ static inline int http_parser_feed(struct http_parser *parser, const char *data,
                     parser->pos = line_end_pos + 1;
 
                     ptrdiff_t cl_idx = shgeti(parser->req.headers, "content-length");
+                    if (cl_idx >= 0 &&
+                        shgeti(parser->req.headers, "transfer-encoding") >= 0) {
+                        /* RFC 7230 3.3.3: both present is ambiguous. */
+                        PARSE_ERROR("both Content-Length and Transfer-Encoding");
+                    }
                     if (cl_idx >= 0) {
                         char *endptr;
                         errno = 0;
@@ -258,8 +269,24 @@ static inline int http_parser_feed(struct http_parser *parser, const char *data,
                     PARSE_ERROR("strndup header value failed");
                 }
 
-                struct http_header h = {.key = key, .value = value};
-                shputs(parser->req.headers, h);
+                ptrdiff_t dup = shgeti(parser->req.headers, key);
+                if (dup >= 0) {
+                    /* Conflicting framing headers are a smuggling vector
+                     * (RFC 7230 3.3.2/3.3.3): reject rather than pick one. */
+                    if (strcmp(key, "content-length") == 0 ||
+                        strcmp(key, "transfer-encoding") == 0) {
+                        free(key);
+                        free(value);
+                        PARSE_ERROR("duplicate framing header");
+                    }
+                    /* Keep the existing key string, replace the value. */
+                    free(key);
+                    free(parser->req.headers[dup].value);
+                    parser->req.headers[dup].value = value;
+                } else {
+                    struct http_header h = {.key = key, .value = value};
+                    shputs(parser->req.headers, h);
+                }
                 if (shlen(parser->req.headers) > MAX_HEADERS) {
                     PARSE_ERROR("too many headers");
                 }

@@ -22,6 +22,8 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/provider.h>
+#include <openssl/x509v3.h>
+#include <wincrypt.h>
 #endif
 
 #pragma comment(lib, "ws2_32.lib")
@@ -258,6 +260,7 @@ int nmail_sock_recv(int fd, char *buf, int maxlen) {
 
 #ifdef HAVE_OPENSSL
 static SSL_CTX *g_tls_ctx = NULL;
+static int g_tls_insecure = 0;
 static INIT_ONCE g_tls_ctx_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK tls_ctx_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -271,9 +274,56 @@ static BOOL CALLBACK tls_ctx_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
                      OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
     OSSL_PROVIDER_load(NULL, "default");
     g_tls_ctx = SSL_CTX_new(TLS_client_method());
-    if (g_tls_ctx)
+    if (!g_tls_ctx)
+        return TRUE;
+    SSL_CTX_set_min_proto_version(g_tls_ctx, TLS1_2_VERSION);
+    {
+        const char *ins = getenv("NMAIL_TLS_INSECURE");
+        g_tls_insecure = ins && ins[0] && strcmp(ins, "0") != 0;
+    }
+    if (g_tls_insecure) {
         SSL_CTX_set_verify(g_tls_ctx, SSL_VERIFY_NONE, NULL);
+    } else {
+        /* OpenSSL on Windows has no usable default CA path: import the
+         * system ROOT store into the context's X509_STORE. */
+        X509_STORE *st = SSL_CTX_get_cert_store(g_tls_ctx);
+        HCERTSTORE hs = CertOpenSystemStoreW(0, L"ROOT");
+        if (hs) {
+            PCCERT_CONTEXT c = NULL;
+            while ((c = CertEnumCertificatesInStore(hs, c)) != NULL) {
+                const unsigned char *p = c->pbCertEncoded;
+                X509 *x = d2i_X509(NULL, &p, (long)c->cbCertEncoded);
+                if (x) {
+                    X509_STORE_add_cert(st, x);
+                    X509_free(x);
+                }
+            }
+            CertCloseStore(hs, 0);
+        }
+        SSL_CTX_set_default_verify_paths(g_tls_ctx);
+        SSL_CTX_set_verify(g_tls_ctx, SSL_VERIFY_PEER, NULL);
+    }
     return TRUE;
+}
+
+/* Bind the expected peer identity (SNI + certificate name check). */
+static int tls_set_peer_name(SSL *ssl, const char *hostname) {
+    unsigned char tmp[16];
+    int is_ip;
+    X509_VERIFY_PARAM *vp;
+    if (!hostname || !hostname[0])
+        return g_tls_insecure ? 0 : -1;
+    is_ip = inet_pton(AF_INET, hostname, tmp) == 1 ||
+            inet_pton(AF_INET6, hostname, tmp) == 1;
+    if (!is_ip)
+        SSL_set_tlsext_host_name(ssl, hostname);
+    if (g_tls_insecure)
+        return 0;
+    vp = SSL_get0_param(ssl);
+    if (is_ip)
+        return X509_VERIFY_PARAM_set1_ip_asc(vp, hostname) == 1 ? 0 : -1;
+    X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    return SSL_set1_host(ssl, hostname) == 1 ? 0 : -1;
 }
 #endif
 
@@ -285,6 +335,7 @@ int nmail_sock_starttls_host(int fd, const char *hostname,
                              char *errbuf, int errlen) {
 #ifdef HAVE_OPENSSL
     SSL *ssl;
+    int rc;
     InitOnceExecuteOnce(&g_tls_ctx_once, tls_ctx_init_cb, NULL, NULL);
     if (!g_tls_ctx) {
         snprintf(errbuf, (size_t)errlen, "SSL_CTX_new failed");
@@ -296,12 +347,26 @@ int nmail_sock_starttls_host(int fd, const char *hostname,
         if (ssl) SSL_free(ssl);
         return -1;
     }
-    if (hostname && hostname[0])
-        SSL_set_tlsext_host_name(ssl, hostname);
+    if (tls_set_peer_name(ssl, hostname) < 0) {
+        snprintf(errbuf, (size_t)errlen,
+                 "TLS: no valid hostname to verify the certificate against");
+        SSL_free(ssl);
+        return -1;
+    }
     SSL_set_connect_state(ssl);
-    if (SSL_connect(ssl) != 1) {
-        int e = SSL_get_error(ssl, -1);
-        snprintf(errbuf, (size_t)errlen, "TLS handshake failed (SSL error %d)", e);
+    rc = SSL_connect(ssl);
+    if (rc != 1) {
+        int e = SSL_get_error(ssl, rc);
+        long vr = SSL_get_verify_result(ssl);
+        if (vr != X509_V_OK)
+            snprintf(errbuf, (size_t)errlen,
+                     "TLS certificate verification failed for %s: %s "
+                     "(set NMAIL_TLS_INSECURE=1 to bypass)",
+                     hostname ? hostname : "?",
+                     X509_verify_cert_error_string(vr));
+        else
+            snprintf(errbuf, (size_t)errlen,
+                     "TLS handshake failed (SSL error %d)", e);
         SSL_free(ssl);
         return -1;
     }
