@@ -12,6 +12,7 @@
 #include "nanovg.h"
 #include <nanogui/theme.h>
 #include <nanogui/toolbutton.h>
+#include <nanogui/toolpalette.h>
 #include <nanogui/icons.h>
 #include <nanogui/messagedialog.h>
 #include <nanogui/slider.h>
@@ -358,6 +359,14 @@ void GUIEditor::init_widget_registry() {
             [](Widget* parent) -> Widget* {
                 auto* w = new TestWindow(parent, "New Window");
                 w->set_size(Vector2i(200, 150));
+                // Closing a placed window deletes it through the editor, so
+                // the selection never points at a disposed widget.
+                w->set_close_callback([w] {
+                    auto* ed = dynamic_cast<GUIEditor*>(w->screen());
+                    if (!ed) return;
+                    if (ed->test_mode) ed->hide_for_test(w);   // restored on leaving test mode
+                    else               ed->delete_widget(w);
+                });
                 w->set_layout(new GroupLayout());
                 return w;
             },
@@ -519,48 +528,39 @@ GUIEditor::GUIEditor() : Screen(Vector2i(1024, 768), "GUI Editor") {
     editor_win->set_min_width(250);
     editor_win->set_min_height(size().y());
 
-    // Toolbar container — a BoxLayout row that sizes itself to its content,
-    // preventing the editor_win Fill alignment from stretching the inner
-    // GridLayout and spreading the buttons across the full panel width.
-    Widget *toolbar_row = new Widget(editor_win);
-    toolbar_row->set_layout(new BoxLayout(Orientation::Horizontal, Alignment::Minimum, 5, 0));
-
-    Widget *toolbar = new Widget(toolbar_row);
-    toolbar->set_layout(new GridLayout(Orientation::Horizontal, 4, Alignment::Minimum, 5, 5));
-
-    std::vector<int> toolbar_icons = {
-        FA_MOUSE_POINTER, FA_WINDOW_MAXIMIZE, FA_TH,           FA_COLUMNS,
-        FA_TAG,           FA_KEYBOARD,        FA_HAND_POINT_UP, FA_CARET_DOWN,
-        FA_CHECK_SQUARE,  FA_SLIDERS_H,       FA_PALETTE,       FA_CHART_LINE,
-        FA_IMAGE,         FA_FOLDER_OPEN,     FA_QUESTION_CIRCLE, FA_TRASH
-    };
-    std::vector<std::string> toolbar_tooltips = {
-        "Select Tool",  "Window",       "Widget Pane",  "Split View",
-        "Label",        "Text Box",     "Button",       "Dropdown",
-        "Checkbox",     "Slider",       "Color Picker", "Graph",
-        "Image Panel",  "Progress Bar", "Text Area",    "Delete"
-    };
-
-    for (size_t i = 0; i < toolbar_icons.size(); ++i) {
-        ToolButton *tb = new ToolButton(toolbar, toolbar_icons[i]);
-        tb->set_flags(Button::ToggleButton);
-        tb->set_tooltip(toolbar_tooltips[i]);
-        tb->set_callback([this, tb, icon = toolbar_icons[i]] {
-            for (auto b : tool_buttons)
-                if (b != tb) b->set_pushed(false);
-            tb->set_pushed(true);
-            current_tool = icon;
-            // Update the properties header to show the tool's widget type
-            if (properties_label) {
-                std::string type_name;
-                for (const auto& def : m_widget_defs)
-                    if (def.icon == icon) { type_name = def.type_name; break; }
-                properties_label->set_caption(
-                    type_name.empty() ? "Properties" : type_name + " Properties");
-            }
-        });
-        tool_buttons.push_back(tb);
-    }
+    // Tool palette: a floating, dockable ToolPalette. Related widget types
+    // share a slot -- hold a slot (or right-click it) for the others.
+    // Tool ids are the FA_* keys of the widget registry.
+    tool_palette = new ToolPalette(this, "Tools");
+    tool_palette->add_tool(FA_MOUSE_POINTER, "Select", FA_MOUSE_POINTER, 'V');
+    tool_palette->add_separator();
+    int containers = tool_palette->add_tool(FA_WINDOW_MAXIMIZE, "Window", FA_WINDOW_MAXIMIZE, 'W');
+    tool_palette->add_tool(FA_TH, "Pane", FA_TH, 'W', containers);
+    tool_palette->add_tool(FA_COLUMNS, "Split View", FA_COLUMNS, 'W', containers);
+    int text = tool_palette->add_tool(FA_TAG, "Label", FA_TAG, 'T');
+    tool_palette->add_tool(FA_KEYBOARD, "Text Box", FA_KEYBOARD, 'T', text);
+    tool_palette->add_tool(FA_QUESTION_CIRCLE, "Text Area", FA_QUESTION_CIRCLE, 'T', text);
+    int controls = tool_palette->add_tool(FA_HAND_POINT_UP, "Button", FA_HAND_POINT_UP, 'B');
+    tool_palette->add_tool(FA_CHECK_SQUARE, "Checkbox", FA_CHECK_SQUARE, 'B', controls);
+    tool_palette->add_tool(FA_CARET_DOWN, "Dropdown", FA_CARET_DOWN, 'B', controls);
+    tool_palette->add_tool(FA_SLIDERS_H, "Slider", FA_SLIDERS_H, 'B', controls);
+    int display = tool_palette->add_tool(FA_IMAGE, "Image Panel", FA_IMAGE, 'G');
+    tool_palette->add_tool(FA_CHART_LINE, "Graph", FA_CHART_LINE, 'G', display);
+    tool_palette->add_tool(FA_FOLDER_OPEN, "Progress Bar", FA_FOLDER_OPEN, 'G', display);
+    tool_palette->add_tool(FA_PALETTE, "Color Picker", FA_PALETTE, 'G', display);
+    tool_palette->add_separator();
+    tool_palette->add_tool(FA_TRASH, "Delete", FA_TRASH, 'E');
+    tool_palette->set_tool_callback([this](int id) {
+        current_tool = id;
+        if (properties_label) {
+            std::string type_name;
+            for (const auto& def : m_widget_defs)
+                if (def.icon == id) { type_name = def.type_name; break; }
+            properties_label->set_caption(
+                type_name.empty() ? "Properties" : type_name + " Properties");
+        }
+    });
+    current_tool = FA_MOUSE_POINTER;
 
 	// Load / Save row
     Widget *fileRow = new Widget(editor_win);
@@ -611,6 +611,7 @@ GUIEditor::GUIEditor() : Screen(Vector2i(1024, 768), "GUI Editor") {
     test_mode_button->set_tooltip("Toggle Test Mode (run the UI without editor overlays)");
     test_mode_button->set_change_callback([this](bool pushed) {
         test_mode = pushed;
+        if (!test_mode) restore_test_hidden();
         test_mode_checkbox->set_checked(pushed);
         selected_widget  = nullptr;
         selected_widgets.clear();
@@ -628,6 +629,7 @@ GUIEditor::GUIEditor() : Screen(Vector2i(1024, 768), "GUI Editor") {
     test_mode_checkbox->set_min_height(25);
     test_mode_checkbox->set_callback([this](bool checked) {
         test_mode = checked;
+        if (!test_mode) restore_test_hidden();
         test_mode_button->set_pushed(checked);
         selected_widget  = nullptr;
         selected_widgets.clear();
@@ -657,9 +659,18 @@ GUIEditor::GUIEditor() : Screen(Vector2i(1024, 768), "GUI Editor") {
     canvas_win->set_size(Vector2i(100, 70));
     canvas_win->set_layout(nullptr);
     canvas_win->set_id("CANVAS");
+    // The canvas is the document: no close button (minimize/maximize stay).
+    canvas_win->set_traffic_lights_mask(0x6);
+    canvas_win->set_close_callback([] {});
 
     perform_layout();
     canvas_win->set_size(Vector2i(700, 700));
+
+    // Dock the palette beside the editor panel.
+    tool_palette->set_dock_insets(editor_win->width(), 0, 0, 0);
+    tool_palette->set_dock(ToolPalette::Dock::Left);
+    move_window_to_front(tool_palette);
+    canvas_win->set_position(Vector2i(editor_win->width() + tool_palette->width() + 20, 15));
 }
 
 // ============================================================================
@@ -1945,9 +1956,14 @@ bool GUIEditor::keyboard_event(int key, int scancode, int action, int modifiers)
     }
     if (Screen::keyboard_event(key, scancode, action, modifiers)) return true;
 
-    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
-        set_visible(false);
-        return true;
+    // Tool shortcuts (V, W, T, B, G, E; Shift cycles a slot's tools),
+    // unless a text field is taking the keys.
+    if (action == GLFW_PRESS && !test_mode && tool_palette) {
+        Widget *leaf = m_focus_path.empty() ? nullptr : m_focus_path.front();
+        bool typing = dynamic_cast<TextBox*>(leaf) || dynamic_cast<TextArea*>(leaf) ||
+                      dynamic_cast<TextEditor*>(leaf);
+        if (!typing && tool_palette->handle_shortcut(key, modifiers))
+            return true;
     }
 
     // Delete key: remove the selected widget(s) and their children
@@ -1994,6 +2010,52 @@ bool GUIEditor::keyboard_event(int key, int scancode, int action, int modifiers)
     }
 
     return false;
+}
+
+// ============================================================================
+// Test mode: closing a window only hides it until test mode ends
+// ============================================================================
+void GUIEditor::hide_for_test(Widget* w) {
+    if (!w) return;
+    w->set_visible(false);
+    m_test_hidden.push_back(w);
+    redraw();
+}
+
+void GUIEditor::restore_test_hidden() {
+    for (auto& w : m_test_hidden)
+        if (w->parent()) w->set_visible(true);
+    m_test_hidden.clear();
+}
+
+// ============================================================================
+// delete_widget: remove one canvas widget safely (deferred, selection cleared)
+// ============================================================================
+void GUIEditor::delete_widget(Widget* w) {
+    if (!w || w == canvas_win || w->window() == editor_win || !w->parent())
+        return;
+    ref<Widget> keep = w;
+    // Deferred: this is usually called from inside the widget's own event.
+    async([this, keep]() mutable {
+        Widget* w = keep.get();
+        Widget* par = w->parent();
+        if (!par) return;
+        auto inside = [w](Widget* x) {
+            for (; x; x = x->parent()) if (x == w) return true;
+            return false;
+        };
+        if (inside(selected_widget)) selected_widget = nullptr;
+        selected_widgets.erase(std::remove_if(selected_widgets.begin(), selected_widgets.end(), inside),
+                               selected_widgets.end());
+        if (inside(potential_parent)) potential_parent = nullptr;
+        if (inside(original_parent)) original_parent = nullptr;
+        set_focused(false);
+        notify_widget_destroyed(w);
+        par->remove_child(w);
+        perform_layout();
+        update_properties();
+        redraw();
+    });
 }
 
 // ============================================================================
@@ -2063,6 +2125,8 @@ bool GUIEditor::resize_event(const Vector2i &size) {
     if (editor_win) {
         editor_win->set_min_height(size.y());
         perform_layout();
+        if (tool_palette)
+            tool_palette->set_dock_insets(editor_win->width(), 0, 0, 0);
     }
     Screen::resize_event(size);
     return true;

@@ -13,6 +13,7 @@
 #include <nanogui/opengl.h>
 #include <nanogui/screen.h>
 #include <nanogui/window.h>
+#include <nanogui/toolpalette.h>
 #include <nanogui/layout.h>
 #include <nanogui/button.h>
 #include <nanogui/checkbox.h>
@@ -88,7 +89,8 @@ public:
     Window        *canvas_win       = nullptr;
     Window        *editor_win       = nullptr;
     Widget        *properties_pane  = nullptr;
-    vector<Button*> tool_buttons;
+    ToolPalette   *tool_palette     = nullptr;
+    std::vector<ref<Widget>> m_test_hidden;   ///< windows closed during test mode
 
     GUIEditor();
 
@@ -99,6 +101,13 @@ public:
     // Used by the JSON loader
     Widget* create_widget_by_type(const std::string& type, Widget* parent);
     void    clear_canvas();
+
+    /// Remove a canvas widget (and its children) safely; deferred.
+    void    delete_widget(Widget* w);
+
+    /// Test mode: a closed window is hidden, and shown again on leaving it.
+    void    hide_for_test(Widget* w);
+    void    restore_test_hidden();
 
     /// Generate C++ via the embedded json2cpp and open a TextEditor window.
     void open_code_editor_window();

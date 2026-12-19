@@ -617,6 +617,7 @@ add_library(nanogui ${NANOGUI_LIBRARY_TYPE}
   include/nanogui/treeview.h src/treeview.cpp
   include/nanogui/treelistview.h src/treelistview.cpp
   include/nanogui/toolbar.h src/toolbar.cpp
+  include/nanogui/toolpalette.h src/toolpalette.cpp
   include/nanogui/datagrid.h src/datagrid.cpp
   include/nanogui/dataadapter.h src/dataadapter.cpp
   include/nanogui/sqliteadapter.h src/sqliteadapter.cpp

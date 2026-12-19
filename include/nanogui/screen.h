@@ -423,6 +423,10 @@ protected:
     /* Root layout deferred from resize_event so a burst of GLFW configure
      * events collapses to one perform_layout + draw in draw_all(). */
     bool m_resize_layout_pending = false;
+    /* Frames still to draw after a resize. Wayland EGL applies a
+       wl_egl_window resize at the next swap, so the first frame after a
+       configure lands in the old-size buffer; one more frame fixes it. */
+    int m_resize_settle_frames = 0;
     std::unordered_set<Widget*> m_active_animations;
 
 #if defined(_DEBUG) || !defined(NDEBUG)

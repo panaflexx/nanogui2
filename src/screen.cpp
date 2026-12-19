@@ -1080,6 +1080,10 @@ void Screen::draw_all() {
         m_redraw_min_ms = std::min(m_redraw_min_ms, m_last_redraw_ms);
         m_redraw_max_ms = std::max(m_redraw_max_ms, m_last_redraw_ms);
 #endif
+        if (m_resize_settle_frames > 0) {
+            --m_resize_settle_frames;
+            redraw();
+        }
     }
 }
 
@@ -1429,6 +1433,7 @@ bool Screen::resize_event(const Vector2i& size) {
      * stalls the event loop.  Geometry is updated; layout+draw run once
      * from draw_all() after the queue is drained. */
     m_resize_layout_pending = true;
+    m_resize_settle_frames = 1;
     redraw();
     return true;
 }

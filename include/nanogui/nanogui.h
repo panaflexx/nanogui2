@@ -41,6 +41,7 @@
 #include <nanogui/treeview.h>
 #include <nanogui/treelistview.h>
 #include <nanogui/toolbar.h>
+#include <nanogui/toolpalette.h>
 #include <nanogui/colorwheel.h>
 #include <nanogui/graph.h>
 #include <nanogui/formhelper.h>
