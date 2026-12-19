@@ -12,7 +12,10 @@
 #include <nanogui/slider.h>
 #include <nanogui/theme.h>
 #include <nanogui/opengl.h>
+#include <nanogui/screen.h>
+#include <GLFW/glfw3.h>
 #include <algorithm>
+#include <cmath>
 
 NAMESPACE_BEGIN(nanogui)
 
@@ -35,38 +38,88 @@ Vector2i Slider::preferred_size(NVGcontext*) const {
     return Vector2i(pref_w, h);
 }
 
-bool Slider::mouse_drag_event(const Vector2i& p, const Vector2i& rel, int  button, int  modifiers) {
-    if (!m_enabled)
-        return false;
-
+float Slider::value_at(const Vector2i &p) const {
     const float kr = (int)(m_size.y() * 0.42f), kshadow = 2;
     const float start_x = kr + kshadow + m_pos.x() - 1;
-    const float width_x = m_size.x() - 2 * (kr + kshadow);
+    const float width_x = std::max(1.0f, m_size.x() - 2 * (kr + kshadow));
+    const float t = (p.x() - start_x) / width_x;
+    return t * (m_range.second - m_range.first) + m_range.first;
+}
 
-    float value = (p.x() - start_x) / width_x, old_value = m_value;
-    value = value * (m_range.second - m_range.first) + m_range.first;
-    m_value = std::min(std::max(value, m_range.first), m_range.second);
-    if (m_callback && m_value != old_value)
+bool Slider::update_value(float v) {
+    const float lo = std::min(m_range.first, m_range.second);
+    const float hi = std::max(m_range.first, m_range.second);
+    if (m_step > 0.0f)
+        v = m_range.first + std::round((v - m_range.first) / m_step) * m_step;
+    v = std::min(std::max(v, lo), hi);
+    if (v == m_value)
+        return false;
+    m_value = v;
+    if (m_callback)
         m_callback(m_value);
     return true;
 }
 
-bool Slider::mouse_button_event(const Vector2i& p, int /* button */, bool down, int /* modifiers */) {
+bool Slider::mouse_drag_event(const Vector2i& p, const Vector2i& /* rel */, int /* button */,
+                              int /* modifiers */) {
     if (!m_enabled)
         return false;
+    update_value(value_at(p));
+    return true;
+}
 
-    const float kr = (int)(m_size.y() * 0.42f), kshadow = 2;
-    const float start_x = kr + kshadow + m_pos.x() - 1;
-    const float width_x = m_size.x() - 2 * (kr + kshadow);
-
-    float value = (p.x() - start_x) / width_x, old_value = m_value;
-    value = value * (m_range.second - m_range.first) + m_range.first;
-    m_value = std::min(std::max(value, m_range.first), m_range.second);
-    if (m_callback && m_value != old_value)
-        m_callback(m_value);
+bool Slider::mouse_button_event(const Vector2i& p, int button, bool down, int /* modifiers */) {
+    if (!m_enabled)
+        return false;
+    if (button != GLFW_MOUSE_BUTTON_1)
+        return true;
+    if (down && !m_focused)
+        request_focus();
+    update_value(value_at(p));
     if (m_final_callback && !down)
         m_final_callback(m_value);
     return true;
+}
+
+bool Slider::keyboard_event(int key, int scancode, int action, int modifiers) {
+    Widget::keyboard_event(key, scancode, action, modifiers);   // repaint
+    if (!m_enabled || !m_focused)
+        return false;
+    if (action != GLFW_PRESS && action != GLFW_REPEAT)
+        return false;
+    /* Only when the slider itself has focus: as an ancestor of nothing it
+       is always the leaf, but be explicit for subclasses with children. */
+    if (Screen *s = screen())
+        if (!s->m_focus_path.empty() && s->m_focus_path.front() != this)
+            return false;
+
+    const float span = m_range.second - m_range.first;
+    const float step = m_key_step > 0.0f ? m_key_step
+                     : m_step > 0.0f     ? m_step
+                                         : span / 100.0f;
+    const float page = std::max(std::abs(step), std::abs(span) / 10.0f) * (span < 0 ? -1.0f : 1.0f);
+    float v = m_value;
+    switch (key) {
+        case GLFW_KEY_LEFT:
+        case GLFW_KEY_DOWN:      v -= step; break;
+        case GLFW_KEY_RIGHT:
+        case GLFW_KEY_UP:        v += step; break;
+        case GLFW_KEY_PAGE_DOWN: v -= page; break;
+        case GLFW_KEY_PAGE_UP:   v += page; break;
+        case GLFW_KEY_HOME:      v = m_range.first; break;
+        case GLFW_KEY_END:       v = m_range.second; break;
+        default:
+            return false;
+    }
+    if (update_value(v) && m_final_callback)
+        m_final_callback(m_value);
+    return true;
+}
+
+bool Slider::focus_event(bool focused) {
+    if (Screen *s = screen())
+        s->redraw();
+    return Widget::focus_event(focused);
 }
 
 void Slider::draw(NVGcontext* ctx) {
@@ -145,6 +198,14 @@ void Slider::draw(NVGcontext* ctx) {
     nvgCircle(ctx, knob_pos.x() - kr * 0.2f, knob_pos.y() - kr * 0.25f, kr * 0.35f);
     nvgFillColor(ctx, nvgRGBA(255, 255, 255, m_enabled ? 90 : 40));
     nvgFill(ctx);
+
+    // Keyboard focus: a ring around the knob
+    if (m_focused && m_enabled) {
+        Screen *s = screen();
+        if (!s || s->m_focus_path.empty() || s->m_focus_path.front() == this)
+            m_theme->draw_focus_ring(ctx, knob_pos.x() - kr - 1.f, knob_pos.y() - kr - 1.f,
+                                     2.f * kr + 2.f, 2.f * kr + 2.f, kr + 1.f);
+    }
 }
 
 NAMESPACE_END(nanogui)

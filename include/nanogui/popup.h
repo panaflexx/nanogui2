@@ -79,6 +79,9 @@ NAMESPACE_BEGIN(nanogui)
 
         /// Draw the popup window
         virtual void draw(NVGcontext* ctx) override;
+        /// For a PopupButton's popup: Escape closes it and gives focus back to
+        /// the button; Down (with the popup itself focused) moves into it.
+        virtual bool keyboard_event(int key, int scancode, int action, int modifiers) override;
     protected:
         // make these thwo protected in order to force the user to access them from the parent popupButton only.
         /// Set the side of the parent window at which popup will appear

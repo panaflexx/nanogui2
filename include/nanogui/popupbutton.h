@@ -47,6 +47,9 @@ NAMESPACE_BEGIN(nanogui)
         const Popup* popup() const { return m_popup; }
 
         virtual void draw(NVGcontext* ctx) override;
+        /// Enter/Space (from Button) or Down open the popup; Down also moves
+        /// focus into it.  Escape inside the popup closes it (see Popup).
+        virtual bool keyboard_event(int key, int scancode, int action, int modifiers) override;
         virtual Vector2i preferred_size(NVGcontext* ctx) const override;
         virtual void perform_layout(NVGcontext* ctx) override;
     protected:

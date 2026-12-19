@@ -13,6 +13,7 @@
 #include <nanogui/theme.h>
 #include <nanogui/screen.h>
 #include <nanogui/opengl.h>
+#include <GLFW/glfw3.h>
 
 NAMESPACE_BEGIN(nanogui)
 
@@ -128,6 +129,24 @@ void PopupButton::set_side(Popup::Side side) {
     else
         set_chevron_icon(m_theme->m_text_box_down_icon);
     m_popup->set_side(side);
+}
+
+bool PopupButton::keyboard_event(int key, int scancode, int action, int modifiers) {
+    Screen *scr = screen();
+    const bool leaf = scr && !scr->m_focus_path.empty() && scr->m_focus_path.front() == this;
+    if (leaf && m_enabled && !m_pushed && key == GLFW_KEY_DOWN && action == GLFW_PRESS) {
+        /* Open exactly as Space would, then step into the popup */
+        Button::keyboard_event(GLFW_KEY_SPACE, 0, GLFW_PRESS, 0);
+        Button::keyboard_event(GLFW_KEY_SPACE, 0, GLFW_RELEASE, 0);
+        if (m_pushed) {
+            std::vector<Widget *> focusable;
+            scr->collect_focusable_widgets(m_popup, focusable, nullptr);
+            if (!focusable.empty())
+                focusable.front()->request_focus();
+        }
+        return true;
+    }
+    return Button::keyboard_event(key, scancode, action, modifiers);
 }
 
 NAMESPACE_END(nanogui)

@@ -13,6 +13,8 @@
 #include <nanogui/layout.h>
 #include <nanogui/button.h>
 #include <nanogui/label.h>
+#include <nanogui/screen.h>
+#include <GLFW/glfw3.h>
 
 NAMESPACE_BEGIN(nanogui)
 
@@ -42,13 +44,41 @@ MessageDialog::MessageDialog(Widget *parent, Type type, const std::string &title
                                      Alignment::Middle, 0, 15));
 
     if (alt_button) {
-        Button *button = new Button(panel2, alt_button_text, m_theme->m_message_alt_button_icon);
-        button->set_callback([&] { if (m_callback) m_callback(1); dispose(); });
+        m_alt_button = new Button(panel2, alt_button_text, m_theme->m_message_alt_button_icon);
+        m_alt_button->set_callback([this] { finish(1); });
     }
-    Button *button = new Button(panel2, button_text, m_theme->m_message_primary_button_icon);
-    button->set_callback([&] { if (m_callback) m_callback(0); dispose(); });
+    m_primary_button = new Button(panel2, button_text, m_theme->m_message_primary_button_icon);
+    m_primary_button->set_callback([this] { finish(0); });
     center();
-    request_focus();
+    /* Start on the default button: Enter, Space and Tab work at once */
+    m_primary_button->request_focus();
+}
+
+void MessageDialog::finish(int result) {
+    ref<MessageDialog> self = this;   // the callback may drop the last reference
+    if (m_callback)
+        m_callback(result);
+    dispose();
+}
+
+bool MessageDialog::keyboard_event(int key, int scancode, int action, int modifiers) {
+    if (action != GLFW_PRESS)
+        return Window::keyboard_event(key, scancode, action, modifiers);
+    if (key == GLFW_KEY_ESCAPE) {
+        finish(m_alt_button ? 1 : 0);
+        return true;
+    }
+    if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
+        /* A focused button answers Enter itself (keys reach this window
+           before the button) */
+        Screen *scr = screen();
+        Widget *leaf = scr && !scr->m_focus_path.empty() ? scr->m_focus_path.front() : nullptr;
+        if (leaf && leaf != this && dynamic_cast<Button *>(leaf) && key == GLFW_KEY_ENTER)
+            return Window::keyboard_event(key, scancode, action, modifiers);
+        finish(0);
+        return true;
+    }
+    return Window::keyboard_event(key, scancode, action, modifiers);
 }
 
 NAMESPACE_END(nanogui)

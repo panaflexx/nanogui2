@@ -14,6 +14,8 @@
 #include <nanogui/popupbutton.h>
 #include <nanogui/theme.h>
 #include <nanogui/opengl.h>
+#include <nanogui/screen.h>
+#include <GLFW/glfw3.h>
 #include <algorithm>
 #include <vector>
 
@@ -163,6 +165,31 @@ void Popup::draw(NVGcontext* ctx) {
     nvgRestore(ctx);
 
     Widget::draw(ctx);
+}
+
+bool Popup::keyboard_event(int key, int scancode, int action, int modifiers) {
+    if (!m_parent_button || action != GLFW_PRESS)
+        return Widget::keyboard_event(key, scancode, action, modifiers);
+    Screen *scr = screen();
+    if (key == GLFW_KEY_ESCAPE && m_parent_button->pushed()) {
+        ref<PopupButton> button = m_parent_button;
+        button->set_pushed(false);
+        if (button->change_callback())
+            button->change_callback()(false);
+        button->request_focus();
+        return true;
+    }
+    /* Just opened from the keyboard, the popup itself holds focus */
+    if (key == GLFW_KEY_DOWN && scr && !scr->m_focus_path.empty() &&
+        scr->m_focus_path.front() == this) {
+        std::vector<Widget *> focusable;
+        scr->collect_focusable_widgets(this, focusable, nullptr);
+        if (!focusable.empty()) {
+            focusable.front()->request_focus();
+            return true;
+        }
+    }
+    return Widget::keyboard_event(key, scancode, action, modifiers);
 }
 
 NAMESPACE_END(nanogui)

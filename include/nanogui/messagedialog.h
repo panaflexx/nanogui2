@@ -40,9 +40,20 @@ public:
 
     std::function<void(int)> callback() const { return m_callback; }
     void set_callback(const std::function<void(int)> &callback) { m_callback = callback; }
+
+    /// Enter picks the primary button (0) and Escape the alternative (1), or
+    /// the primary when there is only one.  A button that has keyboard focus
+    /// takes Enter and Space itself, so Tab then Enter picks that button.
+    virtual bool keyboard_event(int key, int scancode, int action, int modifiers) override;
+
 protected:
+    /// Run the callback with \p result and close the dialog.
+    void finish(int result);
+
     std::function<void(int)> m_callback;
     Label *m_message_label;
+    Button *m_primary_button = nullptr;
+    Button *m_alt_button = nullptr;
 };
 
 NAMESPACE_END(nanogui)

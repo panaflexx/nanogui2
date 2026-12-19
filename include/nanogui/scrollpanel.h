@@ -22,6 +22,11 @@ NAMESPACE_BEGIN(nanogui)
  *
  * \brief Adds a vertical scrollbar around a widget that is too big to fit into
  *        a certain area.
+ *
+ * Keyboard, while focus is anywhere inside: Up/Down (Left/Right when it
+ * scrolls sideways), PageUp/PageDown and Home/End scroll smoothly.  The
+ * focused widget sees each of those keys first, so a list or text editor
+ * inside keeps its own arrows and Page keys.
  */
     class NANOGUI_EXPORT ScrollPanel : public WidgetCRTP<ScrollPanel> {
     public:

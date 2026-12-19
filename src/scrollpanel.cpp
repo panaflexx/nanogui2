@@ -113,17 +113,61 @@ void ScrollPanel::perform_layout(NVGcontext* ctx) {
 
 // FIXME: Need to be able to capture side-scroll events DOES NOT WORK WITH TEXTBOX (focus problem)
 bool ScrollPanel::keyboard_event(int key, int scancode, int action, int modifiers) {
-	//printf("keyboard_event: key=%d action=%d focused=%s\n", key, action,
-	//	focused()?"TRUE":"FALSE");
+    if (m_children.empty() || !m_children[0])
+        return Widget::keyboard_event(key, scancode, action, modifiers);
+    Widget *child = m_children[0];
 
-    auto child = m_children[0];
-	return child->keyboard_event(key, scancode, action, modifiers);
-    // Content of a ScrollPanel is a natural retained view (scroll = transform only).
-    if (!m_children.empty() && m_children[0]) {
-        if (m_children[0]->layout())
-            m_children[0]->set_cached(true);
+    const bool vertical = key == GLFW_KEY_UP || key == GLFW_KEY_DOWN ||
+                          key == GLFW_KEY_PAGE_UP || key == GLFW_KEY_PAGE_DOWN ||
+                          key == GLFW_KEY_HOME || key == GLFW_KEY_END;
+    const bool horizontal = key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT;
+    const bool plain = (modifiers & (GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER)) == 0;
+    if (!(vertical || horizontal) || !plain ||
+        (action != GLFW_PRESS && action != GLFW_REPEAT))
+        /* Not a scroll key: hand it on, as this panel always has */
+        return child->keyboard_event(key, scancode, action, modifiers);
+
+    /* Keys reach ancestors before the focused widget. Offer a scroll key to
+       the focused widget inside first, so lists and editors keep it. */
+    if (Screen *scr = screen(); scr && !scr->m_focus_path.empty()) {
+        Widget *leaf = scr->m_focus_path.front();
+        bool inside = false;
+        for (Widget *w = leaf ? leaf->parent() : nullptr; w; w = w->parent())
+            if (w == this) { inside = true; break; }
+        if (inside && leaf->focused() &&
+            leaf->keyboard_event(key, scancode, action, modifiers))
+            return true;
     }
 
+    const float range_y = (float) (m_child_preferred_size.y() - m_size.y());
+    const float range_x = (float) (m_child_preferred_size.x() - m_size.x());
+    const float line = 40.0f;
+    /* Inertia covers v / 8 pixels before it stops (draw()'s decay), so a
+       velocity of 8 * d glides exactly d. */
+    auto glide_y = [&](float d) { m_vel_y = 8.0f * d; };
+    auto glide_x = [&](float d) { m_vel_x = 8.0f * d; };
+
+    if (vertical) {
+        if (!VScrollable() || range_y <= 0.f)
+            return false;
+        const float cur = m_scroll.y() * range_y;
+        switch (key) {
+            case GLFW_KEY_UP:        glide_y(-line); break;
+            case GLFW_KEY_DOWN:      glide_y(line); break;
+            case GLFW_KEY_PAGE_UP:   glide_y(-(float) m_size.y() * 0.9f); break;
+            case GLFW_KEY_PAGE_DOWN: glide_y((float) m_size.y() * 0.9f); break;
+            case GLFW_KEY_HOME:      glide_y(-cur); break;
+            case GLFW_KEY_END:       glide_y(range_y - cur); break;
+        }
+    } else {
+        if (!HScrollable() || range_x <= 0.f)
+            return false;
+        glide_x(key == GLFW_KEY_LEFT ? -line : line);
+    }
+    propagate_cache_dirty();
+    if (Screen *scr = screen())
+        scr->redraw();
+    return true;
 }
 
 Vector2i ScrollPanel::preferred_size(NVGcontext* ctx) const {

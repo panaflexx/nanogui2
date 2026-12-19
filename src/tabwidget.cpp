@@ -117,6 +117,72 @@ Vector2i TabWidgetBase::preferred_size(NVGcontext* ctx) const {
         font_size() + 2 * m_theme->m_tab_button_vertical_padding + 2 * m_padding);
 }
 
+void TabWidgetBase::activate_tab(int index) {
+    if (index < 0 || index >= tab_count() || index == m_active_tab)
+        return;
+    m_active_tab = index;
+    update_visibility();
+    if (m_callback)
+        m_callback(selected_id());
+    if (Screen *s = screen())
+        s->redraw();
+}
+
+bool TabWidgetBase::strip_focused() const {
+    const Screen *s = const_cast<TabWidgetBase *>(this)->screen();
+    return m_focused && s && !s->m_focus_path.empty() && s->m_focus_path.front() == this;
+}
+
+bool TabWidgetBase::keyboard_event(int key, int scancode, int action, int modifiers) {
+    if (action != GLFW_PRESS && action != GLFW_REPEAT)
+        return Widget::keyboard_event(key, scancode, action, modifiers);
+    const int n = tab_count();
+    if (n == 0 || m_tab_drag_index != -1)
+        return Widget::keyboard_event(key, scancode, action, modifiers);
+
+    const bool ctrl = (modifiers & GLFW_MOD_CONTROL) != 0;
+    const bool shift = (modifiers & GLFW_MOD_SHIFT) != 0;
+    auto cycle = [&](int dir) { activate_tab(((m_active_tab + dir) % n + n) % n); };
+
+    /* Anywhere inside: Ctrl+Tab family (keys reach ancestors first, so a
+       widget on the page cannot take these) */
+    if (ctrl && key == GLFW_KEY_TAB) { cycle(shift ? -1 : 1); return true; }
+    if (ctrl && key == GLFW_KEY_PAGE_DOWN) { cycle(1); return true; }
+    if (ctrl && key == GLFW_KEY_PAGE_UP) { cycle(-1); return true; }
+    if (ctrl && key == GLFW_KEY_W && m_tabs_closeable && action == GLFW_PRESS) {
+        remove_tab(selected_id());
+        return true;
+    }
+
+    if (!strip_focused())
+        return Widget::keyboard_event(key, scancode, action, modifiers);
+    switch (key) {
+        case GLFW_KEY_LEFT:  cycle(-1); return true;
+        case GLFW_KEY_RIGHT: cycle(1); return true;
+        case GLFW_KEY_HOME:  activate_tab(0); return true;
+        case GLFW_KEY_END:   activate_tab(n - 1); return true;
+        case GLFW_KEY_DELETE:
+            if (m_tabs_closeable && action == GLFW_PRESS) {
+                remove_tab(selected_id());
+                return true;
+            }
+            break;
+        case GLFW_KEY_DOWN:
+            if (Widget *page = active_page()) {
+                std::vector<Widget *> focusable;
+                screen()->collect_focusable_widgets(page, focusable, nullptr);
+                if (!focusable.empty()) {
+                    focusable.front()->request_focus();
+                    return true;
+                }
+            }
+            break;
+        default:
+            break;
+    }
+    return Widget::keyboard_event(key, scancode, action, modifiers);
+}
+
 void TabWidgetBase::draw(NVGcontext* ctx) {
     if (m_tab_offsets.size() != m_tab_captions.size() + 1)
         throw std::runtime_error("Must run TabWidget::perform_layout() after adding/removing tabs!");
@@ -141,6 +207,7 @@ void TabWidgetBase::draw(NVGcontext* ctx) {
     nvgFontSize(ctx, font_size());
     nvgTextAlign(ctx, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 
+    float ring[5] = {0, 0, 0, 0, -1};   // active tab rect + radius, for the focus ring
     for (size_t i = 0; i < m_tab_captions.size(); ++i) {
         int x_pos = m_pos.x() + m_tab_offsets[i],
             y_pos = m_pos.y(),
@@ -166,6 +233,7 @@ void TabWidgetBase::draw(NVGcontext* ctx) {
             nvgRoundedRect(ctx, bx + 6.f, by + bh - 3.f, bw - 12.f, 2.5f, 1.25f);
             nvgFillColor(ctx, m_theme->m_accent_color);
             nvgFill(ctx);
+            ring[0] = bx; ring[1] = by; ring[2] = bw; ring[3] = bh; ring[4] = tcr;
         } else if (m_mouse_focus) {
             // Subtle hover wash for inactive tabs is handled via full strip only
         }
@@ -202,6 +270,9 @@ void TabWidgetBase::draw(NVGcontext* ctx) {
         nvgFill(ctx);
     }
     nvgRestore(ctx);
+
+    if (ring[4] >= 0.f && strip_focused())
+        m_theme->draw_focus_ring(ctx, ring[0], ring[1], ring[2], ring[3], ring[4]);
 
     // Soft content separator under the tab strip
     nvgBeginPath(ctx);
@@ -285,6 +356,8 @@ bool TabWidgetBase::mouse_button_event(const Vector2i& p, int button, bool down,
                 }
             }
             else {
+                if (down)
+                    request_focus();   // the strip takes the keys
                 if (down) {
                     bool tab_changed = m_active_tab != index;
                     m_active_tab = index;
@@ -442,6 +515,13 @@ void TabWidget::perform_layout(NVGcontext* ctx) {
         child->perform_layout(ctx);
     }
     //  printf("TabWidget::perform_layout post. SIze = (%d, %d)\n", SizeDebugPointer->size().x(), SizeDebugPointer->size().y());
+}
+
+Widget *TabWidget::active_page() const {
+    if (tab_count() == 0)
+        return nullptr;
+    auto it = m_widgets.find(selected_id());
+    return it != m_widgets.end() ? it->second : nullptr;
 }
 
 void TabWidget::update_visibility() {

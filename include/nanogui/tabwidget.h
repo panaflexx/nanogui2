@@ -28,6 +28,12 @@ enum class TabDragPhase { Move, Release, Cancel };
  * \brief Basic implementation of a tab widget with (optionally) draggable and
  * closeable tabs and popup menus. No rendering of the content is done---for an
  * example implementation, refer to \ref TabWidget.
+ *
+ * Keyboard, from anywhere inside the widget: Ctrl+Tab / Ctrl+Shift+Tab and
+ * Ctrl+PageDown / Ctrl+PageUp switch tabs, and Ctrl+W closes the active tab
+ * when tabs are closeable.  With the tab strip itself focused (click a tab):
+ * Left/Right and Home/End switch tabs, Delete closes, and Down moves focus
+ * into the page.
  */
 class NANOGUI_EXPORT TabWidgetBase : public WidgetCRTP<TabWidgetBase> {
 public:
@@ -125,6 +131,7 @@ public:
                                     int modifiers) override;
     virtual bool mouse_drag_event(const Vector2i &p, const Vector2i &rel, int button,
                                   int modifiers) override;
+    virtual bool keyboard_event(int key, int scancode, int action, int modifiers) override;
     bool consumes_external_drag_release() const override;
     void drag_cancel_event() override;
 
@@ -133,6 +140,12 @@ protected:
                                          bool test_vertical = true) const;
     virtual void update_visibility();
     void drag_reorder(const Vector2i &p);
+    /// Make tab \p index active, firing the callback if it changed.
+    void activate_tab(int index);
+    /// The tab strip itself has keyboard focus (not a widget on a page).
+    bool strip_focused() const;
+    /// The page of the active tab, if this kind of tab widget has pages.
+    virtual Widget *active_page() const { return nullptr; }
     void finish_tab_drag(const Vector2i &p, bool cancel);
 
 protected:
@@ -232,6 +245,7 @@ public:
     virtual Vector2i preferred_size(NVGcontext* ctx) const override;
 protected:
     virtual void update_visibility() override;
+    Widget *active_page() const override;
 protected:
     std::unordered_map<int, Widget *> m_widgets;
     bool m_remove_children = true;
