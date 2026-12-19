@@ -66,6 +66,14 @@ void activate(Button *b) {
     b->keyboard_event(GLFW_KEY_SPACE, 0, GLFW_RELEASE, 0);
 }
 
+/* Preferred size, raised to the widget's minimum (set_min_width / fixed
+   size), so e.g. a search box keeps the width its owner asked for. */
+Vector2i measure(Widget *c, NVGcontext *ctx) {
+    Vector2i p = c->preferred_size(ctx);
+    const Vector2i &m = c->min_size();
+    return Vector2i(std::max(p.x(), m.x()), std::max(p.y(), m.y()));
+}
+
 } // namespace
 
 /* ------------------------------------------------------------------------ */
@@ -423,7 +431,7 @@ Vector2i ToolbarGroup::preferred_size(NVGcontext *ctx) const {
     int w = 0, h = 0, n = 0;
     for (Widget *c : children()) {
         if (!c->visible()) continue;
-        Vector2i p = c->preferred_size(ctx);
+        Vector2i p = measure(c, ctx);
         w += p.x() + (n++ ? m_spacing : 0);
         h = std::max(h, p.y());
     }
@@ -434,7 +442,7 @@ void ToolbarGroup::perform_layout(NVGcontext *ctx) {
     int x = 0;
     for (Widget *c : children()) {
         if (!c->visible()) continue;
-        Vector2i p = c->preferred_size(ctx);
+        Vector2i p = measure(c, ctx);
         int h = std::min(p.y(), height());
         c->set_position(Vector2i(x, (height() - h) / 2));
         c->set_size(Vector2i(p.x(), h));
@@ -495,7 +503,7 @@ Vector2i Toolbar::preferred_size(NVGcontext *ctx) const {
             any_group = true;
             if (m_overflow_enabled) continue;
         }
-        w += c->preferred_size(ctx).x() + (n++ ? m_gap : 0);
+        w += measure(c, ctx).x() + (n++ ? m_gap : 0);
     }
     if (m_overflow_enabled && any_group)
         w += std::max(24, m_icon_size + 10) + (n ? m_gap : 0);
@@ -520,7 +528,7 @@ void Toolbar::perform_layout(NVGcontext *ctx) {
         if (c == (Widget *)m_overflow || !c->visible()) continue;
         auto *sp = dynamic_cast<ToolbarSpacer *>(c);
         float grow = sp && sp->kind() == ToolbarSpacer::Flex ? sp->grow() : 0.f;
-        items.push_back({c, c->preferred_size(ctx), grow,
+        items.push_back({c, measure(c, ctx), grow,
                          dynamic_cast<ToolbarGroup *>(c) != nullptr, true});
     }
 

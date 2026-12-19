@@ -108,7 +108,7 @@
 #include "nmail_config.h"
 #include "mail_worker.h"
 #include "mail_widgets.h"
-#include "nmail_toolbar.h"
+#include <nanogui/toolbar.h>
 #include "mail_format.h"
 
 using namespace nanogui;
@@ -1059,20 +1059,23 @@ public:
         RootWindow *window = new RootWindow(this, root_flex);
 
         // ---- Toolbar ----
-        // A macOS-Mail-style unified toolbar: a flat glass strip holding
-        // rounded "pill" clusters of related buttons instead of one long
-        // row of identical icons. See nmail_toolbar.h.
-        MailToolbar *toolbar = new MailToolbar(window);
+        // A macOS-Mail-style unified toolbar (nanogui::Toolbar): clusters
+        // of related buttons grouped by whitespace; groups that do not fit
+        // move into the overflow menu, the search box stays.
+        Toolbar *toolbar = new Toolbar(window, 60);
+        toolbar->set_icon_size(23);
+        toolbar->set_gap(18);
+        toolbar->set_padding(14, 0);
 
-        MailToolbarGroup *refresh_group = toolbar->add_group();
+        ToolbarGroup *refresh_group = toolbar->add_group();
         Button *refresh_btn = refresh_group->add_button(FA_SYNC, "Refresh");
         refresh_btn->set_callback([this]() { do_refresh(); });
 
-        MailToolbarGroup *compose_group = toolbar->add_group();
+        ToolbarGroup *compose_group = toolbar->add_group();
         m_compose_btn = compose_group->add_button(FA_PEN, "Compose a new message");
         m_compose_btn->set_callback([this]() { show_compose(false); });
 
-        MailToolbarGroup *reply_group = toolbar->add_group();
+        ToolbarGroup *reply_group = toolbar->add_group();
         m_reply_btn = reply_group->add_button(FA_REPLY, "Reply to this message");
         m_reply_btn->set_enabled(false);
         m_reply_btn->set_callback([this]() { show_compose(true); });
@@ -1081,7 +1084,7 @@ public:
         m_fwd_btn->set_enabled(false);
         m_fwd_btn->set_callback([this]() { show_compose(false, true); });
 
-        MailToolbarGroup *message_group = toolbar->add_group();
+        ToolbarGroup *message_group = toolbar->add_group();
         m_save_btn = message_group->add_button(FA_SAVE,
             "Save this email as .eml, or as .html to compare rendering\n"
             "against a browser (pick the format in the save dialog) (Ctrl+S)");
@@ -1097,11 +1100,7 @@ public:
          * would never reach us. */
         m_images_btn->set_change_callback([this](bool on) {
             m_show_remote_images = on;
-            /* The transparent toolbar buttons have no visible toggle state,
-             * so light up a solid green pill while loading is on (alpha 0
-             * falls back to the normal transparent look when off). */
-            m_images_btn->set_background_color(on ? Color(40, 160, 60, 255)
-                                                  : Color(0, 0, 0, 0));
+            /* Toolbar toggles show their on state (accent tint). */
             m_images_btn->set_tooltip(on
                 ? "Remote images on -- click to stop loading (cached stay)"
                 : "Load remote images (off by default to block tracking pixels)");
@@ -1126,7 +1125,7 @@ public:
             redraw();
         });
 
-        MailToolbarGroup *move_group = toolbar->add_group();
+        ToolbarGroup *move_group = toolbar->add_group();
         m_trash_btn = move_group->add_button(FA_TRASH, "Move to Trash (Delete)");
         m_trash_btn->set_enabled(false);
         m_trash_btn->set_callback([this]() { move_selected_to("Trash"); });
@@ -1141,7 +1140,7 @@ public:
         m_restore_btn->set_visible(false);
         m_restore_btn->set_callback([this]() { move_selected_to("Inbox"); });
 
-        MailToolbarGroup *settings_group = toolbar->add_group();
+        ToolbarGroup *settings_group = toolbar->add_group();
         Button *prefs_btn = settings_group->add_button(FA_COG, "Preferences");
         prefs_btn->set_callback([this]() { show_preferences(); });
 
@@ -1190,19 +1189,13 @@ public:
                                          AlignItems::Stretch, 0, 0);
         list_pane->set_layout(list_flex);
 
-        MailToolbar *list_bar = new MailToolbar(list_pane, 36);
+        Toolbar *list_bar = new Toolbar(list_pane, 36);
+        list_bar->set_icon_size(15);
         list_bar->set_gap(6);
         list_bar->set_padding(8, 0);
-        list_bar->set_height_flex(SizeMode::Fixed);
 
-        auto compact = [](Button *b) {
-            b->set_font_size(16);
-            b->set_fixed_size(Vector2i(28, 28));
-        };
-
-        MailToolbarGroup *filter_group = list_bar->add_group();
+        ToolbarGroup *filter_group = list_bar->add_group();
         m_sort_date_btn = filter_group->add_button(FA_CLOCK, "Sort by date");
-        compact(m_sort_date_btn);
         m_sort_date_btn->set_flags(Button::ToggleButton);
         m_sort_date_btn->set_pushed(true);
         m_sort_date_btn->set_change_callback([this](bool on) {
@@ -1217,7 +1210,6 @@ public:
 
         m_sort_attach_btn = filter_group->add_button(FA_PAPERCLIP,
             "Attachments only, sorted by size");
-        compact(m_sort_attach_btn);
         m_sort_attach_btn->set_flags(Button::ToggleButton);
         m_sort_attach_btn->set_change_callback([this](bool on) {
             if (!on) { m_sort_attach_btn->set_pushed(true); return; }
@@ -1230,7 +1222,6 @@ public:
         });
 
         m_sort_unread_btn = filter_group->add_button(FA_ENVELOPE, "Show unread only");
-        compact(m_sort_unread_btn);
         m_sort_unread_btn->set_flags(Button::ToggleButton);
         m_sort_unread_btn->set_change_callback([this](bool on) {
             m_filter_unread = on;
@@ -1241,14 +1232,12 @@ public:
 
         m_sort_vip_btn = filter_group->add_button(FA_FLAG,
             "VIP contacts (coming soon)");
-        compact(m_sort_vip_btn);
         m_sort_vip_btn->set_enabled(false);
 
         list_bar->add_flex_spacer();
 
-        MailToolbarGroup *dir_group = list_bar->add_group();
+        ToolbarGroup *dir_group = list_bar->add_group();
         m_sort_dir_btn = dir_group->add_button(FA_ARROW_DOWN, "Newest first");
-        compact(m_sort_dir_btn);
         m_sort_dir_btn->set_callback([this]() {
             m_sort_desc = !m_sort_desc;
             sync_list_filter_bar();
@@ -2257,9 +2246,9 @@ public:
     /* Active filter glyphs turn red. The arrow stays on the right and
      * only tracks direction. */
     void sync_list_filter_bar() {
+        /* Active filters show as toggled-on toolbar buttons (accent tint). */
         auto tint = [](Button *b, bool on) {
-            if (!b) return;
-            b->set_text_color(on ? Color(200, 40, 40, 255) : Color(0, 0, 0, 0));
+            if (b && b->pushed() != on) b->set_pushed(on);
         };
         tint(m_sort_date_btn, !m_sort_by_size);
         tint(m_sort_unread_btn, m_filter_unread);
