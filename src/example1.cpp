@@ -1051,22 +1051,29 @@ public:
             .size({820, 380})
             .visible(true)
             .layout(new GroupLayout());
+        /* Its own resize floor. Without one the window takes its floor from
+           the content's preferred size, and the preview prefers the width
+           of its longest unwrapped paragraph: every resize clamped the
+           window wider to that. */
+        mdWindow->set_min_size({420, 260});
 
         // Window body panel retains the Split via display list (layout => cache).
         // Split drag and editor caret/text callbacks call cache_dirty().
         auto* mdCache = Make<Widget>(mdWindow)
             .layout(new BoxLayout(Orientation::Horizontal, Alignment::Fill, 0, 0))
             .get();
+        // grow_parent stretches the body to the window, so its minimum only
+        // keeps the panes usable. (It used to be the whole window size: the
+        // layout then added margins and the title bar on top, and the window
+        // jumped larger on the first resize.)
         mdCache->set_grow_parent(true);
-        mdCache->set_min_size(mdWindow->size());
+        mdCache->set_min_size({360, 200});
         mdCache->set_cached(true);
 
         // Vertical drag bar separating the two panes (Split::Horizontal
         // means "widgets side-by-side, vertical divider").
         auto* split = new Split(mdCache, Split::Orientation::Horizontal);
-        //split->set_fixed_size({800, 360});
-        split->set_min_size(mdCache->size());
-        //split->set_height(600);
+        split->set_min_size({360, 200});
         split->set_drag_position(0.5f);
         // Grow the Split (and therefore the editor panes) along with the
         // parent Window when it is resized.
