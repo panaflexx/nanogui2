@@ -11,6 +11,8 @@
 #include <nanogui/theme.h>
 #include <nanogui/screen.h>
 #include <nanogui/popup.h>
+#include <nanogui/button.h>
+#include <nanogui/icons.h>
 #include <nanogui/opengl.h>
 #include <GLFW/glfw3.h>
 
@@ -708,7 +710,64 @@ public:
     virtual Vector2i preferred_size(NVGcontext *ctx) const override {
         int inner = m_size.x() > 40 ? m_size.x()
                   : (parent() && parent()->width() > 40 ? parent()->width() : 400);
-        return layout_chips(ctx, inner, nullptr);
+        Vector2i natural = layout_chips(ctx, inner, nullptr);
+        if (m_open_min > 0 || m_open_max > 0) {
+            int h = std::max(natural.y(), m_open_min);
+            if (m_open_max > 0) h = std::min(h, m_open_max);
+            natural.y() = (int)std::lround(h * eased());
+        }
+        return natural;
+    }
+
+    /* ---- Expand / collapse (compose well) ------------------------------
+     * With an open height range set, the strip can fold away: its preferred
+     * height is the open height times an eased reveal fraction, animated
+     * over ~0.2 s. The owner's layout is re-run each frame of the slide. */
+    void set_open_height_range(int min_h, int max_h) {
+        m_open_min = min_h;
+        m_open_max = max_h;
+    }
+    bool expanded() const { return m_expanded; }
+    void set_expanded(bool expanded, bool animate = true) {
+        if (expanded == m_expanded && !m_anim) return;
+        m_expanded = expanded;
+        m_from = m_reveal;
+        m_to = expanded ? 1.f : 0.f;
+        if (!animate) {
+            /* No layout here: this may run while the owner is still being
+               built (e.g. its grid has unanchored rows). The next layout
+               pass picks the new height up. */
+            m_reveal = m_to;
+            m_anim = false;
+            if (Screen *s = screen()) s->redraw();
+            return;
+        }
+        m_anim = true;
+        m_anim_start = glfwGetTime();
+        if (Screen *s = screen()) s->redraw();
+    }
+    void toggle_expanded() { set_expanded(!m_expanded); }
+    /// Attachment chips in the strip (the Add tile is not counted).
+    int attachment_count() const;
+
+    virtual void draw(NVGcontext *ctx) override {
+        if (m_anim) {
+            double t = (glfwGetTime() - m_anim_start) / kSlideSeconds;
+            if (t >= 1.0) {
+                t = 1.0;
+                m_anim = false;
+            }
+            m_reveal = m_from + (m_to - m_from) * (float)t;
+            relayout_owner(ctx);
+            if (Screen *s = screen()) s->redraw();
+        }
+        if (m_size.y() <= 0) return;
+        /* Clip: while sliding the chips are laid out at full height. */
+        nvgSave(ctx);
+        nvgIntersectScissor(ctx, (float)m_pos.x(), (float)m_pos.y(),
+                            (float)m_size.x(), (float)m_size.y());
+        Widget::draw(ctx);
+        nvgRestore(ctx);
     }
 
     virtual void perform_layout(NVGcontext *ctx) override {
@@ -725,6 +784,30 @@ public:
 
 private:
     static constexpr int kGap = 10, kPad = 8;
+    static constexpr double kSlideSeconds = 0.2;
+
+    /* Ease out (cubic) opening, ease in closing: either way the motion
+       starts quick and settles gently. */
+    float eased() const {
+        float r = std::max(0.f, std::min(1.f, m_reveal));
+        float u = 1.f - r;
+        return m_to >= m_from ? 1.f - u * u * u : r * r * (3.f - 2.f * r);
+    }
+
+    void relayout_owner(NVGcontext *ctx) {
+        Screen *s = screen();
+        if (!s) return;
+        if (!ctx) ctx = s->nvg_context();
+        if (Window *w = window()) w->perform_layout(ctx);
+        else s->perform_layout();
+    }
+
+    bool m_expanded = true;
+    bool m_anim = false;
+    float m_reveal = 1.f, m_from = 1.f, m_to = 1.f;
+    double m_anim_start = 0.0;
+    int m_open_min = 0, m_open_max = 0;
+
     Vector2i layout_chips(NVGcontext *ctx, int inner, Widget *place) const {
         int x = kPad, y = kPad, row_h = 0, max_x = kPad;
         for (Widget *c : m_children) {
@@ -747,6 +830,83 @@ private:
         return Vector2i(std::max(inner, max_x + kPad - kGap),
                         y + row_h + kPad);
     }
+};
+
+inline int AttachmentStrip::attachment_count() const {
+    int n = 0;
+    for (Widget *c : m_children)
+        if (dynamic_cast<AttachmentChip *>(c)) ++n;
+    return n;
+}
+
+/* Status-bar control for the compose attachment well: paperclip, file
+ * count and a chevron that points the way the well will move (up to open,
+ * down to fold away). Transparent until hovered. */
+class AttachToggleButton : public Button {
+public:
+    AttachToggleButton(Widget *parent, AttachmentStrip *strip)
+        : Button(parent, "", 0), m_strip(strip) {
+        set_tooltip("Show or hide attachments");
+        set_callback([this] { m_strip->toggle_expanded(); });
+    }
+
+    /* Clicks fold the well without taking focus from the message body. */
+    virtual bool mouse_button_event(const Vector2i &p, int button, bool down,
+                                    int) override {
+        if (!m_enabled || button != GLFW_MOUSE_BUTTON_1) return false;
+        return handle_event(down, contains(p));
+    }
+
+    virtual Vector2i preferred_size(NVGcontext *ctx) const override {
+        nvgFontFace(ctx, "sans-bold");
+        nvgFontSize(ctx, 14.f);
+        float tw = nvgTextBounds(ctx, 0, 0, count_text().c_str(), nullptr, nullptr);
+        return Vector2i(16 + 16 + (int)std::ceil(tw) + 6 + 12 + 14, 28);
+    }
+
+    virtual void draw(NVGcontext *ctx) override {
+        float x = m_pos.x() + 0.5f, y = m_pos.y() + 0.5f;
+        float w = m_size.x() - 1.f, h = m_size.y() - 1.f;
+        if (m_mouse_focus || m_pushed) {
+            Color fill = m_theme->m_text_color;
+            fill.a() = m_pushed ? 0.16f : 0.08f;
+            nvgBeginPath(ctx);
+            nvgRoundedRect(ctx, x, y, w, h, h * 0.5f);
+            nvgFillColor(ctx, fill);
+            nvgFill(ctx);
+        }
+        if (focused())
+            m_theme->draw_focus_ring(ctx, x, y, w, h, h * 0.5f);
+
+        Color c = m_theme->m_icon_color;
+        float cy = m_pos.y() + m_size.y() * 0.5f;
+        float cx = m_pos.x() + 8.f;
+        nvgTextAlign(ctx, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+        nvgFillColor(ctx, c);
+        nvgFontFace(ctx, "icons");
+        nvgFontSize(ctx, 16.f);
+        cx += nvgText(ctx, cx, cy, utf8(FA_PAPERCLIP).data(), nullptr) - cx + 6.f;
+
+        std::string n = count_text();
+        nvgFontFace(ctx, "sans-bold");
+        nvgFontSize(ctx, 14.f);
+        nvgFillColor(ctx, m_theme->m_text_color);
+        cx = nvgText(ctx, cx, cy, n.c_str(), nullptr) + 6.f;
+
+        nvgFontFace(ctx, "icons");
+        nvgFontSize(ctx, 11.f);
+        nvgFillColor(ctx, c);
+        nvgText(ctx, cx, cy + 0.5f,
+                utf8(m_strip->expanded() ? FA_CHEVRON_DOWN : FA_CHEVRON_UP).data(),
+                nullptr);
+    }
+
+private:
+    std::string count_text() const {
+        int n = m_strip ? m_strip->attachment_count() : 0;
+        return std::to_string(n);
+    }
+    AttachmentStrip *m_strip;
 };
 
 inline std::string with_attachment_slots(std::string html, const MailMessage &msg) {

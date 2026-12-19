@@ -3785,9 +3785,14 @@ public:
         auto compose_atts =
             std::make_shared<std::vector<MailAttachment>>(mail.attachments);
         auto *att_strip = new AttachmentStrip(win);
-        /* A long chip list must not become a floor the body cannot absorb. */
-        att_strip->set_min_height(36);
+        /* A long chip list must not become a floor the body cannot absorb.
+         * The 36..180 open range lives in the strip so it can also fold to
+         * zero (status-bar paperclip toggle). */
+        att_strip->set_open_height_range(36, 180);
         att_strip->set_max_height(180);
+        /* Starts folded; the status-bar paperclip (or adding a file)
+         * opens it. */
+        att_strip->set_expanded(false, false);
         win_layout->set_anchor(att_strip, AdvancedGridLayout::Anchor(0, 6));
         auto rebuild_atts = std::make_shared<std::function<void()>>();
         *rebuild_atts = [this, att_strip, compose_atts, rebuild_atts, win]() {
@@ -3815,7 +3820,7 @@ public:
                 };
             }
             auto *add = new AddAttachmentChip(att_strip, 0.5f);
-            add->on_click = [this, compose_atts, rebuild_atts]() {
+            add->on_click = [this, compose_atts, rebuild_atts, att_strip]() {
                 auto paths = file_dialog(
                     { {"pdf", "PDF"}, {"png", "PNG image"}, {"jpg", "JPEG image"},
                       {"txt", "Text"}, {"html", "HTML"}, {"zip", "Zip archive"},
@@ -3840,6 +3845,9 @@ public:
                         compose_atts->push_back(std::move(a));
                 }
                 (*rebuild_atts)();
+                /* New files should be seen: unfold a collapsed well. */
+                if (!paths.empty())
+                    att_strip->set_expanded(true);
             };
             if (Screen *s = screen()) {
                 s->perform_layout();
@@ -4142,6 +4150,11 @@ public:
             "Plain: raw text.  Markdown: styled here, sent as markup=markdown.  "
             "HTML: formatted editing. Untouched HTML is kept; after you type, "
             "the saved body is paragraphs, headings, lists, links, and images.");
+
+        /* Middle of the status bar: fold / unfold the attachment well. */
+        auto *att_toggle = new AttachToggleButton(buttons, att_strip);
+        buttons_layout->set_anchor(att_toggle,
+            AdvancedGridLayout::Anchor(1, 0, Alignment::Middle, Alignment::Middle));
 
         Widget *action_group = new Widget(buttons);
         action_group->set_layout(new BoxLayout(Orientation::Horizontal,
