@@ -39,6 +39,7 @@
 #include <nanogui/dragdrop.h>
 #include <nanogui/scrollpanel.h>
 #include <nanogui/treeview.h>
+#include <nanogui/treelistview.h>
 #include <nanogui/colorwheel.h>
 #include <nanogui/graph.h>
 #include <nanogui/formhelper.h>

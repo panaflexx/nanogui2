@@ -20,12 +20,59 @@
 
 using namespace nanogui;
 
+/* A TextBox that reports every edit (TextBox itself only reports on commit),
+ * and hands Down arrow to the list below it. */
+class SearchBox : public TextBox {
+public:
+	std::function<void(const std::string &)> on_change;
+	std::function<void()> on_down;
+
+	SearchBox(Widget *parent) : TextBox(parent, "") {
+		set_editable(true);
+		set_alignment(TextBox::Alignment::Left);
+	}
+	bool keyboard_event(int key, int scancode, int action, int modifiers) override {
+		if (focused() && key == GLFW_KEY_DOWN && action != GLFW_RELEASE && on_down) {
+			on_down();
+			return true;
+		}
+		bool handled = TextBox::keyboard_event(key, scancode, action, modifiers);
+		changed();
+		return handled;
+	}
+	bool keyboard_character_event(unsigned int codepoint) override {
+		bool handled = TextBox::keyboard_character_event(codepoint);
+		changed();
+		return handled;
+	}
+
+private:
+	void changed() {
+		const std::string &v = focused() ? m_value_temp : m_value;
+		if (v == m_last) return;
+		m_last = v;
+		if (on_change) on_change(v);
+	}
+	std::string m_last;
+};
+
+struct Customer {
+	const char *first, *last, *email, *phone, *vehicle;
+	int stage;   // 0 lead, 1 negotiating, 2 financing, 3 delivered
+};
+
 class CarSalesFormApp : public Screen {
 public:
     Window *m_rootWindow = nullptr;
 	Label *m_loan_amount, *m_interest_rate, *m_trade_in_value, *m_total_loan, *m_monthly_payment;
 	Label *m_term, *m_total_interest;
 	CheckBox *m_has_trade_in;
+	TreeListView *m_customer_tree = nullptr;
+	TextBox *m_first_name = nullptr, *m_last_name = nullptr;
+	TextBox *m_email = nullptr, *m_phone = nullptr;
+	std::vector<Customer> m_customers;
+	TreeItem *m_pipeline = nullptr, *m_views = nullptr;
+	static constexpr int64_t kGroupId = -1, kViewId = -2;
 
     CarSalesFormApp() : Screen(Vector2i(1080, 800), "Car Sales Management System") {
         set_theme_mode(ThemeMode::Light);
@@ -44,44 +91,41 @@ public:
 		split->set_min_size( 100 );
 		split->set_grow_parent( true );
 
-        // LEFT PANEL: Customer List
-		ScrollPanel *leftPanel = new ScrollPanel(split);
-		leftPanel->set_scroll_type(ScrollPanel::ScrollTypes::Vertical);
-		//leftPanel->set_min_width(100);
+        // LEFT PANEL: searchable customer tree
+		Widget *leftPanel = new Widget(split);
+		FlexLayout *leftLayout = new FlexLayout(FlexDirection::Column, JustifyContent::FlexStart,
+		                                        AlignItems::Stretch, 8, 6);
+		leftPanel->set_layout(leftLayout);
 
-		// CREATE A SINGLE CONTAINER WIDGET FOR THE SCROLLPANEL
-		Widget *leftContainer = new Widget(leftPanel);  // ScrollPanel has ONE child
-		leftContainer->set_layout(new BoxLayout(Orientation::Vertical, Alignment::Fill, 10, 10));
-		//leftContainer->set_min_size( Vector2i(100, 1800) );
+		SearchBox *search = new SearchBox(leftPanel);
+		search->set_placeholder("Search customers");
+		leftLayout->set_flex_item(search, FlexLayout::FlexItem(0.0f, 0.0f, -1));
 
-		// Add header for left panel to the CONTAINER, not the ScrollPanel
-		Label *leftHeader = new Label(leftContainer, "Customers", "sans-bold", 16);
-		leftHeader->set_color(Color(52, 144, 220, 255));
+		CheckBox *showChecks = new CheckBox(leftPanel, "Checkboxes");
+		showChecks->set_font_size(13);
+		leftLayout->set_flex_item(showChecks, FlexLayout::FlexItem(0.0f, 0.0f, -1));
 
-		// Add some customer list items
-		std::vector<std::string> customers = {
-			"John Smith", "Jane Doe", "Robert Johnson", "Sarah Williams",
-			"Michael Brown", "Emily Davis", "William Miller", "Olivia Wilson",
-			"Michael Brown", "Emily Davis", "William Miller", "Roger Davenport",
-			"Charles Vidal"
+		m_customer_tree = new TreeListView(leftPanel);
+		m_customer_tree->set_selection_mode(TreeListView::SelectionMode::Multiple);
+		m_customer_tree->set_reorderable(true);
+		m_customer_tree->set_empty_text("No customers");
+		m_customer_tree->set_no_match_text("No customers match");
+		leftLayout->set_flex_item(m_customer_tree, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+		populate_customers();
+
+		showChecks->set_callback([this](bool on) { m_customer_tree->set_checkable(on); });
+		search->on_change = [this](const std::string &text) { m_customer_tree->set_filter(text); };
+		search->on_down = [this] {
+			m_customer_tree->request_focus();
+			if (!m_customer_tree->current_item())
+				m_customer_tree->select(m_customer_tree->item_at_row(
+					m_customer_tree->row_count() > 1 ? 1 : 0), true);
 		};
-
-		for (const auto& customer : customers) {
-			Widget *item = new Widget(leftContainer);  // Add to CONTAINER, not ScrollPanel
-			item->set_layout(new BoxLayout(Orientation::Horizontal, Alignment::Fill, 0, 5));
-			item->set_size( Vector2i(50, 30) );
-			item->set_min_height(14);
-
-			// Add customer icon
-			Label *icon = new Label(item, "👤", "emoji", 14);
-			icon->set_width(24);
-
-			// Add customer name
-			Label *name = new Label(item, customer, "sans", 13);
-			name->set_width(100);
-		}
-		Widget *padContainer = new Widget(leftContainer);
-		padContainer->set_min_width( 10 );
+		m_customer_tree->set_selection_callback([this](TreeItem *it) { show_customer(it); });
+		m_customer_tree->set_activate_callback([this](TreeItem *it) {
+			show_customer(it);
+			if (m_first_name) m_first_name->request_focus();
+		});
 
 		// RIGHT PANEL: Existing form content (now zoomable + cached)
 		ZoomScrollPanel *rightPanel = new ZoomScrollPanel(split, ZoomScrollPanel::ScrollTypes::Both);
@@ -107,7 +151,7 @@ public:
 		add_spacer(contentContainer, mainLayout, 30);
 
         // Set initial split position (25% for left panel, 75% for right)
-        split->set_drag_position(0.15f);
+        split->set_drag_position(0.28f);
 
 		// Set the window size right before perform_layout
         window->set_size(this->size());
@@ -118,6 +162,108 @@ public:
     // [All your existing private methods below]
 
 private:
+    void populate_customers() {
+		m_customers = {
+			{ "John",     "Smith",     "john.smith@example.com",    "(555) 201-3344", "2024 Honda Accord EX",      1 },
+			{ "Jane",     "Doe",       "jane.doe@example.com",      "(555) 410-9921", "2023 Toyota RAV4 XLE",      2 },
+			{ "Robert",   "Johnson",   "rjohnson@example.com",      "(555) 318-7710", "2024 Ford F-150 Lariat",    0 },
+			{ "Sarah",    "Williams",  "sarah.w@example.com",       "(555) 662-0183", "2022 Mazda CX-5 Turbo",     3 },
+			{ "Michael",  "Brown",     "mbrown@example.com",        "(555) 774-2290", "2024 Tesla Model 3",        2 },
+			{ "Emily",    "Davis",     "emily.davis@example.com",   "(555) 903-1147", "2023 Subaru Outback",       0 },
+			{ "William",  "Miller",    "will.miller@example.com",   "(555) 255-8806", "2024 Chevrolet Tahoe LT",   1 },
+			{ "Olivia",   "Wilson",    "olivia.wilson@example.com", "(555) 538-4472", "2023 Hyundai Ioniq 5",      3 },
+			{ "Roger",    "Davenport", "roger.d@example.com",       "(555) 147-6620", "2024 BMW X3 xDrive30i",     2 },
+			{ "Charles",  "Vidal",     "cvidal@example.com",        "(555) 860-3395", "2022 Jeep Wrangler Rubicon", 0 },
+			{ "Ava",      "Martinez",  "ava.m@example.com",         "(555) 319-5528", "2024 Kia Telluride SX",     1 },
+			{ "Daniel",   "Lee",       "daniel.lee@example.com",    "(555) 640-2071", "2023 Audi Q5 Premium",      3 },
+		};
+
+		struct Stage { const char *name; int icon; Color color; };
+		const Stage stages[] = {
+			{ "Leads",       FA_FIRE,         Color(255, 149,   0, 255) },
+			{ "Negotiating", FA_HANDSHAKE,    Color( 52, 144, 220, 255) },
+			{ "Financing",   FA_CLOCK,        Color(175,  82, 222, 255) },
+			{ "Delivered",   FA_CHECK_CIRCLE, Color( 52, 199,  89, 255) },
+		};
+
+		TreeListView *tree = m_customer_tree;
+		TreeItem *pipeline = tree->add_section("Customers");
+		m_pipeline = pipeline;
+		for (int s = 0; s < 4; ++s) {
+			TreeItem *group = tree->add_item(pipeline, stages[s].name, stages[s].icon);
+			group->icon_color = stages[s].color;
+			group->bold = true;
+			group->accepts_drops = true;   // stays a target when emptied
+			group->id = kGroupId;
+			group->user_data = (void *) (intptr_t) s;   // the stage it stands for
+			int count = 0;
+			for (size_t i = 0; i < m_customers.size(); ++i) {
+				const Customer &c = m_customers[i];
+				if (c.stage != s) continue;
+				TreeItem *it = tree->add_item(group, std::string(c.first) + " " + c.last, FA_USER_CIRCLE);
+				it->detail = c.vehicle;
+				it->id = (int64_t) i;
+				/* Your own images: any PNG/JPEG, loaded once and owned by the view */
+				it->image = tree->load_image("resources/icons/icon" + std::to_string(i % 8 + 1) + ".png");
+				it->image_circle = true;
+				++count;
+			}
+			(void) count;
+			tree->sort_children(group, [](const TreeItem &a, const TreeItem &b) { return a.text < b.text; });
+			if (s < 3) tree->set_expanded(group, true);
+		}
+
+		TreeItem *views = tree->add_section("Saved Views");
+		m_views = views;
+		TreeItem *v1 = tree->add_item(views, "Follow up today", FA_FLAG);
+		v1->badge = "3"; v1->id = kViewId;
+		TreeItem *v2 = tree->add_item(views, "Trade-ins pending", FA_EXCHANGE_ALT);
+		v2->badge = "2"; v2->id = kViewId;
+		TreeItem *v3 = tree->add_item(views, "Starred", FA_STAR);
+		v3->icon_color = Color(255, 204, 0, 255); v3->id = kViewId;
+		update_badges();
+
+		/* Drag and drop: customers move between stages, stages reorder
+		   within Customers, saved views reorder among themselves. */
+		tree->set_move_validator([this](const std::vector<TreeItem *> &items,
+		                                TreeItem *parent, int) {
+			for (TreeItem *it : items) {
+				if (it->id >= 0) {
+					if (parent->id != kGroupId || parent->parent() != m_pipeline) return false;
+				} else if (it->id == kGroupId) {
+					if (parent != m_pipeline) return false;
+				} else if (parent != m_views) {
+					return false;
+				}
+			}
+			return true;
+		});
+		tree->set_move_callback([this](const std::vector<TreeItem *> &items, TreeItem *parent) {
+			if (parent->id == kGroupId)
+				for (TreeItem *it : items)
+					if (it->id >= 0)
+						m_customers[(size_t) it->id].stage = (int) (intptr_t) parent->user_data;
+			update_badges();
+		});
+	}
+
+	void update_badges() {
+		for (size_t i = 0; i < m_pipeline->child_count(); ++i) {
+			TreeItem *group = m_pipeline->child(i);
+			group->badge = std::to_string(group->child_count());
+		}
+		m_customer_tree->refresh();
+	}
+
+	void show_customer(TreeItem *it) {
+		if (!it || it->id < 0 || it->id >= (int64_t) m_customers.size()) return;
+		const Customer &c = m_customers[(size_t) it->id];
+		if (m_first_name) m_first_name->set_value(c.first);
+		if (m_last_name)  m_last_name->set_value(c.last);
+		if (m_email)      m_email->set_value(c.email);
+		if (m_phone)      m_phone->set_value(c.phone);
+	}
+
     void create_header(Widget *parent, FlexLayout *parentLayout) {
         // Header container with centered alignment
         Widget *headerContainer = new Widget(parent);
@@ -382,6 +528,7 @@ private:
         Label *firstNameLabel = new Label(firstNameContainer, "First Name:", "sans", 13);
         firstNameLabel->set_color(Color(73, 80, 87, 255));
         TextBox *firstNameBox = new TextBox(firstNameContainer,"");
+        m_first_name = firstNameBox;
         firstNameBox->set_placeholder("Enter first name");
         firstNameLayout->set_flex_item(firstNameLabel, FlexLayout::FlexItem(0.0f, 0.0f, -1));
         firstNameLayout->set_flex_item(firstNameBox, FlexLayout::FlexItem(0.0f, 0.0f, -1));
@@ -396,16 +543,19 @@ private:
         Label *lastNameLabel = new Label(lastNameContainer, "Last Name:", "sans", 13);
         lastNameLabel->set_color(Color(73, 80, 87, 255));
         TextBox *lastNameBox = new TextBox(lastNameContainer);
+        m_last_name = lastNameBox;
         lastNameBox->set_placeholder("Enter last name");
         lastNameLayout->set_flex_item(lastNameLabel, FlexLayout::FlexItem(0.0f, 0.0f, -1));
         lastNameLayout->set_flex_item(lastNameBox, FlexLayout::FlexItem(0.0f, 0.0f, -1));
 
         // Contact info
         TextBox *emailBox = new TextBox(section);
+        m_email = emailBox;
         emailBox->set_placeholder("customer@email.com");
         create_form_row(section, sectionLayout, "Email:", emailBox);
 
         TextBox *phoneBox = new TextBox(section);
+        m_phone = phoneBox;
         phoneBox->set_placeholder("(555) 123-4567");
         create_form_row(section, sectionLayout, "Phone:", phoneBox);
 
