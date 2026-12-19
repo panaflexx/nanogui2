@@ -22,8 +22,22 @@ NAMESPACE_BEGIN(nanogui)
  * \class ComboBox combobox.h nanogui/combobox.h
  *
  * \brief Simple combo box widget based on a popup button.
+ *
+ * \deprecated Use Dropdown (nanogui/menu.h) in Dropdown::ComboBox mode: it has
+ * keyboard navigation, type-to-select, a themed popup that scrolls past the
+ * screen edge, and icons.  ComboBox stays only so old code keeps building;
+ * using it warns at compile time.
+ *
+ * \code
+ *     // was: auto *c = new ComboBox(parent, items); c->set_callback(cb);
+ *     auto *c = new Dropdown(parent, items, {}, Dropdown::ComboBox, items.front());
+ *     c->set_selected_index(0);
+ *     c->set_selected_callback(cb);
+ * \endcode
  */
-class NANOGUI_EXPORT ComboBox : public PopupButton {
+class [[deprecated("nanogui::ComboBox is deprecated: use nanogui::Dropdown "
+                   "(nanogui/menu.h) in Dropdown::ComboBox mode")]]
+NANOGUI_EXPORT ComboBox : public PopupButton {
 public:
     /// Create an empty combo box
     ComboBox(Widget *parent);

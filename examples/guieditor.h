@@ -34,7 +34,6 @@ namespace nanogui {
     class CheckBox;
     class Label;
     class TextBox;
-    class ComboBox;
     class Dropdown;
     class ColorPicker;
     class TextArea;

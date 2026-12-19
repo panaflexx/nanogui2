@@ -16,6 +16,7 @@
 #include <nanogui/window.h>
 #include <nanogui/scrollpanel.h>
 #include <nanogui/imagestash.h>
+#include <nanogui/menu.h>
 #include <nanogui/fscompat.h>
 
 #include <algorithm>
@@ -232,7 +233,9 @@ int main(int argc, char **argv) {
             TextBox *sec_text = new TextBox(toolbar, "Section");
             sec_text->set_editable(true);
             sec_text->set_fixed_size(Vector2i(120, 0));
-            ComboBox *sec_align = new ComboBox(toolbar, { "Left", "Center", "Right" });
+            Dropdown *sec_align = new Dropdown(toolbar, { "Left", "Center", "Right" }, {},
+                                               Dropdown::ComboBox, "Left");
+            sec_align->set_selected_index(0);
             sec_align->set_fixed_size(Vector2i(90, 0));
             CheckBox *sec_rule = new CheckBox(toolbar, "Rule");
             new Label(toolbar, "at");

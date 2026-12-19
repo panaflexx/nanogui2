@@ -19,7 +19,8 @@
 #include <nanogui/label.h>
 #include <nanogui/checkbox.h>
 #include <nanogui/textbox.h>
-#include <nanogui/combobox.h>
+#include <nanogui/combobox.h>   // deprecated; kept for code that expects it here
+#include <nanogui/menu.h>
 #include <nanogui/colorpicker.h>
 #include <nanogui/layout.h>
 #include <cassert>
@@ -35,12 +36,12 @@ NAMESPACE_BEGIN(detail)
  * \rst
  * The partial template specializations are:
  *
- * - Inheritance from :class:`nanogui::ComboBox` for ``enum`` types:
+ * - Inheritance from :class:`nanogui::Dropdown` for ``enum`` types:
  *
  *   .. code-block:: cpp
  *
  *      template <typename T>
- *      class FormWidget<T, typename std::is_enum<T>::type> : public ComboBox
+ *      class FormWidget<T, typename std::is_enum<T>::type> : public Dropdown
  *
  * - Inheritance from :class:`nanogui::IntBox` for integral types:
  *
@@ -328,29 +329,47 @@ public:
 };
 
 /**
- * A specialization for adding a ComboBox to a FormHelper.
+ * A specialization for adding a combo box (a Dropdown) to a FormHelper.
  *
  * \tparam T
- *     The type being used inside the ComboBox.
+ *     The enum type being chosen.
  */
-template <typename T> class FormWidget<T, typename std::is_enum<T>::type> : public ComboBox {
+template <typename T> class FormWidget<T, typename std::is_enum<T>::type> : public Dropdown {
 public:
-    /// Creates a new FormWidget with underlying type ComboBox.
-    FormWidget(Widget *p) : ComboBox(p) { }
+    /// Creates a new FormWidget with underlying type Dropdown (combo box mode).
+    FormWidget(Widget *p) : Dropdown(p, Dropdown::ComboBox, "") { }
 
-    /// Pass-through function for \ref nanogui::ComboBox::selected_index.
-    T value() const { return (T) selected_index(); }
+    /// The selected enum value.
+    T value() const { return (T) (popup()->item(0) ? selected_index() : m_value); }
 
-    /// Pass-through function for \ref nanogui::ComboBox::set_selected_index.
-    void set_value(T value) { set_selected_index((int) value); m_selected_index = (int) value; }
+    /// Select an enum value.  Kept across a later set_items(), which
+    /// FormHelper callers usually make after add_variable().
+    void set_value(T value) {
+        m_value = (int) value;
+        set_selected_index(m_value);
+    }
 
-    /// Pass-through function for \ref nanogui::ComboBox::set_callback.
+    /// Set the item names (one per enum value); the current value stays selected.
+    void set_items(const std::vector<std::string> &items) {
+        Dropdown::set_items(items);
+        if (m_value >= 0 && m_value < (int) items.size())
+            set_selected_index(m_value);
+    }
+    /// Short names are not shown by Dropdown; the long names are used.
+    void set_items(const std::vector<std::string> &items, const std::vector<std::string> &) {
+        set_items(items);
+    }
+
+    /// Called with the chosen enum value.
     void set_callback(const std::function<void(const T &)> &cb) {
-        ComboBox::set_callback([cb](int v) { cb((T) v); });
+        set_selected_callback([this, cb](int v) { m_value = v; cb((T) v); });
     }
 
     /// Pass-through function for \ref nanogui::Widget::set_enabled.
     void set_editable(bool e) { set_enabled(e); }
+
+private:
+    int m_value = 0;
 };
 
 /**

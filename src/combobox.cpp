@@ -9,6 +9,12 @@
     BSD-style license that can be found in the LICENSE.txt file.
 */
 
+/* Implements / binds the deprecated ComboBox itself. */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#  pragma warning(disable: 4996)
+#endif
 #include <nanogui/combobox.h>
 #include <nanogui/layout.h>
 #include <nanogui/scrollpanel.h>

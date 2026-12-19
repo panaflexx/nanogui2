@@ -1,5 +1,11 @@
 #ifdef NANOGUI_PYTHON
 
+/* Implements / binds the deprecated ComboBox itself. */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#  pragma warning(disable: 4996)
+#endif
 #include "python.h"
 
 DECLARE_WIDGET(Label);

@@ -16,6 +16,7 @@
 #include <nanogui/textbox.h>
 #include <nanogui/checkbox.h>
 #include <nanogui/combobox.h>
+#include <nanogui/menu.h>
 #include <nanogui/slider.h>
 #include <GLFW/glfw3.h>
 #include <algorithm>
@@ -185,8 +186,19 @@ nanogui::any default_extract_editor_value(Widget* editor, DataType column_type) 
     if (auto* cb = dynamic_cast<CheckBox*>(editor))
         return cb->checked();
 
+    if (auto* dd = dynamic_cast<Dropdown*>(editor))
+        return (int64_t)dd->selected_index();
+
+    /* Editors built with the deprecated ComboBox still work */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
     if (auto* combo = dynamic_cast<ComboBox*>(editor))
         return (int64_t)combo->selected_index();
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
 
     if (auto* sl = dynamic_cast<Slider*>(editor)) {
         if (column_type == DataType::Integer)

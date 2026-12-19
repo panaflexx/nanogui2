@@ -37,6 +37,15 @@
 #include <array>
 #endif
 
+/* A combo box: a Dropdown showing (and selecting) the first item. */
+static nanogui::Dropdown *make_combo(nanogui::Widget *parent, const std::vector<std::string> &items) {
+    auto *d = new nanogui::Dropdown(parent, items, {}, nanogui::Dropdown::ComboBox,
+                                    items.empty() ? "" : items.front());
+    if (!items.empty())
+        d->set_selected_index(0);
+    return d;
+}
+
 // Pull json2cpp generator as a module (no main)
 #define JSON2CPP_AS_MODULE
 #include "json2cpp.cpp"
@@ -907,9 +916,9 @@ void GUIEditor::add_type_properties() {
 
     } else if (auto* sp = dynamic_cast<Split*>(selected_widget)) {
         new Label(properties_pane, "Orientation:", "sans-bold");
-        ComboBox *oc = new ComboBox(properties_pane, {"Horizontal", "Vertical"});
+        Dropdown *oc = make_combo(properties_pane, {"Horizontal", "Vertical"});
         oc->set_selected_index(sp->orientation() == Split::Orientation::Horizontal ? 0 : 1);
-        oc->set_callback([this, sp](int i) {
+        oc->set_selected_callback([this, sp](int i) {
             if (!selected_widget) return;
             sp->set_orientation(i == 0 ? Split::Orientation::Horizontal
                                        : Split::Orientation::Vertical);
@@ -941,12 +950,12 @@ void GUIEditor::add_layout_properties() {
     if (!canHaveLayout(selected_widget)) return;
 
     new Label(properties_pane, "Layout:", "sans-bold");
-    ComboBox *layout_combo = new ComboBox(properties_pane, {
+    Dropdown *layout_combo = make_combo(properties_pane, {
         "None", "Box Layout", "Grid Layout", "Advanced Grid", "Flex Layout", "Group Layout"
     });
     layout_combo->set_selected_index(
         getLayoutTypeIndex(getCurrentLayoutType(selected_widget)));
-    layout_combo->set_callback([this](int index) {
+    layout_combo->set_selected_callback([this](int index) {
         if (!selected_widget) return;
         applyLayoutType(selected_widget, index);
 
@@ -1050,12 +1059,12 @@ void GUIEditor::add_dimension_properties() {
 // ----------------------------------------------------------------------------
 void GUIEditor::add_animation_properties() {
     new Label(properties_pane, "Animation:", "sans-bold");
-    ComboBox *anim_combo = new ComboBox(properties_pane, {
+    Dropdown *anim_combo = make_combo(properties_pane, {
         "None", "Sproing", "Warble", "Rotate",
         "SlideOpen", "SlideClose", "SlideUp", "SlideDown"
     });
     anim_combo->set_selected_index((int)selected_widget->animation_type());
-    anim_combo->set_callback([this](int index) {
+    anim_combo->set_selected_callback([this](int index) {
         if (!selected_widget) return;
         selected_widget->set_animation_type(
             static_cast<Widget::AnimationType>(index));
@@ -1175,9 +1184,9 @@ void GUIEditor::addLayoutSpecificControls(Widget* widget) {
 
 void GUIEditor::addBoxLayoutControls(BoxLayout* layout) {
     new Label(properties_pane, "Orientation:", "sans-bold");
-    ComboBox *oc = new ComboBox(properties_pane, {"Horizontal", "Vertical"});
+    Dropdown *oc = make_combo(properties_pane, {"Horizontal", "Vertical"});
     oc->set_selected_index(layout->orientation() == Orientation::Horizontal ? 0 : 1);
-    oc->set_callback([this, layout](int i) {
+    oc->set_selected_callback([this, layout](int i) {
         layout->set_orientation(i == 0 ? Orientation::Horizontal : Orientation::Vertical);
         selected_widget->perform_layout(m_nvg_context);
         if (auto* p = selected_widget->parent()) p->perform_layout(m_nvg_context);
@@ -1186,9 +1195,9 @@ void GUIEditor::addBoxLayoutControls(BoxLayout* layout) {
     oc->set_min_height(20);
 
     new Label(properties_pane, "Alignment:", "sans-bold");
-    ComboBox *ac = new ComboBox(properties_pane, {"Minimum", "Middle", "Maximum", "Fill"});
+    Dropdown *ac = make_combo(properties_pane, {"Minimum", "Middle", "Maximum", "Fill"});
     ac->set_selected_index((int)layout->alignment());
-    ac->set_callback([this, layout](int i) {
+    ac->set_selected_callback([this, layout](int i) {
         layout->set_alignment((Alignment)i);
         selected_widget->perform_layout(m_nvg_context);
         if (auto* p = selected_widget->parent()) p->perform_layout(m_nvg_context);
@@ -1235,9 +1244,9 @@ void GUIEditor::addGridLayoutControls(GridLayout* layout) {
     rb->set_min_height(20);
 
     new Label(properties_pane, "Orientation:", "sans-bold");
-    ComboBox *oc = new ComboBox(properties_pane, {"Horizontal", "Vertical"});
+    Dropdown *oc = make_combo(properties_pane, {"Horizontal", "Vertical"});
     oc->set_selected_index(layout->orientation() == Orientation::Horizontal ? 0 : 1);
-    oc->set_callback([this, layout](int i) {
+    oc->set_selected_callback([this, layout](int i) {
         layout->set_orientation(i == 0 ? Orientation::Horizontal : Orientation::Vertical);
         selected_widget->perform_layout(m_nvg_context);
         if (auto* p = selected_widget->parent()) p->perform_layout(m_nvg_context);
@@ -1246,8 +1255,8 @@ void GUIEditor::addGridLayoutControls(GridLayout* layout) {
     oc->set_min_height(20);
 
     new Label(properties_pane, "Table:", "sans-bold");
-    ComboBox *tc = new ComboBox(properties_pane, {"None", "Pinkish Theme"});
-    tc->set_callback([this, layout](int index) {
+    Dropdown *tc = make_combo(properties_pane, {"None", "Pinkish Theme"});
+    tc->set_selected_callback([this, layout](int index) {
         if (index > 0) {
             TableTheme theme;
             theme.header_background   = Color(100, 100, 100, 255);
@@ -1270,10 +1279,10 @@ void GUIEditor::addGridLayoutControls(GridLayout* layout) {
 
 void GUIEditor::addFlexLayoutControls(FlexLayout* layout) {
     new Label(properties_pane, "Direction:", "sans-bold");
-    ComboBox *dc = new ComboBox(properties_pane,
+    Dropdown *dc = make_combo(properties_pane,
         {"Row", "Row Reverse", "Column", "Column Reverse"});
     dc->set_selected_index((int)layout->direction());
-    dc->set_callback([this, layout](int i) {
+    dc->set_selected_callback([this, layout](int i) {
         layout->set_direction((FlexDirection)i);
         selected_widget->perform_layout(m_nvg_context);
         if (auto* p = selected_widget->parent()) p->perform_layout(m_nvg_context);
@@ -1282,10 +1291,10 @@ void GUIEditor::addFlexLayoutControls(FlexLayout* layout) {
     dc->set_min_height(20);
 
     new Label(properties_pane, "Justify:", "sans-bold");
-    ComboBox *jc = new ComboBox(properties_pane,
+    Dropdown *jc = make_combo(properties_pane,
         {"Flex Start", "Flex End", "Center", "Space Between", "Space Around", "Space Evenly"});
     jc->set_selected_index((int)layout->justify_content());
-    jc->set_callback([this, layout](int i) {
+    jc->set_selected_callback([this, layout](int i) {
         layout->set_justify_content((JustifyContent)i);
         selected_widget->perform_layout(m_nvg_context);
         if (auto* p = selected_widget->parent()) p->perform_layout(m_nvg_context);
@@ -1294,10 +1303,10 @@ void GUIEditor::addFlexLayoutControls(FlexLayout* layout) {
     jc->set_min_height(20);
 
     new Label(properties_pane, "Align Items:", "sans-bold");
-    ComboBox *ac = new ComboBox(properties_pane,
+    Dropdown *ac = make_combo(properties_pane,
         {"Flex Start", "Flex End", "Center", "Stretch", "Baseline"});
     ac->set_selected_index((int)layout->align_items());
-    ac->set_callback([this, layout](int i) {
+    ac->set_selected_callback([this, layout](int i) {
         layout->set_align_items((AlignItems)i);
         selected_widget->perform_layout(m_nvg_context);
         if (auto* p = selected_widget->parent()) p->perform_layout(m_nvg_context);

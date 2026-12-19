@@ -392,7 +392,9 @@ public:
         });
 
         Make<Label>(wrapper, "Combo box", "sans-bold");
-        Make<ComboBox>(wrapper, std::vector<std::string>{ "Combo box item 1", "Combo box item 2", "Combo box item 3", "Combo box item 3", "Combo box item 3", "Combo box item 3", "Combo box item 3", "Combo box item 3", "Combo box item 3" });
+        Make<Dropdown>(wrapper, std::vector<std::string>{ "Combo box item 1", "Combo box item 2", "Combo box item 3", "Combo box item 4", "Combo box item 5", "Combo box item 6", "Combo box item 7", "Combo box item 8", "Combo box item 9" },
+                       std::vector<int>{}, Dropdown::ComboBox, "Combo box item 1")
+            .tap([](Dropdown* d) { d->set_selected_index(0); });
         Make<Label>(wrapper, "Check box", "sans-bold");
         Make<CheckBox>(wrapper, "Flag 1",
             std::function<void(bool)>([](bool state) { std::cout << "Check box 1 state: " << state << std::endl; }))
@@ -655,7 +657,9 @@ public:
         }
 
         Make<Label>(GridWindow, "Combo box :", "sans-bold");
-        Make<ComboBox>(GridWindow, std::vector<std::string>{ "Item 1", "Item 2", "Item 3" })
+        Make<Dropdown>(GridWindow, std::vector<std::string>{ "Item 1", "Item 2", "Item 3" },
+                       std::vector<int>{}, Dropdown::ComboBox, "Item 1")
+            .tap([](Dropdown* d) { d->set_selected_index(0); })
             .font_size(16)
             .fixed_size({100, 20});
 

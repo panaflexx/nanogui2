@@ -1274,9 +1274,10 @@ void Screen::draw_widgets() {
 void Screen::collect_focusable_widgets(Widget* root, std::vector<Widget*>& focusable, Widget* stop_at) {
     if (!root || !root->visible() || !root->enabled()) return;
 
-    // Check if the widget is focusable
+    // Check if the widget is focusable.  The deprecated ComboBox is a
+    // PopupButton, so the Button test still covers it.
     if (dynamic_cast<TextBox*>(root) || dynamic_cast<CheckBox*>(root) ||
-        dynamic_cast<ComboBox*>(root) || dynamic_cast<Dropdown*>(root) ||
+        dynamic_cast<Dropdown*>(root) ||
 		dynamic_cast<TextArea*>(root) || dynamic_cast<Button*>(root)) {
         focusable.push_back(root);
     }
