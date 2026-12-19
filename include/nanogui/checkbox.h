@@ -58,11 +58,19 @@ public:
     const bool &checked() const { return m_checked; }
 
     /// Sets whether or not this CheckBox is currently checked.
-    void set_checked(const bool &checked) { m_checked = checked; }
+    void set_checked(const bool &checked) {
+        if (m_checked == checked) return;
+        m_checked = checked;
+        propagate_cache_dirty();
+    }
 
     /// Whether or not this CheckBox is currently pushed.  See \ref nanogui::CheckBox::m_pushed.
     const bool &pushed() const { return m_pushed; }
-    void set_pushed(const bool &pushed) { m_pushed = pushed; }
+    void set_pushed(const bool &pushed) {
+        if (m_pushed == pushed) return;
+        m_pushed = pushed;
+        propagate_cache_dirty();
+    }
 
     /// Returns the current callback of this CheckBox.
     std::function<void(bool)> callback() const { return m_callback; }

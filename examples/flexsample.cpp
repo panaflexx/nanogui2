@@ -84,6 +84,8 @@ public:
         //window->set_size(this->size());
         window->set_layout(new BoxLayout(Orientation::Vertical, Alignment::Fill, 0, 0));
 
+        create_toolbar(window);
+
         // Create a Split widget as the main container
         Split *split = new Split(window, Split::Orientation::Horizontal);
 		//split->set_max_size( this->size());
@@ -113,7 +115,14 @@ public:
 		leftLayout->set_flex_item(m_customer_tree, FlexLayout::FlexItem(1.0f, 1.0f, 0));
 		populate_customers();
 
-		showChecks->set_callback([this](bool on) { m_customer_tree->set_checkable(on); });
+		showChecks->set_callback([this](bool on) {
+			m_customer_tree->set_checkable(on);
+			m_checks_btn->set_pushed(on);
+		});
+		m_checks_btn->set_change_callback([this, showChecks](bool on) {
+			m_customer_tree->set_checkable(on);
+			showChecks->set_checked(on);
+		});
 		search->on_change = [this](const std::string &text) { m_customer_tree->set_filter(text); };
 		search->on_down = [this] {
 			m_customer_tree->request_focus();
@@ -162,6 +171,66 @@ public:
     // [All your existing private methods below]
 
 private:
+    Toolbar *m_toolbar = nullptr;
+    ToolbarButton *m_checks_btn = nullptr;
+
+    /* Demo of nanogui::Toolbar: FontAwesome glyphs, full-colour PNGs, a
+       template PNG tinted by the theme, toggles, a radio group, a flex
+       spacer and the overflow menu (narrow the window to see it). */
+    void create_toolbar(Widget *parent) {
+        m_toolbar = new Toolbar(parent, 44);
+
+        ToolbarGroup *file = m_toolbar->add_group();
+        file->add_button(FA_USER_PLUS, "New customer")
+            ->set_callback([this] { if (m_first_name) m_first_name->request_focus(); });
+        file->add_button(FA_SAVE, "Save")->set_callback([] { std::cout << "Save\n"; });
+        file->add_button(FA_PRINT, "Print")->set_callback([] { std::cout << "Print\n"; });
+
+        ToolbarGroup *contact = m_toolbar->add_group();
+        contact->add_button(FA_ENVELOPE, "Email customer");
+        contact->add_button(FA_PHONE, "Call customer");
+
+        m_toolbar->add_separator();
+
+        // PNGs: two in full colour, one as a theme-tinted template.
+        ToolbarGroup *images = m_toolbar->add_group();
+        images->add_button("resources/icons/icon2.png", "Showroom")
+            ->set_callback([] { std::cout << "Showroom\n"; });
+        images->add_button("resources/icons/icon5.png", "Inventory")
+            ->set_callback([] { std::cout << "Inventory\n"; });
+        images->add_button("resources/icons/car-template.png", "Vehicles (template PNG)",
+                           ToolbarButton::ImageMode::Template);
+
+        // A radio set: one view at a time.
+        ToolbarGroup *view = m_toolbar->add_group();
+        view->add_button(FA_LIST, "List view");
+        view->add_button(FA_TH_LARGE, "Grid view");
+        view->add_button(FA_CHART_BAR, "Chart view");
+        view->set_exclusive(true);
+        static_cast<Button *>(view->children()[0])->set_pushed(true);
+
+        // A toggle mirroring the "Checkboxes" option of the tree.
+        ToolbarGroup *opts = m_toolbar->add_group();
+        m_checks_btn = opts->add_button(FA_CHECK_SQUARE, "Checkboxes");
+        m_checks_btn->set_flags(Button::ToggleButton);
+        ToolbarButton *labels = opts->add_button(FA_TAG, "Labels");
+        labels->set_flags(Button::ToggleButton);
+        labels->set_change_callback([this](bool on) {
+            m_toolbar->set_show_labels(on);
+            int h = on ? 58 : 44;
+            m_toolbar->set_min_size(Vector2i(0, h));
+            m_toolbar->set_min_height(h);
+            m_toolbar->set_height(h);
+            perform_layout();
+        });
+
+        m_toolbar->add_flex_spacer();
+
+        ToolbarGroup *tail = m_toolbar->add_group();
+        tail->add_button(FA_SYNC, "Refresh");
+        tail->add_button(FA_COG, "Settings");
+    }
+
     void populate_customers() {
 		m_customers = {
 			{ "John",     "Smith",     "john.smith@example.com",    "(555) 201-3344", "2024 Honda Accord EX",      1 },
