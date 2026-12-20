@@ -27,7 +27,6 @@
 #include <functional>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <errno.h>
 #ifdef _WIN32
@@ -149,11 +148,25 @@ NVGcolor parse_html_color(const char *s, bool &ok) {
                     i = end - l.c_str();
                 }
                 if (n >= 3) {
-                    float a = has_alpha && n >= 4
-                                  ? std::clamp(comp[3], 0.0f, 1.0f) * 255.0f
+                    /* strtof() can yield NaN or out-of-range values
+                     * (rgb(300,...), rgb(-5,...), rgb(nan,...)); converting
+                     * those straight to unsigned char is UB, so clamp first.
+                     * !(v >= 0) is true for NaN as well as negatives. */
+                    auto clamp01 = [](float v) {
+                        if (!(v >= 0.0f)) return 0.0f;
+                        return v > 1.0f ? 1.0f : v;
+                    };
+                    auto clamp255 = [](float v) {
+                        if (!(v >= 0.0f)) return 0.0f;
+                        return v > 255.0f ? 255.0f : v;
+                    };
+                    float a = (has_alpha && n >= 4)
+                                  ? clamp01(comp[3]) * 255.0f
                                   : 255.0f;
-                    return nvgRGBA((unsigned char)comp[0], (unsigned char)comp[1],
-                                   (unsigned char)comp[2], (unsigned char)a);
+                    return nvgRGBA((unsigned char)clamp255(comp[0]),
+                                   (unsigned char)clamp255(comp[1]),
+                                   (unsigned char)clamp255(comp[2]),
+                                   (unsigned char)a);
                 }
             }
         }
@@ -603,10 +616,13 @@ void apply_style_attr(const char *css, Style &st,
         if (val.empty())
             continue;
         bool important = false;
-        size_t imp = val.rfind("!important");
-        if (imp != std::string::npos) {
+        /* "!important" and the spec-legal "! important" (whitespace before
+         * the bang) both count.  val is already lower-cased. */
+        size_t bang = val.rfind('!');
+        if (bang != std::string::npos &&
+            trim(val.substr(bang + 1)) == "important") {
             important = true;
-            val = trim_lower(val.substr(0, imp));
+            val = trim_lower(val.substr(0, bang));
         }
         if (val.empty())
             continue;
@@ -1115,11 +1131,8 @@ public:
         float y = (float)p.y() - (float)m_pos.y() + m_doc.m_layout_origin_y;
         const Document::RichLine *found=nullptr;
         for(auto &rl: m_doc.m_rich_layout){ if(y>=rl.y_top-2 && y<rl.y_bottom+2){ found=&rl; break; } }
-        if(!found){ // scrolled: try absolute as fallback
-            Vector2i abs = absolute_position(); float ax=(float)abs.x()+(float)p.x(); float ay=(float)abs.y()+(float)p.y();
-            for(auto &rl: m_doc.m_rich_layout){ if(ay>=rl.y_top-2 && ay<rl.y_bottom+2){ found=&rl; x=ax; break; } }
-            if(!found) return "";
-        }
+        // No line under the pointer: not over any (link) text.
+        if(!found) return "";
         for(auto &w: found->words){ if(!w.linkUrl.empty() && x>=w.x-2 && x< w.x+w.advance+2) return w.linkUrl; }
         return "";
     }
@@ -1236,6 +1249,8 @@ public:
      * width="550" tables 1600px wide, and left percentage cells unsettled
      * (aa.html's greeting row flip-flopped on every layout pass). */
     int         m_soft_min_w = 0;
+    /* CSS overflow:hidden/clip — clip children to this box's rect. */
+    bool        m_clip = false;
 
     explicit HtmlBlock(Widget *parent) : Widget(parent) { set_live(true); }
 
@@ -1294,9 +1309,11 @@ public:
         trace_draw("HtmlBlock", this);
         /* Identity-position wrappers (the NMAIL_DEBUG_DRAW (0,0) chain) must
          * not nvgSave: each save is a stack slot, and overflowing pops the
-         * ScrollPanel scissor/transform so later cells paint at window x=0. */
+         * ScrollPanel scissor/transform so later cells paint at window x=0.
+         * overflow:hidden blocks also take the save so the scissor is popped. */
         const bool shifted = m_pos.x() != 0 || m_pos.y() != 0;
-        if (shifted) {
+        const bool clip = m_clip && m_size.x() > 0 && m_size.y() > 0;
+        if (shifted || clip) {
             int depth0 = nvgStateDepth(ctx);
             nvgSave(ctx);
             if (nvgStateDepth(ctx) <= depth0)
@@ -1375,13 +1392,16 @@ public:
                 nvgStroke(ctx);
             }
         }
+        if (clip)
+            nvgIntersectScissor(ctx, (float)m_pos.x(), (float)m_pos.y(),
+                                (float)m_size.x(), (float)m_size.y());
         if (shifted)
             nvgTranslate(ctx, (float)m_pos.x(), (float)m_pos.y());
         for (Widget *c : children()) {
             if (c->visible())
                 c->draw(ctx);
         }
-        if (shifted)
+        if (shifted || clip)
             nvgRestore(ctx);
     }
 };
@@ -1451,7 +1471,6 @@ struct CssRule {
 struct Stylesheet {
     std::vector<CssRule> rules;
     // Rule bucket index — built once per set_html to avoid O(rules) scan per element.
-    mutable std::vector<const CssRule*> universal;
     mutable std::unordered_map<std::string, std::vector<const CssRule*>> by_id;
     mutable std::unordered_map<std::string, std::vector<const CssRule*>> by_class;
     mutable std::unordered_map<std::string, std::vector<const CssRule*>> by_tag;
@@ -1792,23 +1811,18 @@ void parse_css_rules(const std::string &s, size_t &i, size_t end,
 void Stylesheet::build_index() const {
     if (indexed) return;
     indexed = true;
-    universal.clear(); by_id.clear(); by_class.clear();
+    by_id.clear(); by_class.clear();
     by_tag.clear(); by_ancestor_class.clear(); by_ancestor_tag.clear();
+    /* parse_simple_selector() rejects any selector with no tag/id/class
+     * primary key, and parse_css_rules() drops those, so every rule here has
+     * one and is reachable from a primary bucket — there is no keyless
+     * "universal" case to index.  Ancestor buckets are indexed alongside. */
     for (const auto &r : rules) {
-        bool placed = false;
-        if (!r.sel.id.empty()) { by_id[r.sel.id].push_back(&r); placed = true; }
-        for (auto &cl : r.sel.classes) { by_class[cl].push_back(&r); placed = true; }
-        if (!r.sel.tag.empty()) { by_tag[r.sel.tag].push_back(&r); placed = true; }
-        // If no primary key, it is universal or ancestor-only — bucket under ancestor for filtering
-        if (!placed) {
-            if (!r.sel.ancestor_class.empty()) by_ancestor_class[r.sel.ancestor_class].push_back(&r);
-            else if (!r.sel.ancestor_tag.empty()) by_ancestor_tag[r.sel.ancestor_tag].push_back(&r);
-            else universal.push_back(&r);
-        } else {
-            // Rules with a primary key plus an ancestor selector also need ancestor index
-            if (!r.sel.ancestor_class.empty()) by_ancestor_class[r.sel.ancestor_class].push_back(&r);
-            if (!r.sel.ancestor_tag.empty()) by_ancestor_tag[r.sel.ancestor_tag].push_back(&r);
-        }
+        if (!r.sel.id.empty()) by_id[r.sel.id].push_back(&r);
+        for (auto &cl : r.sel.classes) by_class[cl].push_back(&r);
+        if (!r.sel.tag.empty()) by_tag[r.sel.tag].push_back(&r);
+        if (!r.sel.ancestor_class.empty()) by_ancestor_class[r.sel.ancestor_class].push_back(&r);
+        if (!r.sel.ancestor_tag.empty()) by_ancestor_tag[r.sel.ancestor_tag].push_back(&r);
     }
 }
 
@@ -1955,7 +1969,6 @@ void apply_css(GumboElement *el, Style &st, TextAlignment &align,
         if (it != sheet.by_class.end()) add_bucket(it->second);
     }
     if (!mm.tag.empty()) { auto it = sheet.by_tag.find(mm.tag); if (it!=sheet.by_tag.end()) add_bucket(it->second); }
-    add_bucket(sheet.universal);
     // by_ancestor_* duplicates are already in by_class/tag buckets above — no extra union.
     if (!cand.empty()) {
         std::sort(cand.begin(), cand.end());
@@ -1965,34 +1978,10 @@ void apply_css(GumboElement *el, Style &st, TextAlignment &align,
             if (r.media == CssMedia::Skip) continue;
             if (r.media == CssMedia::Dark && !dark) continue;
             if (r.media == CssMedia::Light && dark) continue;
-            // For rules that were only ancestor-keyed (should be in universal already)
-            // css_sel_matches does the ancestor walk; low cost now that cand is small.
+            // css_sel_matches does the full selector plus the ancestor walk.
             if (!css_sel_matches(r.sel, el, node)) continue;
             hits.push_back({ r.sel.spec, r.order, &r });
         }
-    }
-    // Rescue ancestor-only rules that were solely under by_ancestor_* and not yet seen.
-    // They are genuinely universal w.r.t the leaf (e.g. ".ancestor .leaf" where leaf has
-    // no id/class/tag match). Probe those buckets directly on miss.
-    if (hits.empty() && cand.size() < sheet.rules.size()) {
-        /* `seen` (not cand) tracks visited rules: the same rule can sit in
-         * several ancestor buckets, and cand must stay sorted for nothing. */
-        std::unordered_set<const CssRule *> seen(cand.begin(), cand.end());
-        auto probe_ancestor = [&](const auto &map){
-            for (auto &kv : map) {
-                for (auto *rp : kv.second) {
-                    if (!seen.insert(rp).second) continue;
-                    const auto &r=*rp;
-                    if (r.media==CssMedia::Skip) continue;
-                    if (r.media==CssMedia::Dark && !dark) continue;
-                    if (r.media==CssMedia::Light && dark) continue;
-                    if (!css_sel_matches(r.sel, el, node)) continue;
-                    hits.push_back({r.sel.spec, r.order, &r});
-                }
-            }
-        };
-        probe_ancestor(sheet.by_ancestor_class);
-        probe_ancestor(sheet.by_ancestor_tag);
     }
     std::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
         if (a.spec != b.spec) return a.spec < b.spec;
@@ -2763,6 +2752,8 @@ bool has_explicit_shrink_width(GumboElement *el) {
     if (!w || !w[0])
         return false;
     std::string v = trim_lower(w);
+    if (v.empty())
+        return false;  // whitespace-only width attribute: v.back() would be UB
     return v.back() != '%' && v != "100";  // bare "100" means 100%, not 100px
 }
 
@@ -3117,7 +3108,10 @@ bool row_collapses_to_column(GumboElement *tr, const Builder &B) {
 void decorate_block(HtmlBlock *b, GumboElement *el, const Builder &B) {
     BoxProps box;
     element_box(el, B, box);
-    // overflow:hidden — no explicit Widget flag; HtmlBlock draw already clips via nvgIntersectScissor per block.
+    /* overflow:hidden/clip — HtmlBlock::draw intersects the scissor to this
+     * box's rect so children cannot paint outside it. */
+    if (box.overflow_hidden)
+        b->m_clip = true;
     float bw = 0; // border width for border-box adjustment
     // Capture borderWidth if present on the box via cascaded Style — we need it for border-box
     // Since element_box already applied borderWidth to Style, peek it here:
