@@ -166,22 +166,30 @@ struct FONSttFontImpl {
 };
 typedef struct FONSttFontImpl FONSttFontImpl;
 
+/* One FreeType library shared by every font stash (one per NanoVG context,
+   i.e. per nanogui Screen). Reference-counted: a second window must not
+   re-init it over the first one's faces, and closing a window must not
+   free it while other windows still use it. */
 static FT_Library ftLibrary;
+static int ftLibraryRefs = 0;
 
 int fons__tt_init(FONScontext *context)
 {
-    FT_Error ftError;
     FONS_NOTUSED(context);
-    ftError = FT_Init_FreeType(&ftLibrary);
-    return ftError == 0;
+    if (ftLibraryRefs == 0 && FT_Init_FreeType(&ftLibrary) != 0)
+        return 0;
+    ++ftLibraryRefs;
+    return 1;
 }
 
 int fons__tt_done(FONScontext *context)
 {
-    FT_Error ftError;
     FONS_NOTUSED(context);
-    ftError = FT_Done_FreeType(ftLibrary);
-    return ftError == 0;
+    if (ftLibraryRefs <= 0)
+        return 0;
+    if (--ftLibraryRefs > 0)
+        return 1;
+    return FT_Done_FreeType(ftLibrary) == 0;
 }
 
 int fons__tt_loadFont(FONScontext *context, FONSttFontImpl *font, unsigned char *data, int dataSize)

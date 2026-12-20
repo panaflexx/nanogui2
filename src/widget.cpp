@@ -810,6 +810,17 @@ void Widget::process_pending_cache_updates(NVGcontext* ctx) {
             it = s_cache_pending.erase(it);
             continue;
         }
+        /* The pending set is shared by every Screen. Record only this
+           screen's widgets: a list recorded with another screen's NanoVG
+           context points at that context's font atlas and images, and
+           replays as garbage. The owner records its own on its next frame. */
+        if (Screen* scr = w->screen()) {
+            if (scr->nvg_context() != ctx) {
+                scr->redraw();
+                ++it;
+                continue;
+            }
+        }
         if (w->m_cache_redraw_delay_ms > 0 &&
             (now - w->m_cache_last_request) * 1000.0 < (double)w->m_cache_redraw_delay_ms) {
             if (Screen* scr = w->screen())
