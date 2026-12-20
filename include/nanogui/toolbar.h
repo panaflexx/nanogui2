@@ -189,6 +189,10 @@ public:
     void set_draw_separator(bool draw);
 
     /// Move groups that do not fit into a chevron menu. Default on.
+    /// Known limitation: hiding a group directly while it is
+    /// overflow-hidden resurrects it on the next layout, because
+    /// Widget::set_visible() is not virtual and the bar cannot tell a
+    /// user hide from its own. Hide groups before they overflow.
     void set_overflow_menu(bool enabled);
     bool overflow_menu() const { return m_overflow_enabled; }
 

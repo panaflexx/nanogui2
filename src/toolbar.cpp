@@ -67,10 +67,12 @@ void activate(Button *b) {
 }
 
 /* Preferred size, raised to the widget's minimum (set_min_width / fixed
-   size), so e.g. a search box keeps the width its owner asked for. */
+   size), so e.g. a search box keeps the width its owner asked for.
+   Uses the layout_* variants so animated widgets (SlideUp / SlideDown)
+   are measured at their animated height, as BoxLayout / FlexLayout do. */
 Vector2i measure(Widget *c, NVGcontext *ctx) {
-    Vector2i p = c->preferred_size(ctx);
-    const Vector2i &m = c->min_size();
+    Vector2i p = c->layout_preferred_size(ctx);
+    Vector2i m = c->layout_min_size();
     return Vector2i(std::max(p.x(), m.x()), std::max(p.y(), m.y()));
 }
 
@@ -98,8 +100,15 @@ public:
     }
 
     void draw(NVGcontext *ctx) override {
-        /* Dropdown::draw keeps the popup sized and placed; the chrome here
-           replaces its menubar-title look. */
+        if (!m_popup || !m_bar) {
+            Widget::draw(ctx);
+            return;
+        }
+        /* Mirror the popup handling in Dropdown::draw() (Menu mode:
+           align_open_scroll() is ComboBox-only, so there is nothing else
+           to replicate), but do not call Dropdown::draw() itself: it
+           would paint menubar chrome and the (empty) caption over the
+           chevron chrome drawn below. */
         if (!m_popup->visible()) {
             set_pushed(false);
         } else {
@@ -111,6 +120,8 @@ public:
             if (m_popup->position().x() != x)
                 m_popup->set_position(Vector2i(x, m_popup->position().y()));
         }
+        if (!m_enabled && m_pushed)
+            m_pushed = false;
         Widget::draw(ctx);
 
         float x = m_pos.x() + 0.5f, y = m_pos.y() + 0.5f;
@@ -124,7 +135,7 @@ public:
             nvgFillColor(ctx, fill);
             nvgFill(ctx);
         }
-        if (focused())
+        if (focused() && m_enabled && visible_recursive())
             m_theme->draw_focus_ring(ctx, x, y, w, h, cr);
 
         nvgFontFace(ctx, "icons");
@@ -164,6 +175,7 @@ void ToolbarButton::release_owned_image() {
         nvgDeleteImage(m_image_ctx, m_image);
     m_owns_image = false;
     m_image = 0;
+    m_image_ctx = nullptr;
 }
 
 void ToolbarButton::set_image_path(const std::string &path, ImageMode mode) {
@@ -181,13 +193,20 @@ void ToolbarButton::set_image(int nvg_image, ImageMode mode) {
     m_image_path.clear();
     m_image = nvg_image;
     m_image_mode = mode;
+    /* A new source may succeed where the previous one failed; the sticky
+       failure flag is per-source, so clear it on every source change. */
+    m_load_failed = false;
     propagate_cache_dirty();
 }
 
 void ToolbarButton::set_glyph(int icon) {
     release_owned_image();
     m_image_path.clear();
+    m_load_failed = false;
     set_icon(icon);
+    /* set_icon() skips invalidation when the glyph is unchanged, but
+       dropping an image still needs a redraw. */
+    propagate_cache_dirty();
 }
 
 void ToolbarButton::set_icon_size(int px) {
@@ -198,7 +217,10 @@ void ToolbarButton::set_icon_size(int px) {
 
 int ToolbarButton::icon_size() const {
     if (m_icon_size > 0) return m_icon_size;
-    if (Toolbar *tb = toolbar()) return tb->icon_size();
+    if (Toolbar *tb = toolbar()) {
+        int s = tb->icon_size();
+        if (s > 0) return s;
+    }
     return 20;
 }
 
@@ -417,9 +439,29 @@ ToolbarButton *ToolbarGroup::add_image_button(int nvg_image, const std::string &
 
 void ToolbarGroup::set_exclusive(bool exclusive) {
     m_exclusive = exclusive;
-    for (Widget *c : children())
-        if (auto *b = dynamic_cast<Button *>(c))
-            b->set_flags(exclusive ? Button::RadioButton : Button::NormalButton);
+    constexpr int kind_flags = Button::NormalButton | Button::RadioButton |
+                               Button::ToggleButton | Button::PopupButton |
+                               Button::MenuButton;
+    for (Widget *c : children()) {
+        auto *b = dynamic_cast<Button *>(c);
+        if (!b) continue;
+        int flags = b->flags();
+        if (exclusive) {
+            /* Radio implies toggle-like behaviour in handle_event(), so
+               Toggle must go; preserve any non-kind flags. */
+            flags = (flags & ~kind_flags) | Button::RadioButton;
+        } else {
+            flags &= ~Button::RadioButton;
+            /* Restore Normal only if no other kind flag survived --
+               a Toggle/Popup/Menu button must not become Normal. */
+            if (!(flags & kind_flags))
+                flags |= Button::NormalButton;
+        }
+        b->set_flags(flags);
+    }
+    /* Button::set_flags() does not invalidate, and the toggled look
+       depends on the flags, so redraw explicitly. */
+    propagate_cache_dirty();
 }
 
 void ToolbarGroup::set_spacing(int spacing) {
@@ -456,6 +498,7 @@ void ToolbarGroup::perform_layout(NVGcontext *ctx) {
 /* ------------------------------------------------------------------------ */
 
 Toolbar::Toolbar(Widget *parent, int height) : Widget(parent) {
+    height = std::max(1, height);
     set_min_height(height);
     set_height(height);
     set_min_size(Vector2i(0, height));
@@ -465,7 +508,7 @@ Toolbar::Toolbar(Widget *parent, int height) : Widget(parent) {
 ToolbarGroup *Toolbar::add_group() { return new ToolbarGroup(this); }
 
 Widget *Toolbar::add_spacer(int width) {
-    return new ToolbarSpacer(this, ToolbarSpacer::Fixed, width, 0.f);
+    return new ToolbarSpacer(this, ToolbarSpacer::Fixed, std::max(0, width), 0.f);
 }
 
 Widget *Toolbar::add_flex_spacer(float grow) {
@@ -476,38 +519,43 @@ Widget *Toolbar::add_separator() {
     return new ToolbarSpacer(this, ToolbarSpacer::Rule, 9, 0.f);
 }
 
-void Toolbar::set_gap(int gap) { m_gap = gap; propagate_cache_dirty(); }
+void Toolbar::set_gap(int gap) { m_gap = std::max(0, gap); propagate_cache_dirty(); }
 
 void Toolbar::set_padding(int pad_x, int pad_y) {
-    m_pad_x = pad_x;
-    m_pad_y = pad_y;
+    m_pad_x = std::max(0, pad_x);
+    m_pad_y = std::max(0, pad_y);
     propagate_cache_dirty();
 }
 
-void Toolbar::set_icon_size(int px) { m_icon_size = px; propagate_cache_dirty(); }
+void Toolbar::set_icon_size(int px) { m_icon_size = std::max(1, px); propagate_cache_dirty(); }
 void Toolbar::set_show_labels(bool show) { m_show_labels = show; propagate_cache_dirty(); }
 void Toolbar::set_draw_background(bool draw) { m_draw_background = draw; propagate_cache_dirty(); }
 void Toolbar::set_draw_separator(bool draw) { m_draw_separator = draw; propagate_cache_dirty(); }
 void Toolbar::set_overflow_menu(bool enabled) { m_overflow_enabled = enabled; propagate_cache_dirty(); }
 
 Vector2i Toolbar::preferred_size(NVGcontext *ctx) const {
-    /* With an overflow menu the bar can shrink to its non-group items plus
-       the chevron, so report that: a window sizes its floor from this. */
-    int w = 2 * m_pad_x, n = 0;
+    /* Width: with an overflow menu the bar can shrink to its non-group
+       items plus the chevron, so report that floor (a window sizes its
+       floor from this), not the full content width. Height is always
+       content-based, so enabling labels grows the bar without the caller
+       having to raise its height by hand. */
+    int w = 2 * m_pad_x, n = 0, h = 0;
     bool any_group = false;
     for (Widget *c : children()) {
         if (c == (Widget *)m_overflow) continue;
         bool overflowed = std::find(m_overflowed.begin(), m_overflowed.end(), c) != m_overflowed.end();
         if (!c->visible() && !overflowed) continue;
+        Vector2i p = measure(c, ctx);
+        h = std::max(h, p.y());
         if (dynamic_cast<ToolbarGroup *>(c)) {
             any_group = true;
             if (m_overflow_enabled) continue;
         }
-        w += measure(c, ctx).x() + (n++ ? m_gap : 0);
+        w += p.x() + (n++ ? m_gap : 0);
     }
     if (m_overflow_enabled && any_group)
         w += std::max(24, m_icon_size + 10) + (n ? m_gap : 0);
-    return Vector2i(w, std::max(height(), min_size().y()));
+    return Vector2i(w, std::max({h + 2 * m_pad_y, height(), min_size().y()}));
 }
 
 void Toolbar::perform_layout(NVGcontext *ctx) {
@@ -517,37 +565,54 @@ void Toolbar::perform_layout(NVGcontext *ctx) {
         m_overflow->set_visible(false);
     }
 
-    /* Groups hidden by the last pass come back before measuring. */
+    /* Groups hidden by the last pass come back before measuring.
+       Known limitation: Widget::set_visible() is not virtual, so a
+       group the user hides while it is overflow-hidden is
+       indistinguishable from one the bar hid itself, and the next
+       layout resurrects it. Hiding overflowed groups directly is
+       unsupported; hide them before they overflow instead. */
     for (Widget *w : m_overflowed)
         w->set_visible(true);
     m_overflowed.clear();
 
-    struct Item { Widget *w; Vector2i pref; float grow; bool group; bool shown; };
+    struct Item { Widget *w; Vector2i pref; int eff_w; float grow; bool group; bool shown; };
     std::vector<Item> items;
     for (Widget *c : children()) {
         if (c == (Widget *)m_overflow || !c->visible()) continue;
         auto *sp = dynamic_cast<ToolbarSpacer *>(c);
         float grow = sp && sp->kind() == ToolbarSpacer::Flex ? sp->grow() : 0.f;
-        items.push_back({c, measure(c, ctx), grow,
+        Vector2i pref = measure(c, ctx);
+        items.push_back({c, pref, pref.x(), grow,
                          dynamic_cast<ToolbarGroup *>(c) != nullptr, true});
     }
 
-    const int inner_w = width() - 2 * m_pad_x;
+    const int inner_w = std::max(0, width() - 2 * m_pad_x);
     const int inner_h = std::max(0, height() - 2 * m_pad_y);
+    int item_gap = m_gap;
     auto total_width = [&] {
         int w = 0, n = 0;
         for (auto &it : items)
-            if (it.shown) w += it.pref.x() + (n++ ? m_gap : 0);
+            if (it.shown) w += it.eff_w + (n++ ? item_gap : 0);
         return w;
     };
 
     int avail = inner_w;
     bool need_chevron = false;
     if (m_overflow_enabled && m_overflow && total_width() > inner_w) {
-        need_chevron = true;
-        avail = inner_w - m_overflow->edge() - m_gap;
+        avail = std::max(0, inner_w - m_overflow->edge() - m_gap);
+        /* Hide trailing groups until the rest fits beside the chevron.
+           The chevron is only needed if a group actually moved: with
+           no groups to hide, shrink the remaining items below instead
+           of showing a chevron with an empty menu. */
+        bool any_group_hidden = false;
         for (auto it = items.rbegin(); it != items.rend() && total_width() > avail; ++it)
-            if (it->group) it->shown = false;
+            if (it->group && it->shown) {
+                it->shown = false;
+                any_group_hidden = true;
+            }
+        need_chevron = any_group_hidden;
+        if (!need_chevron)
+            avail = inner_w;
     }
 
     /* A rule or fixed gap left with no shown group after it (before the
@@ -559,6 +624,59 @@ void Toolbar::perform_layout(NVGcontext *ctx) {
             if (sp && sp->kind() == ToolbarSpacer::Flex) group_after = false;
             else if (sp && !group_after) it->shown = false;
             else if (!sp && it->shown) group_after = true;
+        }
+    }
+
+    /* Shrink non-group items to fit `avail`. Groups are never shrunk
+       here (ToolbarGroup lays its buttons out at preferred width); they
+       are hidden above instead, so a shrink only ever runs when no
+       group remains to hide. First pass respects each item's minimum
+       (spacers may shrink to 0); a second pass goes below the minimum
+       to 0 rather than letting items run under the chevron. Excess is
+       shared in proportion to each item's shrinkable width. */
+    if (total_width() > avail) {
+        int excess = total_width() - avail;
+        for (int pass = 0; pass < 2 && excess > 0; ++pass) {
+            int shrinkable_total = 0;
+            for (auto &it : items) {
+                if (!it.shown || it.group) continue;
+                auto *sp = dynamic_cast<ToolbarSpacer *>(it.w);
+                if (sp && sp->kind() == ToolbarSpacer::Flex) continue;
+                int floor = pass == 0 ? (sp ? 0 : std::max(0, it.w->min_size().x())) : 0;
+                shrinkable_total += std::max(0, it.eff_w - floor);
+            }
+            if (shrinkable_total <= 0) continue;
+            int to_shrink = std::min(excess, shrinkable_total);
+            float carry = 0.f;
+            for (auto &it : items) {
+                if (!it.shown || it.group) continue;
+                auto *sp = dynamic_cast<ToolbarSpacer *>(it.w);
+                if (sp && sp->kind() == ToolbarSpacer::Flex) continue;
+                int floor = pass == 0 ? (sp ? 0 : std::max(0, it.w->min_size().x())) : 0;
+                int shrinkable = std::max(0, it.eff_w - floor);
+                if (!shrinkable) continue;
+                float share = (float)to_shrink * shrinkable / shrinkable_total + carry;
+                int cut = std::min((int)share, shrinkable);
+                carry = share - cut;
+                it.eff_w -= cut;
+                excess -= cut;
+            }
+        }
+    }
+
+    /* Once item widths reach zero, only the gaps may still exceed `avail`.
+       Compress them uniformly; the chevron keeps its normal separation. */
+    if (total_width() > avail) {
+        int shown_count = 0, item_width = 0;
+        for (auto &it : items) {
+            if (!it.shown) continue;
+            ++shown_count;
+            item_width += it.eff_w;
+        }
+        int gap_count = shown_count - 1;
+        if (gap_count > 0) {
+            int gap_budget = std::max(0, avail - item_width);
+            item_gap = std::min(item_gap, gap_budget / gap_count);
         }
     }
 
@@ -575,7 +693,7 @@ void Toolbar::perform_layout(NVGcontext *ctx) {
             m_overflowed.push_back(it.w);
             continue;
         }
-        int w = it.pref.x();
+        int w = it.eff_w;
         if (it.grow > 0.f && grow_sum > 0.f) {
             float share = free_w * it.grow / grow_sum + carry;
             int add = (int)share;
@@ -587,7 +705,7 @@ void Toolbar::perform_layout(NVGcontext *ctx) {
         it.w->set_position(Vector2i(x, m_pad_y + (inner_h - h) / 2));
         it.w->set_size(Vector2i(w, h));
         it.w->perform_layout(ctx);
-        x += w + m_gap;
+        x += w + item_gap;
     }
 
     if (m_overflow) {

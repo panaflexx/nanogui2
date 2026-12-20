@@ -222,6 +222,15 @@ elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wno-unused-parameter -Wno-unused-function")
 endif()
 
+# GCC 10.1+ emits a note (not a warning) for every by-value pass/return of
+# a type derived from an empty base -- Array : ArrayBase, Matrix :
+# MatrixBase -- under C++17, saying the passing changed to match C++14.
+# Informational only; the ABI is fine. -Wno-abi silences it. GNU-only:
+# Clang has no -Wabi group.
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-abi")
+endif()
+
 # Use C++17 (C++20 on MSVC: designated initializers in window.h, etc.)
 if (MSVC)
   set(CMAKE_CXX_STANDARD 20)
