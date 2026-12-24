@@ -130,6 +130,13 @@ Vector2i Widget::preferred_size(NVGcontext* ctx) const {
         return m_size;
 }
 
+Vector2i Widget::preferred_size_for_width(NVGcontext* ctx, int avail_w) const {
+    if (!ctx) return m_size;
+    if (m_layout && avail_w > 0)
+        return m_layout->preferred_size_for_width(ctx, this, avail_w);
+    return preferred_size(ctx);
+}
+
 void Widget::apply_fill_parent() {
     if (!m_fill_parent || !m_parent)
         return;

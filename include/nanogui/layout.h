@@ -91,6 +91,15 @@ public:
      */
     virtual Vector2i preferred_size(NVGcontext *ctx, const Widget *widget) const = 0;
 
+    /// Compute the preferred size when constrained to an available width
+    /// `avail_w` (> 0). Layouts that wrap content or host wrapping children
+    /// override this; default falls back to \ref preferred_size.
+    virtual Vector2i preferred_size_for_width(NVGcontext *ctx, const Widget *widget,
+                                              int avail_w) const {
+        (void) avail_w;
+        return preferred_size(ctx, widget);
+    }
+
     virtual void enable_draw_table(const TableTheme &theme = TableTheme()) {
         m_draw_table = true;
         m_table_theme = theme;
@@ -557,7 +566,8 @@ enum class AlignItems {
     FlexEnd,        ///< Items aligned at end of cross axis
     Center,         ///< Items centered along cross axis
     Stretch,        ///< Items stretched to fill cross axis
-    Baseline        ///< Items aligned along their baseline
+    Baseline,       ///< Items aligned along their baseline
+    Auto            ///< Inherit container's align_items (used by FlexItem::align_self)
 };
 
 /// Flex wrap behavior (equivalent to CSS flex-wrap)
@@ -584,10 +594,11 @@ public:
      * \brief Flex properties for individual child widgets
      */
     struct FlexItem {
-        float flex_grow = 0.0f;     ///< How much the item should grow (CSS flex-grow)
-        float flex_shrink = 1.0f;   ///< How much the item should shrink (CSS flex-shrink)
-        int flex_basis = -1;        ///< Initial main size before free space distribution (CSS flex-basis)
-        AlignItems align_self = AlignItems::FlexStart;  ///< Override container align_items for this item
+        float flex_grow = 0.0f;       ///< How much the item should grow (CSS flex-grow)
+        float flex_shrink = 1.0f;     ///< How much the item should shrink (CSS flex-shrink)
+        int flex_basis = -1;          ///< Initial main size in px (-1 = auto, CSS flex-basis)
+        float flex_basis_pct = -1.0f; ///< Initial main size as % of container main axis (0..100, <0 = unset)
+        AlignItems align_self = AlignItems::Auto;  ///< Override container align_items for this item
 
         FlexItem() = default;
         FlexItem(float grow, float shrink = 1.0f, int basis = -1)
@@ -653,10 +664,17 @@ public:
         m_padding_bottom = bottom;
     }
 
-    /// Get the gap between items
+    /// Get the gap between items along the main axis
     int gap() const { return m_gap; }
-    /// Set the gap between items
+    /// Set the gap between items along the main axis
     void set_gap(int gap) { m_gap = gap; }
+
+    /// Gap between wrapped flex lines along the cross axis (-1 = use main gap)
+    int cross_gap() const { return m_cross_gap; }
+    /// Set the gap between wrapped flex lines along the cross axis (-1 = use main gap)
+    void set_cross_gap(int gap) { m_cross_gap = gap; }
+    /// Effective cross-axis gap used between wrapped lines
+    int effective_cross_gap() const { return m_cross_gap >= 0 ? m_cross_gap : m_gap; }
 
     /// Set flex properties for a specific widget
     void set_flex_item(const Widget *widget, const FlexItem &item) { m_flex_items[widget] = item; }
@@ -706,6 +724,8 @@ public:
 
     /* Implementation of the layout interface */
     virtual Vector2i preferred_size(NVGcontext *ctx, const Widget *widget) const override;
+    virtual Vector2i preferred_size_for_width(NVGcontext *ctx, const Widget *widget,
+                                              int avail_w) const override;
     virtual void perform_layout(NVGcontext *ctx, Widget *widget) const override;
 
 protected:
@@ -737,6 +757,7 @@ protected:
     int m_padding_right = 0;
     int m_padding_bottom = 0;
     int m_gap;
+    int m_cross_gap = -1;
     std::unordered_map<const Widget*, FlexItem> m_flex_items;
 };
 

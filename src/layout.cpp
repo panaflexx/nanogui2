@@ -1177,6 +1177,233 @@ void AdvancedGridLayout::draw_table(NVGcontext *ctx, const Widget *widget) {
     nvgRestore(ctx);
 }
 
+namespace {
+
+struct FlexLineItem {
+    Widget *widget = nullptr;
+    FlexLayout::FlexItem flex;
+    Vector2i pref = Vector2i(0, 0);
+    Vector2i min_s = Vector2i(0, 0);
+    Vector2i max_s = Vector2i(0, 0);
+    int base = 0;
+    int min_main = 0;
+    int max_main = INT_MAX;
+    int final_main = 0;
+};
+
+static inline AlignItems resolve_align_items(AlignItems self_align,
+                                             AlignItems container_align) {
+    AlignItems a = (self_align != AlignItems::Auto) ? self_align : container_align;
+    return (a == AlignItems::Auto) ? AlignItems::Stretch : a;
+}
+
+/// CSS Flexbox §9.7 freeze-and-redistribute solver for a single flex line,
+/// with fractional pixel remainder carry so multi-column rows don't drop
+/// 1–2px on the trailing edge.
+static void solve_flex_line(std::vector<FlexLineItem> &items, int avail_main,
+                            int gap, bool allow_grow) {
+    const int n = (int) items.size();
+    if (n == 0)
+        return;
+
+    const int total_gaps = std::max(0, n - 1) * gap;
+    const int avail = avail_main - total_gaps;
+
+    int sum_base = 0;
+    for (const auto &it : items)
+        sum_base += it.base;
+
+    const bool growing = (avail > sum_base);
+    if (avail == sum_base || (growing && !allow_grow)) {
+        for (auto &it : items)
+            it.final_main = std::max(it.min_main, std::min(it.base, it.max_main));
+        return;
+    }
+
+    std::vector<float> sz(n);
+    std::vector<bool> frozen(n, false);
+    for (int i = 0; i < n; ++i) {
+        sz[i] = (float) items[i].base;
+        if (growing) {
+            if (items[i].flex.flex_grow <= 0.f || items[i].base >= items[i].max_main)
+                frozen[i] = true;
+        } else {
+            if (items[i].flex.flex_shrink <= 0.f || items[i].base <= items[i].min_main)
+                frozen[i] = true;
+        }
+    }
+
+    std::vector<float> target(n);
+    std::vector<float> clamped(n);
+    for (int iter = 0; iter < n; ++iter) {
+        float used_frozen = 0.f;
+        float unfrozen_base = 0.f;
+        float sum_grow = 0.f;
+        float sum_shrink_scaled = 0.f;
+        int unfrozen_count = 0;
+
+        for (int i = 0; i < n; ++i) {
+            if (frozen[i]) {
+                used_frozen += sz[i];
+            } else {
+                ++unfrozen_count;
+                unfrozen_base += (float) items[i].base;
+                sum_grow += items[i].flex.flex_grow;
+                sum_shrink_scaled += items[i].flex.flex_shrink *
+                                     (float) std::max(1, items[i].base);
+            }
+        }
+        if (unfrozen_count == 0)
+            break;
+
+        const float remaining = (float) avail - used_frozen - unfrozen_base;
+        if ((growing && (remaining <= 0.f || sum_grow <= 0.f)) ||
+            (!growing && (remaining >= 0.f || sum_shrink_scaled <= 0.f))) {
+            for (int i = 0; i < n; ++i) {
+                if (!frozen[i])
+                    sz[i] = std::max((float) items[i].min_main,
+                                     std::min((float) items[i].base,
+                                              (float) items[i].max_main));
+            }
+            break;
+        }
+
+        float total_viol = 0.f;
+        for (int i = 0; i < n; ++i) {
+            if (frozen[i])
+                continue;
+            if (growing) {
+                target[i] = (float) items[i].base +
+                            remaining * (items[i].flex.flex_grow / sum_grow);
+            } else {
+                float weight = items[i].flex.flex_shrink *
+                               (float) std::max(1, items[i].base);
+                target[i] = (float) items[i].base +
+                            remaining * (weight / sum_shrink_scaled);
+            }
+            float lo = (float) items[i].min_main;
+            float hi = (float) items[i].max_main;
+            clamped[i] = std::max(lo, std::min(target[i], hi));
+            total_viol += clamped[i] - target[i];
+        }
+
+        if (std::fabs(total_viol) < 1e-3f) {
+            for (int i = 0; i < n; ++i) {
+                if (!frozen[i])
+                    sz[i] = clamped[i];
+            }
+            break;
+        }
+
+        bool froze_any = false;
+        for (int i = 0; i < n; ++i) {
+            if (frozen[i])
+                continue;
+            if (total_viol > 0.f && clamped[i] > target[i] + 1e-4f) {
+                sz[i] = (float) items[i].min_main;
+                frozen[i] = true;
+                froze_any = true;
+            } else if (total_viol < 0.f && clamped[i] < target[i] - 1e-4f) {
+                sz[i] = (float) items[i].max_main;
+                frozen[i] = true;
+                froze_any = true;
+            }
+        }
+        if (!froze_any) {
+            for (int i = 0; i < n; ++i) {
+                if (!frozen[i])
+                    sz[i] = clamped[i];
+            }
+            break;
+        }
+    }
+
+    float accum = 0.f;
+    for (int i = 0; i < n; ++i) {
+        float exact = sz[i] + accum;
+        int rounded = (int) std::floor(exact + 0.5f);
+        rounded = std::max(items[i].min_main, std::min(rounded, items[i].max_main));
+        accum = exact - (float) rounded;
+        items[i].final_main = rounded;
+    }
+}
+
+static std::vector<int> justify_flex_line(const std::vector<FlexLineItem> &items,
+                                          int inset_main, int avail_main,
+                                          int gap, JustifyContent justify) {
+    const size_t n = items.size();
+    std::vector<int> positions;
+    positions.reserve(n);
+    if (n == 0)
+        return positions;
+
+    const int total_gaps = std::max(0, (int) n - 1) * gap;
+    int total_item_size = 0;
+    for (const auto &it : items)
+        total_item_size += it.final_main;
+    const int total_used = total_item_size + total_gaps;
+
+    int current_pos = inset_main;
+    switch (justify) {
+        case JustifyContent::FlexStart:
+            for (size_t i = 0; i < n; ++i) {
+                positions.push_back(current_pos);
+                current_pos += items[i].final_main + (i + 1 < n ? gap : 0);
+            }
+            break;
+        case JustifyContent::FlexEnd:
+            current_pos = std::max(inset_main, avail_main + inset_main - total_used);
+            for (size_t i = 0; i < n; ++i) {
+                positions.push_back(current_pos);
+                current_pos += items[i].final_main + (i + 1 < n ? gap : 0);
+            }
+            break;
+        case JustifyContent::Center:
+            current_pos = std::max(inset_main, inset_main + (avail_main - total_used) / 2);
+            for (size_t i = 0; i < n; ++i) {
+                positions.push_back(current_pos);
+                current_pos += items[i].final_main + (i + 1 < n ? gap : 0);
+            }
+            break;
+        case JustifyContent::SpaceBetween:
+            if (n == 1) {
+                positions.push_back(inset_main);
+            } else {
+                int extra = std::max(0, avail_main - total_item_size);
+                int space_between = extra / ((int) n - 1);
+                current_pos = inset_main;
+                for (size_t i = 0; i < n; ++i) {
+                    positions.push_back(current_pos);
+                    current_pos += items[i].final_main + space_between;
+                }
+            }
+            break;
+        case JustifyContent::SpaceAround: {
+            int extra = std::max(0, avail_main - total_item_size);
+            int space_around = extra / (2 * (int) n);
+            current_pos = inset_main + space_around;
+            for (size_t i = 0; i < n; ++i) {
+                positions.push_back(current_pos);
+                current_pos += items[i].final_main + 2 * space_around;
+            }
+            break;
+        }
+        case JustifyContent::SpaceEvenly: {
+            int extra = std::max(0, avail_main - total_item_size);
+            int space_evenly = extra / ((int) n + 1);
+            current_pos = inset_main + space_evenly;
+            for (size_t i = 0; i < n; ++i) {
+                positions.push_back(current_pos);
+                current_pos += items[i].final_main + space_evenly;
+            }
+            break;
+        }
+    }
+    return positions;
+}
+
+} // namespace
+
 FlexLayout::FlexLayout(FlexDirection direction, JustifyContent justify_content,
                       AlignItems align_items, int margin, int gap)
     : m_direction(direction), m_justify_content(justify_content),
@@ -1213,24 +1440,16 @@ Vector2i FlexLayout::preferred_size(NVGcontext *ctx, const Widget *widget) const
 
     Vector2i default_size = widget->parent() && widget->parent()->size() != Vector2i(0, 0)
         ? widget->parent()->size() : Vector2i(1000, 1000);
-    Vector2i parent_size = widget->size();
-    if (parent_size == Vector2i(0, 0)) parent_size = default_size;
-
-    // Use half parent size for some ScrollPanel/Window children to avoid recursion.
-    // MenuBar is exempt (see flex_use_placeholder_size) so it stays a thin strip.
     Vector2i default_child_size = default_size / 2;
+
     for (size_t i = 0; i < visible_children.size(); ++i) {
         Widget *child = visible_children[i];
-        Vector2i child_pref;
-        if (flex_use_placeholder_size(child)) {
-            child_pref = default_child_size;
-        } else {
-            child_pref = child->preferred_size(ctx);
-        }
+        Vector2i child_pref = flex_use_placeholder_size(child)
+            ? default_child_size
+            : child->preferred_size(ctx);
         Vector2i min_s = child->min_size();
         Vector2i max_s = child->max_size();
 
-        // Effective minimums: fall back to intrinsic preferred (CSS 'min: auto' behavior)
         int eff_main_min = min_s[main_axis_idx] > 0 ? min_s[main_axis_idx] : child_pref[main_axis_idx];
         int eff_cross_min = min_s[cross_axis_idx] > 0 ? min_s[cross_axis_idx] : child_pref[cross_axis_idx];
 
@@ -1258,6 +1477,190 @@ Vector2i FlexLayout::preferred_size(NVGcontext *ctx, const Widget *widget) const
     return size + Vector2i(0, y_offset);
 }
 
+Vector2i FlexLayout::preferred_size_for_width(NVGcontext *ctx, const Widget *widget,
+                                              int avail_w) const {
+    if (avail_w <= 0)
+        return preferred_size(ctx, widget);
+
+    Vector2i size(pad_start(0) + pad_end(0), pad_start(1) + pad_end(1));
+
+    int y_offset = 0;
+    const Window *window = dynamic_cast<const Window*>(widget);
+    if (window && !window->title().empty()) {
+        if (!is_row_direction())
+            size[1] += widget->theme()->m_window_header_height;
+        else
+            y_offset = widget->theme()->m_window_header_height;
+    }
+
+    std::vector<Widget*> visible_children;
+    for (auto child : widget->children()) {
+        if (child->visible())
+            visible_children.push_back(child);
+    }
+    if (visible_children.empty())
+        return size + Vector2i(0, y_offset);
+
+    const int inner_w = std::max(0, avail_w - pad_start(0) - pad_end(0));
+    Vector2i default_size = widget->parent() && widget->parent()->size() != Vector2i(0, 0)
+        ? widget->parent()->size() : Vector2i(1000, 1000);
+    Vector2i default_child_size = default_size / 2;
+
+    if (!is_row_direction()) {
+        // Column: width is the cross axis, known up front — measure each child
+        // at its constrained width so wrapping content reports exact height.
+        int total_h = 0;
+        int max_w = 0;
+        for (size_t i = 0; i < visible_children.size(); ++i) {
+            Widget *child = visible_children[i];
+            Vector2i min_s = child->min_size();
+            Vector2i max_s = child->max_size();
+            int child_avail_w = inner_w;
+            if (max_s.x() > 0)
+                child_avail_w = child_avail_w > 0 ? std::min(child_avail_w, max_s.x()) : max_s.x();
+            if (min_s.x() > 0 && child_avail_w > 0 && min_s.x() > child_avail_w)
+                child_avail_w = min_s.x();
+
+            Vector2i child_pref = flex_use_placeholder_size(child)
+                ? default_child_size
+                : child->preferred_size_for_width(ctx, child_avail_w);
+
+            FlexItem flex_item = resolved_item(child);
+            AlignItems align = resolve_align_items(flex_item.align_self, m_align_items);
+            if (align != AlignItems::Stretch && !flex_use_placeholder_size(child) &&
+                child_avail_w > 0) {
+                int actual_w = std::max(min_s.x(), std::min(child_pref.x(), child_avail_w));
+                if (actual_w > 0 && actual_w < child_avail_w)
+                    child_pref = child->preferred_size_for_width(ctx, actual_w);
+            }
+
+            Vector2i clamped_pref = max(child_pref, min_s);
+
+            int eff_h_min = min_s.y() > 0 ? min_s.y() : child_pref.y();
+            int eff_w_min = min_s.x() > 0 ? min_s.x() : child_pref.x();
+
+            int h = flex_item.flex_basis >= 0 ? flex_item.flex_basis : clamped_pref.y();
+            h = std::max(eff_h_min, std::min(h, max_s.y() > 0 ? max_s.y() : h));
+            total_h += h;
+
+            int w = clamped_pref.x();
+            w = std::max(eff_w_min, std::min(w, max_s.x() > 0 ? max_s.x() : w));
+            max_w = std::max(max_w, w);
+
+            if (i + 1 < visible_children.size())
+                total_h += m_gap;
+        }
+        size.x() += max_w;
+        size.y() += total_h;
+        return size + Vector2i(0, y_offset);
+    }
+
+    // Row: solve horizontal widths (with optional wrapping) against `inner_w`,
+    // then query each child's wrapped height at its solved column width.
+    std::vector<FlexLineItem> all_items;
+    all_items.reserve(visible_children.size());
+    bool any_explicit_basis_grow = false;
+
+    for (Widget *child : visible_children) {
+        FlexLineItem it;
+        it.widget = child;
+        it.flex = resolved_item(child);
+        it.min_s = child->min_size();
+        it.max_s = child->max_size();
+        it.pref = flex_use_placeholder_size(child)
+            ? default_child_size
+            : child->preferred_size(ctx);
+
+        const bool has_basis = it.flex.flex_basis >= 0 || it.flex.flex_basis_pct >= 0.f;
+        const bool flexible = it.flex.flex_grow > 0.f || has_basis;
+        if (has_basis && it.flex.flex_grow > 0.f)
+            any_explicit_basis_grow = true;
+
+        int eff_min = it.min_s.x();
+        if (!flexible)
+            eff_min = it.min_s.x() > 0 ? it.min_s.x() : it.pref.x();
+
+        Vector2i clamped_pref = max(it.pref, it.min_s);
+        int base_w;
+        if (it.flex.flex_basis_pct >= 0.f && inner_w > 0)
+            base_w = (int) std::lround((float) inner_w * (it.flex.flex_basis_pct / 100.0f));
+        else if (it.flex.flex_basis >= 0)
+            base_w = it.flex.flex_basis;
+        else
+            base_w = clamped_pref.x();
+
+        int max_w = it.max_s.x() > 0 ? it.max_s.x() : INT_MAX;
+        if (max_w < eff_min)
+            max_w = eff_min;
+        base_w = std::max(eff_min, std::min(base_w, max_w));
+
+        it.base = base_w;
+        it.min_main = flexible ? it.min_s.x() : eff_min;
+        it.max_main = std::max(max_w, it.min_main);
+        all_items.push_back(std::move(it));
+    }
+
+    std::vector<std::vector<FlexLineItem>> lines;
+    if (m_flex_wrap != FlexWrap::NoWrap && inner_w > 0) {
+        int cur_w = 0;
+        for (auto &it : all_items) {
+            if (it.min_s.x() <= 0 && it.flex.flex_shrink > 0.f && it.base > inner_w)
+                it.min_main = 0;
+            int hyp = std::min(it.base, inner_w);
+            int need = (lines.empty() || lines.back().empty()) ? hyp : cur_w + m_gap + hyp;
+            if (!lines.empty() && !lines.back().empty() && need > inner_w) {
+                lines.emplace_back();
+                cur_w = 0;
+            }
+            if (lines.empty())
+                lines.emplace_back();
+            cur_w = lines.back().empty() ? hyp : cur_w + m_gap + hyp;
+            lines.back().push_back(std::move(it));
+        }
+    } else {
+        lines.push_back(std::move(all_items));
+    }
+
+    const int cgap = effective_cross_gap();
+    int max_line_w = 0;
+    int total_h = 0;
+
+    for (size_t li = 0; li < lines.size(); ++li) {
+        auto &line = lines[li];
+        int intrinsic_line_w = std::max(0, (int) line.size() - 1) * m_gap;
+        for (const auto &it : line)
+            intrinsic_line_w += it.base;
+
+        solve_flex_line(line, inner_w, m_gap, any_explicit_basis_grow);
+
+        int line_w = std::max(0, (int) line.size() - 1) * m_gap;
+        int line_h = 0;
+        for (auto &it : line) {
+            line_w += it.final_main;
+            if (!flex_use_placeholder_size(it.widget) && it.final_main > 0) {
+                Vector2i fitted = it.widget->preferred_size_for_width(ctx, it.final_main);
+                it.pref.y() = fitted.y();
+            }
+            int h = std::max(it.pref.y(), it.min_s.y());
+            if (it.max_s.y() > 0)
+                h = std::min(h, std::max(it.max_s.y(), it.min_s.y()));
+            line_h = std::max(line_h, h);
+        }
+        /* Never let flex_grow inflate a Row's reported preferred width up to
+         * inner_w — an AlignItems::Center ancestor (like a centered email
+         * card table) needs the Row's intrinsic width so it stays centered
+         * instead of expanding to full pane width. */
+        max_line_w = std::max(max_line_w, std::min(intrinsic_line_w, line_w));
+        total_h += line_h;
+        if (li + 1 < lines.size())
+            total_h += cgap;
+    }
+
+    size.x() += max_line_w;
+    size.y() += total_h;
+    return size + Vector2i(0, y_offset);
+}
+
 void FlexLayout::perform_layout(NVGcontext *ctx, Widget *widget) const {
     Vector2i default_container = widget->parent() && widget->parent()->size() != Vector2i(0, 0)
         ? widget->parent()->size() : Vector2i(1000, 1000);
@@ -1267,12 +1670,8 @@ void FlexLayout::perform_layout(NVGcontext *ctx, Widget *widget) const {
     int y_offset = 0;
     const Window *window = dynamic_cast<const Window*>(widget);
     if (window && !window->title().empty()) {
-		y_offset = widget->theme()->m_window_header_height;
-        if (!is_row_direction()) {
-            container_size.y() -= widget->theme()->m_window_header_height;
-        } else {
-            container_size.y() -= y_offset;
-        }
+        y_offset = widget->theme()->m_window_header_height;
+        container_size.y() -= y_offset;
     }
 
     std::vector<Widget*> visible_children;
@@ -1284,248 +1683,235 @@ void FlexLayout::perform_layout(NVGcontext *ctx, Widget *widget) const {
     if (visible_children.empty())
         return;
 
-    int main_axis_idx = main_axis();
-    int cross_axis_idx = cross_axis();
+    const int main_axis_idx = main_axis();
+    const int cross_axis_idx = cross_axis();
     const int inset_main = pad_start(main_axis_idx);
     const int inset_cross = pad_start(cross_axis_idx);
     const int inset_cross_end = pad_end(cross_axis_idx);
 
-    int available_main_space = container_size[main_axis_idx] - inset_main - pad_end(main_axis_idx);
-    int available_cross_space = container_size[cross_axis_idx] - inset_cross - inset_cross_end;
-
-    std::vector<int> base_sizes;
-    std::vector<int> final_sizes;
-    std::vector<Vector2i> pref_sizes;  // Cache for second/third loops (preserves intrinsic prefs)
-    float total_flex_grow = 0.0f;
-    float total_flex_shrink_scaled = 0.0f;
-    int total_base_size = 0;
-    int total_gaps = std::max(0, (int)visible_children.size() - 1) * m_gap;
+    const int available_main_space = container_size[main_axis_idx] - inset_main - pad_end(main_axis_idx);
+    const int available_cross_space = container_size[cross_axis_idx] - inset_cross - inset_cross_end;
 
     Vector2i default_child_size = default_container / 2; // Default for ScrollPanel/Window
+
+    std::vector<FlexLineItem> all_items;
+    all_items.reserve(visible_children.size());
+
     for (Widget *child : visible_children) {
-        Vector2i child_pref;
+        FlexLineItem it;
+        it.widget = child;
+        it.flex = resolved_item(child);
+        // layout_min_size drops the height floor to 0 during SlideUp/SlideDown
+        it.min_s = child->layout_min_size();
+        it.max_s = child->max_size();
+
         if (flex_use_placeholder_size(child)) {
-            child_pref = default_child_size;
+            it.pref = default_child_size;
+        } else if (!is_row_direction() && available_cross_space > 0) {
+            // Column: cross axis is width, already known — measure child at its
+            // constrained width so wrapping content reports exact height.
+            int child_avail_w = available_cross_space;
+            if (it.max_s.x() > 0)
+                child_avail_w = std::min(child_avail_w, it.max_s.x());
+            if (it.min_s.x() > 0 && it.min_s.x() > child_avail_w)
+                child_avail_w = it.min_s.x();
+            it.pref = child->layout_preferred_size_for_width(ctx, child_avail_w);
+            AlignItems align = resolve_align_items(it.flex.align_self, m_align_items);
+            if (align != AlignItems::Stretch) {
+                int actual_w = std::max(it.min_s.x(), std::min(it.pref.x(), child_avail_w));
+                if (actual_w > 0 && actual_w < child_avail_w)
+                    it.pref = child->layout_preferred_size_for_width(ctx, actual_w);
+            }
         } else {
             // layout_preferred_size honors animation overrides (SlideUp/SlideDown)
-            child_pref = child->layout_preferred_size(ctx);
+            it.pref = child->layout_preferred_size(ctx);
         }
-        pref_sizes.push_back(child_pref);
-
-        // layout_min_size drops the height floor to 0 during SlideUp/SlideDown
-        Vector2i min_s = child->layout_min_size();
-        Vector2i max_s = child->max_size();
-
-        FlexItem flex_item = resolved_item(child);
 
         // Flexible items (grow > 0 or explicit flex-basis) use only the user min as
         // floor — like CSS `min-height: 0` on flex children. Using preferred as a
         // floor (CSS min:auto) ratchets: widgets whose preferred_size() returns
         // current m_size (EmailListView, empty panes, Split aggregates) can never
         // shrink, so resizes push sibling panes out of view / leave empty strips.
-        bool flexible = flex_item.flex_grow > 0.f || flex_item.flex_basis >= 0;
-        int eff_main_min = min_s[main_axis_idx];
+        const bool has_basis = it.flex.flex_basis >= 0 || it.flex.flex_basis_pct >= 0.f;
+        const bool flexible = it.flex.flex_grow > 0.f || has_basis;
+        int eff_main_min = it.min_s[main_axis_idx];
         if (!flexible && !child->animation_overrides_layout_size())
-            eff_main_min = min_s[main_axis_idx] > 0 ? min_s[main_axis_idx]
-                                                     : child_pref[main_axis_idx];
+            eff_main_min = it.min_s[main_axis_idx] > 0 ? it.min_s[main_axis_idx]
+                                                        : it.pref[main_axis_idx];
 
         // NOTE: Do NOT clamp preferred DOWN to available container space.
-        Vector2i clamped_pref = max(child_pref, min_s);
+        Vector2i clamped_pref = max(it.pref, it.min_s);
 
-        int base_size = flex_item.flex_basis >= 0 ? flex_item.flex_basis
-                                                 : clamped_pref[main_axis_idx];
-        int axis_max = max_s[main_axis_idx] > 0 ? max_s[main_axis_idx] : INT_MAX;
+        int base_size;
+        if (it.flex.flex_basis_pct >= 0.f && available_main_space > 0)
+            base_size = (int) std::lround((float) available_main_space *
+                                          (it.flex.flex_basis_pct / 100.0f));
+        else if (it.flex.flex_basis >= 0)
+            base_size = it.flex.flex_basis;
+        else
+            base_size = clamped_pref[main_axis_idx];
+
+        int axis_max = it.max_s[main_axis_idx] > 0 ? it.max_s[main_axis_idx] : INT_MAX;
+        if (axis_max < eff_main_min)
+            axis_max = eff_main_min;
         base_size = std::max(eff_main_min, std::min(base_size, axis_max));
 
-        base_sizes.push_back(base_size);
-        total_base_size += base_size;
-        total_flex_grow += flex_item.flex_grow;
-        total_flex_shrink_scaled += flex_item.flex_shrink * std::max(1, base_size);
-    }
-
-    int remaining_space = available_main_space - total_base_size - total_gaps;
-
-    for (size_t i = 0; i < visible_children.size(); ++i) {
-        Widget *child = visible_children[i];
-        FlexItem flex_item = resolved_item(child);
-        int final_size = base_sizes[i];
-
-        if (remaining_space > 0 && total_flex_grow > 0) {
-            float grow_factor = flex_item.flex_grow / total_flex_grow;
-            final_size += (int)(remaining_space * grow_factor);
-        } else if (remaining_space < 0 && total_flex_shrink_scaled > 0) {
-            float shrink_factor = (flex_item.flex_shrink * std::max(1, base_sizes[i]))
-                               / total_flex_shrink_scaled;
-            final_size += (int)(remaining_space * shrink_factor);
-            final_size = std::max(0, final_size);
-        }
-
-        Vector2i layout_min = child->layout_min_size();
-        int user_min = layout_min[main_axis_idx];
-        bool flexible = flex_item.flex_grow > 0.f || flex_item.flex_basis >= 0;
         int axis_min;
         if (child->animation_overrides_layout_size() || flexible)
-            axis_min = user_min; // flexible: only explicit min (may be 0)
+            axis_min = it.min_s[main_axis_idx];
         else
-            axis_min = user_min > 0 ? user_min : pref_sizes[i][main_axis_idx];
-        int axis_max = child->max_size()[main_axis_idx] > 0
-                           ? child->max_size()[main_axis_idx] : INT_MAX;
-        final_size = std::max(axis_min, std::min(final_size, axis_max));
+            axis_min = it.min_s[main_axis_idx] > 0 ? it.min_s[main_axis_idx]
+                                                   : it.pref[main_axis_idx];
 
-        final_sizes.push_back(final_size);
+        it.base = base_size;
+        it.min_main = axis_min;
+        it.max_main = std::max(axis_max, axis_min);
+        all_items.push_back(std::move(it));
     }
 
-    std::vector<int> positions;
-    int current_pos = inset_main;
+    const bool wrapping = (m_flex_wrap != FlexWrap::NoWrap && available_main_space > 0);
+    std::vector<std::vector<FlexLineItem>> lines;
+    if (wrapping) {
+        int cur_main = 0;
+        for (auto &it : all_items) {
+            // In a wrapping container, a single item without an explicit min
+            // should shrink to fit the line rather than overflow.
+            if (it.min_s[main_axis_idx] <= 0 && it.flex.flex_shrink > 0.f &&
+                it.base > available_main_space)
+                it.min_main = 0;
+            int hyp = std::min(it.base, available_main_space);
+            int need = (lines.empty() || lines.back().empty())
+                           ? hyp : cur_main + m_gap + hyp;
+            if (!lines.empty() && !lines.back().empty() && need > available_main_space) {
+                lines.emplace_back();
+                cur_main = 0;
+            }
+            if (lines.empty())
+                lines.emplace_back();
+            cur_main = lines.back().empty() ? hyp : cur_main + m_gap + hyp;
+            lines.back().push_back(std::move(it));
+        }
+    } else {
+        lines.push_back(std::move(all_items));
+    }
 
-    switch (m_justify_content) {
-        case JustifyContent::FlexStart:
-            for (size_t i = 0; i < visible_children.size(); ++i) {
-                positions.push_back(current_pos);
-                current_pos += final_sizes[i] + (i < visible_children.size() - 1 ? m_gap : 0);
+    // Solve each line's main sizes and (for Row) re-measure wrapped child heights.
+    std::vector<int> line_cross_sizes(lines.size(), 0);
+    for (size_t li = 0; li < lines.size(); ++li) {
+        auto &line = lines[li];
+        solve_flex_line(line, available_main_space, m_gap, true);
+
+        int lc = 0;
+        for (auto &it : line) {
+            if (is_row_direction() && !flex_use_placeholder_size(it.widget) &&
+                it.final_main > 0) {
+                Vector2i fitted = it.widget->layout_preferred_size_for_width(ctx, it.final_main);
+                it.pref.y() = fitted.y();
             }
-            break;
-        case JustifyContent::FlexEnd: {
-            int total_used = std::accumulate(final_sizes.begin(), final_sizes.end(), 0) + total_gaps;
-            current_pos = available_main_space + inset_main - total_used;
-            for (size_t i = 0; i < visible_children.size(); ++i) {
-                positions.push_back(current_pos);
-                current_pos += final_sizes[i] + (i < visible_children.size() - 1 ? m_gap : 0);
-            }
-            break;
+            int csz = std::max(it.pref[cross_axis_idx], it.min_s[cross_axis_idx]);
+            if (it.max_s[cross_axis_idx] > 0)
+                csz = std::min(csz, std::max(it.max_s[cross_axis_idx], it.min_s[cross_axis_idx]));
+            lc = std::max(lc, csz);
         }
-        case JustifyContent::Center: {
-            int total_used = std::accumulate(final_sizes.begin(), final_sizes.end(), 0) + total_gaps;
-            current_pos = inset_main + (available_main_space - total_used) / 2;
-            for (size_t i = 0; i < visible_children.size(); ++i) {
-                positions.push_back(current_pos);
-                current_pos += final_sizes[i] + (i < visible_children.size() - 1 ? m_gap : 0);
-            }
-            break;
+        line_cross_sizes[li] = lc;
+    }
+
+    if (wrapping && m_flex_wrap == FlexWrap::WrapReverse) {
+        std::reverse(lines.begin(), lines.end());
+        std::reverse(line_cross_sizes.begin(), line_cross_sizes.end());
+    }
+
+    const int cgap = effective_cross_gap();
+    int cross_cursor = inset_cross;
+
+    for (size_t li = 0; li < lines.size(); ++li) {
+        auto &line = lines[li];
+        std::vector<int> positions =
+            justify_flex_line(line, inset_main, available_main_space, m_gap, m_justify_content);
+
+        if (is_reverse_direction()) {
+            std::reverse(positions.begin(), positions.end());
+            std::reverse(line.begin(), line.end());
+            for (size_t i = 0; i < positions.size(); ++i)
+                positions[i] = container_size[main_axis_idx] - positions[i] - line[i].final_main;
         }
-        case JustifyContent::SpaceBetween: {
-            if (visible_children.size() == 1) {
-                positions.push_back(inset_main);
-            } else {
-                int total_item_size = std::accumulate(final_sizes.begin(), final_sizes.end(), 0);
-                int space_between = (available_main_space - total_item_size) / ((int)visible_children.size() - 1);
-                current_pos = inset_main;
-                for (size_t i = 0; i < visible_children.size(); ++i) {
-                    positions.push_back(current_pos);
-                    current_pos += final_sizes[i] + space_between;
+
+        const int slot_cross_start = wrapping ? cross_cursor : inset_cross;
+        const int slot_cross_space = wrapping ? line_cross_sizes[li] : available_cross_space;
+        const int slot_cross_end = wrapping
+            ? (cross_cursor + line_cross_sizes[li])
+            : (container_size[cross_axis_idx] - inset_cross_end);
+
+        for (size_t i = 0; i < line.size(); ++i) {
+            const auto &it = line[i];
+            Widget *child = it.widget;
+            Vector2i child_pos = child->position();
+            Vector2i child_size = child->size();
+
+            child_pos[main_axis_idx] = positions[i];
+            child_size[main_axis_idx] = it.final_main;
+
+            AlignItems align = resolve_align_items(it.flex.align_self, m_align_items);
+
+            int cross_size = it.pref[cross_axis_idx];
+            // Non-stretch: preferred as soft min when user min unset (min:auto).
+            // Stretch: only explicit min — must track container, not last-frame size.
+            int cross_min = it.min_s[cross_axis_idx];
+            if (align != AlignItems::Stretch &&
+                !child->animation_overrides_layout_size() &&
+                cross_min <= 0)
+                cross_min = it.pref[cross_axis_idx];
+            int cross_max = it.max_s[cross_axis_idx] > 0 ? it.max_s[cross_axis_idx]
+                                                         : slot_cross_space;
+            /* Never overflow the container — max-width:600px in a 400px pane
+             * must shrink, or HTML email paints over sibling split panes. */
+            if (slot_cross_space > 0)
+                cross_max = std::min(cross_max, slot_cross_space);
+            cross_size = std::max(cross_min, std::min(cross_size, cross_max));
+
+            switch (align) {
+                case AlignItems::FlexStart:
+                case AlignItems::Baseline:
+                    child_pos[cross_axis_idx] = slot_cross_start;
+                    child_size[cross_axis_idx] = cross_size;
+                    break;
+                case AlignItems::FlexEnd:
+                    child_pos[cross_axis_idx] = slot_cross_end - cross_size;
+                    child_size[cross_axis_idx] = cross_size;
+                    break;
+                case AlignItems::Center:
+                    /* An explicit min==max width (a fixed-width card) can
+                     * still exceed slot_cross_space despite the "never
+                     * overflow" clamp above, since min wins over max when
+                     * min > max. Floor at slot_cross_start so worst case
+                     * matches FlexStart instead of clipping off the left. */
+                    child_pos[cross_axis_idx] = std::max(
+                        slot_cross_start,
+                        slot_cross_start + (slot_cross_space - cross_size) / 2);
+                    child_size[cross_axis_idx] = cross_size;
+                    break;
+                case AlignItems::Stretch:
+                case AlignItems::Auto: {
+                    int floor = it.min_s[cross_axis_idx] > 0 ? it.min_s[cross_axis_idx] : 0;
+                    int ceil = it.max_s[cross_axis_idx] > 0 ? it.max_s[cross_axis_idx]
+                                                            : slot_cross_space;
+                    child_pos[cross_axis_idx] = slot_cross_start;
+                    child_size[cross_axis_idx] =
+                        std::max(floor, std::min(slot_cross_space, ceil));
+                    break;
                 }
             }
-            break;
-        }
-        case JustifyContent::SpaceAround: {
-            int total_item_size = std::accumulate(final_sizes.begin(), final_sizes.end(), 0);
-            int space_around = (available_main_space - total_item_size) / (2 * (int)visible_children.size());
-            current_pos = inset_main + space_around;
-            for (size_t i = 0; i < visible_children.size(); ++i) {
-                positions.push_back(current_pos);
-                current_pos += final_sizes[i] + 2 * space_around;
-            }
-            break;
-        }
-        case JustifyContent::SpaceEvenly: {
-            int total_item_size = std::accumulate(final_sizes.begin(), final_sizes.end(), 0);
-            int space_evenly = (available_main_space - total_item_size) / ((int)visible_children.size() + 1);
-            current_pos = inset_main + space_evenly;
-            for (size_t i = 0; i < visible_children.size(); ++i) {
-                positions.push_back(current_pos);
-                current_pos += final_sizes[i] + space_evenly;
-            }
-            break;
-        }
-    }
 
-    if (is_reverse_direction()) {
-        std::reverse(positions.begin(), positions.end());
-        std::reverse(final_sizes.begin(), final_sizes.end());
-        for (size_t i = 0; i < positions.size(); ++i) {
-            positions[i] = container_size[main_axis_idx] - positions[i] - final_sizes[i];
-        }
-    }
+            if (y_offset > 0)
+                child_pos.y() += y_offset;
 
-    for (size_t i = 0; i < visible_children.size(); ++i) {
-        Widget *child = visible_children[i];
-        Vector2i child_pos = child->position();
-        Vector2i child_size = child->size();
-        FlexItem flex_item = resolved_item(child);
-
-        child_pos[main_axis_idx] = positions[i];
-        child_size[main_axis_idx] = final_sizes[i];
-
-        // Use cached intrinsic preferred (avoids redundant recomputation and preserves spring-back)
-        Vector2i child_pref = pref_sizes[i];
-        // layout_min_size honors animation overrides on the cross axis too,
-        // so e.g. a horizontal flex can shrink a SlideUp child's height to 0.
-        Vector2i min_s = child->layout_min_size();
-        Vector2i max_s = child->max_size();
-
-        AlignItems align = (flex_item.align_self != AlignItems::FlexStart)
-                               ? flex_item.align_self : m_align_items;
-        int cross_size = child_pref[cross_axis_idx];
-        // Non-stretch: preferred as soft min when user min unset (min:auto).
-        // Stretch: only explicit min — must track container, not last-frame size.
-        int cross_min = min_s[cross_axis_idx];
-        if (align != AlignItems::Stretch &&
-            !child->animation_overrides_layout_size() &&
-            cross_min <= 0)
-            cross_min = child_pref[cross_axis_idx];
-        int cross_max = max_s[cross_axis_idx] > 0 ? max_s[cross_axis_idx]
-                                                  : available_cross_space;
-        /* Never overflow the container — max-width:600px in a 400px pane
-         * must shrink, or HTML email paints over sibling split panes. */
-        if (available_cross_space > 0)
-            cross_max = std::min(cross_max, available_cross_space);
-        cross_size = std::max(cross_min, std::min(cross_size, cross_max));
-
-        switch (align) {
-            case AlignItems::FlexStart:
-                child_pos[cross_axis_idx] = inset_cross;
-                child_size[cross_axis_idx] = cross_size;
-                break;
-            case AlignItems::FlexEnd:
-                child_pos[cross_axis_idx] = container_size[cross_axis_idx] - cross_size - inset_cross_end;
-                child_size[cross_axis_idx] = cross_size;
-                break;
-            case AlignItems::Center:
-                /* An explicit min==max width (a fixed-width card) can
-                 * still exceed available_cross_space despite the "never
-                 * overflow" clamp above, since min wins over max when
-                 * min > max. Centering that overflow would push the
-                 * child to a negative position — clipped off the start
-                 * edge and invisible, rather than the natural "overflows
-                 * past the end edge" a browser without our fixed-size
-                 * reading pane would show. Floor at inset_cross so worst
-                 * case matches FlexStart instead of vanishing. */
-                child_pos[cross_axis_idx] = std::max(
-                    inset_cross, inset_cross + (available_cross_space - cross_size) / 2);
-                child_size[cross_axis_idx] = cross_size;
-                break;
-            case AlignItems::Stretch: {
-                // Match container cross size (clamped only by explicit min/max).
-                int floor = min_s[cross_axis_idx] > 0 ? min_s[cross_axis_idx] : 0;
-                int ceil  = max_s[cross_axis_idx] > 0 ? max_s[cross_axis_idx]
-                                                      : available_cross_space;
-                child_pos[cross_axis_idx] = inset_cross;
-                child_size[cross_axis_idx] =
-                    std::max(floor, std::min(available_cross_space, ceil));
-                break;
-            }
-            case AlignItems::Baseline:
-                child_pos[cross_axis_idx] = inset_cross;
-                child_size[cross_axis_idx] = cross_size;
-                break;
+            child->set_position(child_pos);
+            child->set_size(child_size);
+            child->perform_layout(ctx);
         }
 
-        if (y_offset > 0)
-            child_pos.y() += y_offset;
-
-        child->set_position(child_pos);
-        child->set_size(child_size);
-        child->perform_layout(ctx);
+        if (wrapping)
+            cross_cursor += line_cross_sizes[li] + cgap;
     }
 }
 

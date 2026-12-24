@@ -447,6 +447,13 @@ public:
     /// Compute the preferred size of the widget
     virtual Vector2i preferred_size(NVGcontext* ctx) const;
 
+    /// Compute the preferred size of the widget when constrained to an
+    /// available width `avail_w` (> 0). Wrapping widgets (e.g. text blocks,
+    /// wrapping layouts) override this so parents can compute exact wrapped
+    /// heights in a single layout pass. Default forwards to the widget's
+    /// layout or falls back to \ref preferred_size.
+    virtual Vector2i preferred_size_for_width(NVGcontext* ctx, int avail_w) const;
+
     /// Invoke the associated layout generator to properly place child widgets, if any
     virtual void perform_layout(NVGcontext* ctx);
 
@@ -553,6 +560,15 @@ public:
     /// effect instead of snapping back to the intrinsic preferred height.
     Vector2i layout_preferred_size(NVGcontext* ctx) const {
         Vector2i ps = preferred_size(ctx);
+        if (animation_overrides_layout_size())
+            ps.y() = m_size.y();
+        return ps;
+    }
+
+    /// Width-constrained counterpart of \ref layout_preferred_size.
+    Vector2i layout_preferred_size_for_width(NVGcontext* ctx, int avail_w) const {
+        Vector2i ps = avail_w > 0 ? preferred_size_for_width(ctx, avail_w)
+                                  : preferred_size(ctx);
         if (animation_overrides_layout_size())
             ps.y() = m_size.y();
         return ps;
