@@ -3401,14 +3401,18 @@ void nvgFontFace(NVGcontext* ctx, const char* font)
 	state->fontId = fonsGetFontByName(ctx->fs, font);
 }
 
-static float nvg__quantize(float a, float d)
-{
-	return ((int)(a / d + 0.5f)) * d;
-}
-
 static float nvg__getFontScale(NVGstate* state)
 {
-	return nvg__minf(nvg__quantize(nvg__getAverageScale(state->xform), 0.01f), 4.0f);
+	/* Discrete supersampled tiers keep glyphs sharp at every zoom level
+	 * without re-rasterizing and thrashing the font atlas on every 0.01
+	 * step of a smooth pinch gesture. */
+	float s = nvg__getAverageScale(state->xform);
+	if (s < 0.49f) return 0.5f;
+	if (s <= 1.02f) return 1.0f;
+	if (s <= 1.50f) return 1.5f;
+	if (s <= 2.00f) return 2.0f;
+	if (s <= 3.00f) return 3.0f;
+	return 4.0f;
 }
 
 static void nvg__flushTextTexture(NVGcontext* ctx)
@@ -3509,7 +3513,9 @@ float nvgText(NVGcontext* ctx, float x, float y, const char* string, const char*
     verts = nvg__allocTempVerts(ctx, cverts);
     if (verts == NULL) return x;
 
-    fonsTextIterInit(ctx->fs, &iter, x*scale, y*scale, string, end, FONS_GLYPH_BITMAP_REQUIRED);
+    /* Run fontstash from (0, 0) and apply (x, y) in logical space after
+     * scaling so fractional origins never snap differently across zoom tiers. */
+    fonsTextIterInit(ctx->fs, &iter, 0.0f, 0.0f, string, end, FONS_GLYPH_BITMAP_REQUIRED);
     prevIter = iter;
     while (fonsTextIterNext(ctx->fs, &iter, &q)) {
         float c[4*2];
@@ -3549,10 +3555,10 @@ float nvgText(NVGcontext* ctx, float x, float y, const char* string, const char*
         }
 
         // Transform corners.
-        nvgTransformPoint(&c[0],&c[1], state->xform, q.x0*invscale, q.y0*invscale);
-        nvgTransformPoint(&c[2],&c[3], state->xform, q.x1*invscale, q.y0*invscale);
-        nvgTransformPoint(&c[4],&c[5], state->xform, q.x1*invscale, q.y1*invscale);
-        nvgTransformPoint(&c[6],&c[7], state->xform, q.x0*invscale, q.y1*invscale);
+        nvgTransformPoint(&c[0],&c[1], state->xform, x + q.x0*invscale, y + q.y0*invscale);
+        nvgTransformPoint(&c[2],&c[3], state->xform, x + q.x1*invscale, y + q.y0*invscale);
+        nvgTransformPoint(&c[4],&c[5], state->xform, x + q.x1*invscale, y + q.y1*invscale);
+        nvgTransformPoint(&c[6],&c[7], state->xform, x + q.x0*invscale, y + q.y1*invscale);
         // Create triangles
         if (nverts+6 <= cverts) {
             nvg__vset(&verts[nverts], c[0], c[1], q.s0, q.t0); nverts++;
@@ -3572,7 +3578,7 @@ float nvgText(NVGcontext* ctx, float x, float y, const char* string, const char*
         nvg__renderText(ctx, verts, nverts, currentPaint);
     }
 
-    return iter.nextx / scale;
+    return x + iter.nextx * invscale;
 }
 
 void nvgTextBox(NVGcontext* ctx, float x, float y, float breakRowWidth, const char* string, const char* end)

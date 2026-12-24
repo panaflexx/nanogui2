@@ -310,16 +310,18 @@ int fons__tt_buildGlyphBitmap(FONSttFontImpl *font, int glyph, float size, float
     float desired_px = size;  // Approximate point size as pixels
 
     if (!FT_HAS_COLOR(font->font)) {
-        // Greyscale font: Render at adjusted size to match vertical metrics to 'size'
+        // Greyscale font: Render at adjusted size to match vertical metrics to 'size'.
+        // Use 26.6 fixed-point FT_Set_Char_Size (1/64 px precision) rather than integer
+        // FT_Set_Pixel_Sizes so glyph metrics stay scale-invariant across zoom levels.
         if (FT_IS_SCALABLE(font->font)) {
             float hmetric = (float)(font->font->ascender - font->font->descender);
             float upemf = (float)font->font->units_per_EM;
-            if (hmetric > 0.0f && upemf > 0.0f) {
-                FT_UInt ps = (FT_UInt)(desired_px * upemf / hmetric + 0.5f);
-                ftError = FT_Set_Pixel_Sizes(font->font, 0, ps);
-            } else {
-                ftError = FT_Set_Pixel_Sizes(font->font, 0, (FT_UInt)desired_px);
-            }
+            float px = (hmetric > 0.0f && upemf > 0.0f)
+                ? (desired_px * upemf / hmetric)
+                : desired_px;
+            FT_F26Dot6 char_h = (FT_F26Dot6)(px * 64.0f + 0.5f);
+            if (char_h < 64) char_h = 64;
+            ftError = FT_Set_Char_Size(font->font, 0, char_h, 72, 72);
         } else {
             // Non-scalable bitmap greyscale: Select closest strike to desired size
             int closest = 0;
@@ -352,7 +354,12 @@ int fons__tt_buildGlyphBitmap(FONSttFontImpl *font, int glyph, float size, float
         if (ftError) return 0;
     }
 
-    ftError = FT_Load_Glyph(font->font, glyph, FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_COLOR);
+    // Light hinting aligns horizontal stems vertically without distorting
+    // horizontal glyph advances, eliminating width/position jitter under zoom.
+    FT_Int32 loadFlags = (!FT_HAS_COLOR(font->font) && FT_IS_SCALABLE(font->font))
+        ? (FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
+        : (FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_COLOR);
+    ftError = FT_Load_Glyph(font->font, glyph, loadFlags);
     if (ftError) return 0;
 
     // Reject if bitmap too large
@@ -404,7 +411,12 @@ int fons__tt_buildGlyphBitmap__OLD(FONSttFontImpl *font, int glyph, float size, 
         if (ftError) return 0;
     }
 
-    ftError = FT_Load_Glyph(font->font, glyph, FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_COLOR);
+    // Light hinting aligns horizontal stems vertically without distorting
+    // horizontal glyph advances, eliminating width/position jitter under zoom.
+    FT_Int32 loadFlags = (!FT_HAS_COLOR(font->font) && FT_IS_SCALABLE(font->font))
+        ? (FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
+        : (FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_COLOR);
+    ftError = FT_Load_Glyph(font->font, glyph, loadFlags);
     if (ftError) return 0;
 
     // Reject if bitmap too large
@@ -434,7 +446,12 @@ int fons__tt_buildGlyphBitmap__OLD2(FONSttFontImpl *font, int glyph, float size,
 
     ftError = FT_Set_Pixel_Sizes(font->font, 0, (FT_UInt)(size * (float)font->font->units_per_EM / (float)(font->font->ascender - font->font->descender)));
     if (ftError) return 0;
-    ftError = FT_Load_Glyph(font->font, glyph, FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_COLOR);
+    // Light hinting aligns horizontal stems vertically without distorting
+    // horizontal glyph advances, eliminating width/position jitter under zoom.
+    FT_Int32 loadFlags = (!FT_HAS_COLOR(font->font) && FT_IS_SCALABLE(font->font))
+        ? (FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
+        : (FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_COLOR);
+    ftError = FT_Load_Glyph(font->font, glyph, loadFlags);
     if (ftError) return 0;
     //ftError = FT_Get_Advance(font->font, glyph, FT_LOAD_NO_SCALE, &advFixed);
     //if (ftError) return 0;
@@ -1369,12 +1386,22 @@ static FONSglyph* fons__getGlyph(FONScontext* stash, FONSfont* font, unsigned in
         calc_yoff = (short)((float)orig_y0 * scale - (float)pad);
         calc_xadv = (short)(orig_advance * scale * 10.0f);  // Scale advance for color
     } else {
-        // Grayscale path: No resize; direct padding. Rendered at logical size, no scale multiply
+        // Grayscale path: No resize; direct padding. Rendered at logical size, no scale multiply.
+        // For scalable fonts use linearHoriAdvance (16.16 fixed-point) stored in 1/10 px
+        // units so glyph advances stay scale-invariant across zoom levels.
         gw = orig_w + pad * 2;
         gh = orig_h + pad * 2;
         calc_xoff = (short)(orig_x0 - pad);
         calc_yoff = (short)(orig_y0 - iblur - 2);  // Ignore insets for vertical positioning to reduce space above/below
-        calc_xadv = (short)(orig_advance * 10.0f);  // No scale multiply for greyscale
+        if (g != 0 && ret && FT_IS_SCALABLE(renderFont->font.font) &&
+            renderFont->font.font->glyph->linearHoriAdvance > 0) {
+            double linAdv = (double)renderFont->font.font->glyph->linearHoriAdvance / 65536.0;
+            int adv10 = (int)(linAdv * 10.0 + 0.5);
+            if (adv10 > 32767) adv10 = 32767;
+            calc_xadv = (short)adv10;
+        } else {
+            calc_xadv = (short)(orig_advance * 10.0f);  // No scale multiply for greyscale
+        }
     }
 
     // Ensure atlas is large enough for the glyph only if needed
@@ -1521,8 +1548,19 @@ static void fons__getQuad(FONScontext* stash, FONSfont* font,
     float rx,ry,xoff,yoff,x0,y0,x1,y1;
 
     if (prevGlyphIndex != -1) {
-        float adv = fons__tt_getGlyphKernAdvance(&font->font, prevGlyphIndex, glyph->index) * scale;
-        *x += (int)(adv + spacing + 0.5f);
+        float adv = 0.0f;
+        if (FT_IS_SCALABLE(font->font.font)) {
+            FT_Vector ftKerning;
+            if (FT_Get_Kerning(font->font.font, prevGlyphIndex, glyph->index,
+                               FT_KERNING_UNSCALED, &ftKerning) == 0 && ftKerning.x != 0) {
+                float hmetric = (float)(font->font.font->ascender - font->font.font->descender);
+                if (hmetric > 0.0f)
+                    adv = (float)ftKerning.x * ((float)glyph->size / 10.0f) / hmetric;
+            }
+        } else {
+            adv = fons__tt_getGlyphKernAdvance(&font->font, prevGlyphIndex, glyph->index) * scale;
+        }
+        *x += adv + spacing;
     }
 
     // Each glyph has 2px border to allow good interpolation,
@@ -1536,8 +1574,8 @@ static void fons__getQuad(FONScontext* stash, FONSfont* font,
     y1 = (float)(glyph->y1-1);
 
     if (stash->params.flags & FONS_ZERO_TOPLEFT) {
-        rx = (float)(int)(*x + xoff);
-        ry = (float)(int)(*y + yoff);
+        rx = *x + xoff;
+        ry = floorf(*y + yoff + 0.5f);
 
         q->x0 = rx;
         q->y0 = ry;
@@ -1549,8 +1587,8 @@ static void fons__getQuad(FONScontext* stash, FONSfont* font,
         q->s1 = x1 * stash->itw;
         q->t1 = y1 * stash->ith;
     } else {
-        rx = (float)(int)(*x + xoff);
-        ry = (float)(int)(*y - yoff);
+        rx = *x + xoff;
+        ry = floorf(*y - yoff + 0.5f);
 
         q->x0 = rx;
         q->y0 = ry;
@@ -1563,7 +1601,7 @@ static void fons__getQuad(FONScontext* stash, FONSfont* font,
         q->t1 = y1 * stash->ith;
     }
 
-    *x += (int)(glyph->xadv / 10.0f + 0.5f);
+    *x += glyph->xadv / 10.0f;
 	dprintf("fons__getQuads: scale=%f spacing=%f *x=%f *y=%f, q={%f,%f,%f,%f,%f,%f,%f,%f}\n",
 		scale, spacing, *x, *y,
         q->x0, q->y0, q->x1, q->y1, q->s0, q->t0, q->s1, q->t1);

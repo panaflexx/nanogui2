@@ -156,7 +156,6 @@ void ZoomScrollPanel::set_zoom(double z) {
 }
 
 void ZoomScrollPanel::set_zoom_about(double z, const Vector2i& anchor) {
-    double old = m_zoom;
     double new_zoom = std::clamp(z, m_zoom_min, m_zoom_max);
     if (m_zoom <= 0.0) {
         m_zoom = new_zoom;
@@ -171,7 +170,7 @@ void ZoomScrollPanel::set_zoom_about(double z, const Vector2i& anchor) {
      * draw(). A pinch (unlike Ctrl+wheel) does not set the screen's redraw
      * flag on its own, so the new scale would sit unseen until the next
      * mouse event. Always ask for a frame. */
-    if (m_reflow_on_zoom || std::abs(old - m_zoom) < 1e-9) m_update_layout = true;
+    if (m_reflow_on_zoom) m_update_layout = true;
     if (Screen* s = screen()) s->redraw();
     else m_update_layout = true;
 }
