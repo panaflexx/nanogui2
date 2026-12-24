@@ -108,6 +108,7 @@ public:
     virtual bool mouse_enter_event(const nanogui::Vector2i &p, bool enter) override;
     virtual void draw(NVGcontext *ctx) override;
     virtual nanogui::Vector2i preferred_size(NVGcontext *ctx) const override;
+    virtual nanogui::Vector2i preferred_size_for_width(NVGcontext *ctx, int avail_w) const override;
 
     /* Re-run layout + schedule a repaint after content changes. */
     void relayout();

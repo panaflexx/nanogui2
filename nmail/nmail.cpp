@@ -1155,7 +1155,7 @@ public:
         // Search box — press Enter to filter the message list
         TextBox *search_box = new TextBox(toolbar);
         search_box->set_min_width(200);
-        search_box->set_placeholder("Search sender or subject...");
+        search_box->set_placeholder("Search sender, address, or subject...");
         search_box->set_callback([this](const std::string &value) {
             m_filter = value;
             apply_filter(true);
@@ -1689,8 +1689,7 @@ public:
 
         /* Rebuild through the active filter and sort so new mail does not
          * always land at the top (oldest-first and size sort). */
-        std::string needle = m_filter;
-        for (char &c : needle) c = (char)std::tolower((unsigned char)c);
+        std::string needle = search_needle();
         int shown = 0;
         for (const MailSummary &s : fresh)
             if (summary_visible(s, needle)) ++shown;
@@ -2276,10 +2275,26 @@ public:
         return d;
     }
 
-    /* needle is already lowercased. Empty needle matches everything. */
+    /* The active search term as matched: surrounding whitespace trimmed and
+     * lowercased.  The trim matters — a pasted address with a stray leading
+     * space would otherwise never match the haystack. */
+    std::string search_needle() const {
+        size_t b = m_filter.find_first_not_of(" \t\r\n");
+        size_t e = m_filter.find_last_not_of(" \t\r\n");
+        std::string s = (b == std::string::npos)
+                          ? std::string() : m_filter.substr(b, e - b + 1);
+        for (char &c : s) c = (char)std::tolower((unsigned char)c);
+        return s;
+    }
+
+    /* needle comes from search_needle() — already trimmed and lowercased.
+     * Empty needle matches everything. */
     bool summary_visible(const MailSummary &s, const std::string &needle) const {
         if (!needle.empty()) {
-            std::string hay = s.from + "\n" + s.subject;
+            /* from is the display name (or the bare address when the sender
+             * gave none); from_addr is always the bare addr-spec, so a named
+             * sender is still findable by their email address. */
+            std::string hay = s.from + "\n" + s.from_addr + "\n" + s.subject;
             for (char &c : hay) c = (char)std::tolower((unsigned char)c);
             if (hay.find(needle) == std::string::npos) return false;
         }
@@ -2312,8 +2327,7 @@ public:
      * list stays after it is marked read. Rows removed by delete or junk
      * are gone from shown(), so they are not brought back. */
     void apply_filter(bool keep_place = false, bool keep_shown = false) {
-        std::string needle = m_filter;
-        for (char &c : needle) c = (char)std::tolower((unsigned char)c);
+        std::string needle = search_needle();
 
         std::unordered_set<uint32_t> shown_uid;
         if (keep_shown && m_filter_unread && m_email_list) {
