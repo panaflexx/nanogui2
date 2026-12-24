@@ -1412,8 +1412,10 @@ bool Dropdown::keyboard_event(int key, int scancode, int action, int modifiers) 
 
 void Dropdown::draw(NVGcontext *ctx)
 {
-    if (!m_popup->visible())
-        set_pushed(false);
+    if (!m_popup->visible()) {
+        if (m_pushed)
+            set_pushed(false);
+    }
     else
     {
         update_popup_geometry();

@@ -29,6 +29,7 @@
 #if defined(_GLFW_WAYLAND)
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/input.h>
 #include <stdio.h>
@@ -562,6 +563,32 @@ int _glfwInitWayland(void)
     // These must be set before any failure checks
     _glfw.wl.keyRepeatTimerfd = -1;
     _glfw.wl.cursorTimerfd = -1;
+    _glfw.wl.emptyEventPipe[0] = -1;
+    _glfw.wl.emptyEventPipe[1] = -1;
+
+    if (pipe(_glfw.wl.emptyEventPipe) != 0)
+    {
+        _glfwInputError(GLFW_PLATFORM_ERROR,
+                        "Wayland: Failed to create empty event pipe: %s",
+                        strerror(errno));
+        return GLFW_FALSE;
+    }
+
+    for (int i = 0; i < 2; i++)
+    {
+        const int sf = fcntl(_glfw.wl.emptyEventPipe[i], F_GETFL, 0);
+        const int df = fcntl(_glfw.wl.emptyEventPipe[i], F_GETFD, 0);
+
+        if (sf == -1 || df == -1 ||
+            fcntl(_glfw.wl.emptyEventPipe[i], F_SETFL, sf | O_NONBLOCK) == -1 ||
+            fcntl(_glfw.wl.emptyEventPipe[i], F_SETFD, df | FD_CLOEXEC) == -1)
+        {
+            _glfwInputError(GLFW_PLATFORM_ERROR,
+                            "Wayland: Failed to set flags for empty event pipe: %s",
+                            strerror(errno));
+            return GLFW_FALSE;
+        }
+    }
 
     _glfw.wl.tag = glfwGetVersionString();
 
@@ -1004,6 +1031,10 @@ void _glfwTerminateWayland(void)
         close(_glfw.wl.keyRepeatTimerfd);
     if (_glfw.wl.cursorTimerfd >= 0)
         close(_glfw.wl.cursorTimerfd);
+    if (_glfw.wl.emptyEventPipe[0] >= 0)
+        close(_glfw.wl.emptyEventPipe[0]);
+    if (_glfw.wl.emptyEventPipe[1] >= 0)
+        close(_glfw.wl.emptyEventPipe[1]);
 
     _glfw_free(_glfw.wl.clipboardString);
 }

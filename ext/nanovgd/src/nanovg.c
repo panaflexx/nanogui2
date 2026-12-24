@@ -204,6 +204,10 @@ struct NVGdrawList {
 	// glyph UVs; retained lists recorded against an older generation must
 	// be rebuilt before submission.
 	int fontGeneration;
+	// Non-zero once nvgEndDisplayList() has completed a recording pass, so a
+	// legitimately empty static list (e.g. a container whose children are all
+	// live or hidden) is not mistaken for an unbuilt list on every frame.
+	int recorded;
 };
 
 struct NVGcontext {
@@ -556,6 +560,7 @@ static void nvg__drawListClear(NVGdrawList* list)
 	list->ncalls = 0;
 	list->npaths = 0;
 	list->nverts = 0;
+	list->recorded = 0;
 }
 
 static void nvg__drawListFreeBuffers(NVGdrawList* list)
@@ -573,6 +578,7 @@ static void nvg__drawListFreeBuffers(NVGdrawList* list)
 	list->npaths = list->cpaths = 0;
 	list->nverts = list->cverts = 0;
 	list->cpathScratch = 0;
+	list->recorded = 0;
 }
 
 void nvgClearDrawList(NVGdrawList* list)
@@ -608,7 +614,7 @@ int nvgDrawListSize(const NVGdrawList* list)
 int nvgDrawListNeedsRebuildAt(NVGcontext* ctx, const NVGdrawList* list, float ratio)
 {
 	if (list == NULL) return 1;
-	if (list->ncalls == 0) return 1;
+	if (!list->recorded && list->ncalls == 0) return 1;
 	if (ctx == NULL) return 1;
 	if (list->devicePxRatio != ratio) return 1;
 	if (list->fontGeneration != ctx->fontGeneration) return 1;
@@ -950,6 +956,7 @@ void nvgCloneDrawList(NVGdrawList* dst, const NVGdrawList* src)
 	if (src == NULL) return;
 	dst->devicePxRatio = src->devicePxRatio;
 	dst->fontGeneration = src->fontGeneration;
+	dst->recorded = src->recorded;
 	nvg__dlAppendList(dst, src, NULL);
 }
 
@@ -1185,6 +1192,8 @@ void nvgEndDisplayList(NVGcontext* ctx)
 	if (ctx == NULL) return;
 	// Ensure font atlas GPU texture matches UVs captured during text recording.
 	nvg__flushTextTexture(ctx);
+	if (ctx->recording != NULL)
+		ctx->recording->recorded = 1;
 	ctx->recording = NULL;
 }
 

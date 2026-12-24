@@ -122,6 +122,7 @@ NAMESPACE_BEGIN(nanogui)
         bool pushed() const { return m_pushed; }
         /// Sets whether or not this Button is currently pushed.
         virtual void set_pushed(bool pushed) {
+            if (m_pushed == pushed) return;
             m_pushed = pushed;
             propagate_cache_dirty();
         }

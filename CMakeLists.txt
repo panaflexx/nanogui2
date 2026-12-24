@@ -1473,6 +1473,69 @@ if (NANOGUI_BUILD_EXAMPLES)
     message(STATUS "pagemade: HarfBuzz not found, skipping.")
   endif()
 
+  # ---- SafeWatch: multi-room patient monitoring console ----
+  add_executable(safewatch_app
+      safewatch/main.cpp
+      safewatch/feed_grid.cpp
+      safewatch/video_stream.cpp
+      safewatch/video_renderer.cpp
+      safewatch/audio_output.cpp)
+  target_compile_definitions(safewatch_app PRIVATE
+      SAFEWATCH_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/safewatch/resources")
+  target_link_libraries(safewatch_app nanogui ${NANOGUI_LIBS})
+
+  # Optional FFmpeg (libavformat/libavcodec/libavutil) for hardware-accelerated
+  # RTSP H.264/H.265 decoding on Linux (VAAPI/CUDA/Vulkan/V4L2M2M), Windows 11
+  # (D3D11VA/DXVA2/CUDA/Vulkan), and macOS (VideoToolbox).
+  set(_SW_FFMPEG_FOUND FALSE)
+  set(_SW_FFMPEG_INCS "")
+  set(_SW_FFMPEG_LIBS "")
+  find_package(PkgConfig QUIET)
+  if (PkgConfig_FOUND)
+    pkg_check_modules(SAFEWATCH_FFMPEG QUIET libavformat libavcodec libavutil libswresample)
+    if (SAFEWATCH_FFMPEG_FOUND)
+      set(_SW_FFMPEG_FOUND TRUE)
+      set(_SW_FFMPEG_INCS ${SAFEWATCH_FFMPEG_INCLUDE_DIRS})
+      set(_SW_FFMPEG_LIBS ${SAFEWATCH_FFMPEG_LINK_LIBRARIES})
+    endif()
+  endif()
+  if (NOT _SW_FFMPEG_FOUND)
+    set(_SW_FFMPEG_HINTS
+        "${FFMPEG_ROOT}"
+        "$ENV{FFMPEG_ROOT}"
+        "${CMAKE_PREFIX_PATH}")
+    find_path(_SW_AVFORMAT_INC libavformat/avformat.h HINTS ${_SW_FFMPEG_HINTS} PATH_SUFFIXES include)
+    find_library(_SW_AVFORMAT_LIB   NAMES avformat   HINTS ${_SW_FFMPEG_HINTS} PATH_SUFFIXES lib)
+    find_library(_SW_AVCODEC_LIB    NAMES avcodec    HINTS ${_SW_FFMPEG_HINTS} PATH_SUFFIXES lib)
+    find_library(_SW_AVUTIL_LIB     NAMES avutil     HINTS ${_SW_FFMPEG_HINTS} PATH_SUFFIXES lib)
+    find_library(_SW_SWRESAMPLE_LIB NAMES swresample HINTS ${_SW_FFMPEG_HINTS} PATH_SUFFIXES lib)
+    if (_SW_AVFORMAT_INC AND _SW_AVFORMAT_LIB AND _SW_AVCODEC_LIB AND _SW_AVUTIL_LIB AND _SW_SWRESAMPLE_LIB)
+      set(_SW_FFMPEG_FOUND TRUE)
+      set(_SW_FFMPEG_INCS "${_SW_AVFORMAT_INC}")
+      set(_SW_FFMPEG_LIBS "${_SW_AVFORMAT_LIB}" "${_SW_AVCODEC_LIB}" "${_SW_AVUTIL_LIB}" "${_SW_SWRESAMPLE_LIB}")
+    endif()
+  endif()
+  if (_SW_FFMPEG_FOUND)
+    message(STATUS "safewatch: FFmpeg RTSP hardware decoding enabled.")
+    target_compile_definitions(safewatch_app PRIVATE SAFEWATCH_HAS_FFMPEG=1)
+    if (_SW_FFMPEG_INCS)
+      target_include_directories(safewatch_app PRIVATE ${_SW_FFMPEG_INCS})
+    endif()
+    target_link_libraries(safewatch_app ${_SW_FFMPEG_LIBS})
+    if (WIN32)
+      target_link_libraries(safewatch_app ws2_32 d3d11 winmm)
+    endif()
+  else()
+    message(STATUS "safewatch: FFmpeg not found; building with placeholder feeds only.")
+  endif()
+
+  set_target_properties(safewatch_app PROPERTIES
+      OUTPUT_NAME safewatch
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin
+      RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_CURRENT_BINARY_DIR}/bin
+      RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}/bin
+      RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_CURRENT_BINARY_DIR}/bin)
+
   # Copy icons for example application
   file(COPY resources/icons DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 endif()

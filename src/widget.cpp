@@ -647,8 +647,9 @@ static void cache_register(Widget* w) {
 
 Widget& Widget::set_layout(Layout* layout) {
     m_layout = layout;
-    // Containers with a layout are the natural display-list cache roots.
-    if (layout)
+    // Containers with a layout are the natural display-list cache roots,
+    // unless marked live (live widgets paint directly every frame).
+    if (layout && !m_live)
         set_cached(true);
     return *this;
 }
@@ -665,6 +666,8 @@ Widget& Widget::set_live(bool live) {
 }
 
 Widget& Widget::set_cached(bool cached) {
+    if (cached && m_live)
+        return *this;
     if (m_cached == cached)
         return *this;
     m_cached = cached;
@@ -923,7 +926,7 @@ void Widget::draw(NVGcontext* ctx) {
        live text at 4x too), so the content is drawn directly instead. */
     static const float kMaxCacheScale = 4.0f;
     const float replay_scale = m_cached ? nvgCurrentScale(ctx) : 1.0f;
-    if (m_cached && replay_scale <= kMaxCacheScale) {
+    if (m_cached && m_size.x() > 0 && m_size.y() > 0 && replay_scale <= kMaxCacheScale) {
         /* Record at the resolution the list is shown at: under a zoom, a
            list tessellated at 1x and scaled up is blurry. An animation's
            passing scale keeps the list it has. */
@@ -947,8 +950,9 @@ void Widget::draw(NVGcontext* ctx) {
             m_cache_want_ratio = want;
             cache_redraw(120);
         }
-        if (!m_cache_dirty && m_draw_list && nvgDrawListSize(m_draw_list) > 0) {
-            nvgSubmitDrawList(ctx, m_draw_list);
+        if (!m_cache_dirty && m_draw_list) {
+            if (nvgDrawListSize(m_draw_list) > 0)
+                nvgSubmitDrawList(ctx, m_draw_list);
             // Live overlays only in a real frame — never while a parent is
             // recording (those paints would hit GL and then be cancel'd).
             if (!nvgIsRecordingDisplayList(ctx))

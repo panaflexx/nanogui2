@@ -1,0 +1,1042 @@
+/*
+ * safewatch/main.cpp -- SafeWatch multi-room patient monitoring console.
+ *
+ * Split-pane layout:
+ *   Left pane  : Monitored rooms grouped by unit + editable Room Info card
+ *                (Patient Name, Unit, Room No., Status, Notes, quick controls).
+ *   Right pane : Responsive multi-room video feed grid with placeholder camera
+ *                feeds, HUD overlays, selection sync, and Spotlight focus mode.
+ */
+#include "feed_grid.h"
+#include "room.h"
+#include "video_stream.h"
+
+#include <nanogui/button.h>
+#include <nanogui/icons.h>
+#include <nanogui/label.h>
+#include <nanogui/layout.h>
+#include <nanogui/menu.h>
+#include <nanogui/nanogui.h>
+#include <nanogui/opengl.h>
+#include <nanogui/screen.h>
+#include <nanogui/scrollpanel.h>
+#include <nanogui/split.h>
+#include <nanogui/textbox.h>
+#include <nanogui/texteditor.h>
+#include <nanogui/theme.h>
+#include <nanogui/toolbar.h>
+#include <nanogui/treelistview.h>
+#include <nanogui/window.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace nanogui;
+using namespace safewatch;
+
+namespace {
+
+std::string to_lower_copy(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s)
+        out.push_back(static_cast<char>(std::tolower(c)));
+    return out;
+}
+
+/// Simple themed card container with subtle rounded border + surface fill.
+class CardPanel : public Widget {
+public:
+    explicit CardPanel(Widget *parent) : Widget(parent) { set_live(true); }
+
+    void draw(NVGcontext *ctx) override {
+        nvgSave(ctx);
+        bool dark = !m_theme || m_theme->mode() == ThemeMode::Dark;
+        Color fill = dark ? Color(36, 40, 48, 255) : Color(255, 255, 255, 240);
+        Color border = m_theme ? m_theme->m_glass_border : Color(255, 255, 255, 36);
+        nvgBeginPath(ctx);
+        nvgRoundedRect(ctx, static_cast<float>(m_pos.x()), static_cast<float>(m_pos.y()),
+                       static_cast<float>(m_size.x()), static_cast<float>(m_size.y()), 10.0f);
+        nvgFillColor(ctx, fill);
+        nvgFill(ctx);
+        nvgStrokeWidth(ctx, 1.0f);
+        nvgStrokeColor(ctx, border);
+        nvgStroke(ctx);
+        nvgRestore(ctx);
+        Widget::draw(ctx);
+    }
+};
+
+/// Compact themed bottom status bar.
+class StatusBar : public Widget {
+public:
+    explicit StatusBar(Widget *parent) : Widget(parent) {
+        set_live(true);
+        set_fixed_size(Vector2i(0, 28));
+    }
+
+    void set_left(const std::string &s)  { m_left = s; }
+    void set_right(const std::string &s) { m_right = s; }
+    void set_alert_count(int n)          { m_alerts = n; }
+
+    void draw(NVGcontext *ctx) override {
+        nvgSave(ctx);
+        float x = static_cast<float>(m_pos.x());
+        float y = static_cast<float>(m_pos.y());
+        float w = static_cast<float>(m_size.x());
+        float h = static_cast<float>(m_size.y());
+
+        Color bg = m_theme ? m_theme->m_menubar_fill : Color(26, 29, 36, 255);
+        Color sep = m_theme ? m_theme->m_border_light : Color(255, 255, 255, 28);
+        Color muted = m_theme ? m_theme->m_text_muted : Color(160, 165, 175, 255);
+
+        nvgBeginPath(ctx);
+        nvgRect(ctx, x, y, w, h);
+        nvgFillColor(ctx, bg);
+        nvgFill(ctx);
+
+        nvgBeginPath(ctx);
+        nvgMoveTo(ctx, x, y + 0.5f);
+        nvgLineTo(ctx, x + w, y + 0.5f);
+        nvgStrokeWidth(ctx, 1.0f);
+        nvgStrokeColor(ctx, sep);
+        nvgStroke(ctx);
+
+        float cy = y + h * 0.5f;
+        float lx = x + 12.0f;
+
+        if (m_alerts > 0) {
+            std::string ab = std::to_string(m_alerts) + (m_alerts == 1 ? " ALERT" : " ALERTS");
+            nvgFontFace(ctx, "sans-bold");
+            nvgFontSize(ctx, 11.5f);
+            float aw = nvgTextBounds(ctx, 0, 0, ab.c_str(), nullptr, nullptr) + 14.0f;
+            nvgBeginPath(ctx);
+            nvgRoundedRect(ctx, lx, cy - 9.0f, aw, 18.0f, 9.0f);
+            nvgFillColor(ctx, Color(255, 69, 58, 225));
+            nvgFill(ctx);
+            nvgTextAlign(ctx, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+            nvgFillColor(ctx, Color(255, 255, 255, 255));
+            nvgText(ctx, lx + aw * 0.5f, cy, ab.c_str(), nullptr);
+            lx += aw + 10.0f;
+        }
+
+        nvgFontFace(ctx, "sans");
+        nvgFontSize(ctx, 12.0f);
+        nvgTextAlign(ctx, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+        nvgFillColor(ctx, muted);
+        nvgText(ctx, lx, cy, m_left.c_str(), nullptr);
+
+        nvgTextAlign(ctx, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+        nvgText(ctx, x + w - 12.0f, cy, m_right.c_str(), nullptr);
+
+        nvgRestore(ctx);
+    }
+
+private:
+    std::string m_left;
+    std::string m_right;
+    int m_alerts = 0;
+};
+
+} // namespace
+
+class SafeWatchApp : public Screen {
+public:
+    SafeWatchApp(const std::string &override_url, const std::string &all_rooms_url,
+                 const std::string &substream_url, int requested_rooms)
+        : Screen(Vector2i(1380, 860), "SafeWatch — Patient Room Monitoring") {
+        inc_ref();
+
+        // Clinical monitoring consoles default to Dark mode to reduce eye strain
+        set_theme_mode(ThemeMode::Dark);
+        m_theme->m_split_divider_width = 2;
+
+        m_rooms = make_sample_rooms();
+        if (requested_rooms > static_cast<int>(m_rooms.size())) {
+            int next_no = 420;
+            int next_id = static_cast<int>(m_rooms.size()) + 1;
+            while (static_cast<int>(m_rooms.size()) < requested_rooms) {
+                RoomInfo r;
+                r.id = next_id++;
+                r.patient_name = "Patient " + std::to_string(r.id);
+                r.unit = (r.id % 3 == 0) ? "ICU-North" : ((r.id % 3 == 1) ? "Med-Surg 4B" : "Neuro Step-Down");
+                r.room_number = std::to_string(next_no++);
+                r.notes = "Continuous video monitoring.";
+                r.status = RoomStatus::Monitoring;
+                r.audio_muted = true;
+                r.feed_variant = r.id;
+                m_rooms.push_back(std::move(r));
+            }
+        }
+        if (!all_rooms_url.empty()) {
+            for (RoomInfo &r : m_rooms) {
+                if (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert) {
+                    r.stream_url = all_rooms_url;
+                    if (!substream_url.empty())
+                        r.substream_url = substream_url;
+                }
+            }
+        } else if (!override_url.empty() && !m_rooms.empty()) {
+            m_rooms.front().stream_url = override_url;
+            if (!substream_url.empty())
+                m_rooms.front().substream_url = substream_url;
+        } else if (!substream_url.empty() && !m_rooms.empty()) {
+            m_rooms.front().substream_url = substream_url;
+        }
+        for (const RoomInfo &r : m_rooms)
+            m_next_id = std::max(m_next_id, r.id + 1);
+
+        auto *root_flex = new FlexLayout(FlexDirection::Column,
+                                         JustifyContent::FlexStart,
+                                         AlignItems::Stretch, 0, 0);
+        RootWindow *window = new RootWindow(this, root_flex);
+
+        build_toolbar(window);
+        build_main_split(window, root_flex);
+
+        m_status_bar = new StatusBar(window);
+        root_flex->set_flex_item(m_status_bar, FlexLayout::FlexItem(0.0f, 0.0f, 28));
+
+        rebuild_unit_filter_items();
+        rebuild_room_views(m_rooms.empty() ? -1 : m_rooms.front().id);
+        sync_theme_colors();
+        perform_layout();
+    }
+
+    ~SafeWatchApp() override {
+        if (m_grid)
+            m_grid->shutdown_streams();
+    }
+
+    void draw_contents() override {
+        Screen::draw_contents();
+        if (m_grid && m_nvg_context) {
+            m_grid->upload_video_frames(m_nvg_context);
+            int streaming = 0, hw = 0, zc = 0, configured = 0;
+            m_grid->live_stream_summary(streaming, hw, zc, configured);
+            if (streaming != m_last_streaming || hw != m_last_hw ||
+                zc != m_last_zc || configured != m_last_configured) {
+                m_last_streaming = streaming;
+                m_last_hw = hw;
+                m_last_zc = zc;
+                m_last_configured = configured;
+                update_status_summary(m_last_shown_count);
+            }
+        }
+    }
+
+    bool keyboard_event(int key, int scancode, int action, int modifiers) override {
+        if (action == GLFW_PRESS) {
+            bool cmd = (modifiers & SYSTEM_COMMAND_MOD) != 0;
+            if (cmd && key == GLFW_KEY_T) {
+                toggle_theme();
+                return true;
+            }
+            if (cmd && key == GLFW_KEY_N) {
+                add_new_room();
+                return true;
+            }
+            if (key == GLFW_KEY_ESCAPE && m_grid && m_grid->grid_mode() == GridMode::Spotlight) {
+                set_grid_mode(m_restore_grid_mode);
+                return true;
+            }
+        }
+        return Screen::keyboard_event(key, scancode, action, modifiers);
+    }
+
+private:
+    void build_toolbar(Widget *window) {
+        Toolbar *tb = new Toolbar(window, 50);
+        tb->set_icon_size(18);
+        tb->set_gap(12);
+        tb->set_padding(12, 0);
+
+        // Room management cluster
+        ToolbarGroup *room_grp = tb->add_group();
+        ToolbarButton *add_btn = room_grp->add_button(FA_PLUS, "Add monitored room (Ctrl+N)");
+        add_btn->set_callback([this]() { add_new_room(); });
+
+        m_remove_btn = room_grp->add_button(FA_TRASH, "Remove selected room");
+        m_remove_btn->set_callback([this]() { remove_selected_room(); });
+
+        tb->add_separator();
+
+        // Grid layout selector cluster
+        ToolbarGroup *grid_grp = tb->add_group();
+        m_btn_grid_spot = grid_grp->add_button(FA_SQUARE, "Spotlight view (1x1)");
+        m_btn_grid_2x2  = grid_grp->add_button(FA_TH_LARGE, "2x2 feed grid");
+        m_btn_grid_3x3  = grid_grp->add_button(FA_TH, "3x3 feed grid");
+        m_btn_grid_auto = grid_grp->add_button(FA_EXPAND_ARROWS_ALT, "Auto-fit grid");
+        grid_grp->set_exclusive(true);
+        m_btn_grid_auto->set_pushed(true);
+
+        m_btn_grid_spot->set_change_callback([this](bool on) { if (on) set_grid_mode(GridMode::Spotlight); });
+        m_btn_grid_2x2->set_change_callback([this](bool on)  { if (on) set_grid_mode(GridMode::Grid2x2); });
+        m_btn_grid_3x3->set_change_callback([this](bool on)  { if (on) set_grid_mode(GridMode::Grid3x3); });
+        m_btn_grid_auto->set_change_callback([this](bool on) { if (on) set_grid_mode(GridMode::Auto); });
+
+        tb->add_separator();
+
+        // Audio / Alert controls
+        ToolbarGroup *ops_grp = tb->add_group();
+        m_mute_all_btn = ops_grp->add_button(FA_VOLUME_MUTE, "Mute all room feeds");
+        m_mute_all_btn->set_callback([this]() { mute_all_rooms(); });
+
+        m_theme_btn = ops_grp->add_button(FA_SUN, "Toggle Light / Dark theme (Ctrl+T)");
+        m_theme_btn->set_callback([this]() { toggle_theme(); });
+
+        tb->add_separator();
+
+        // Unit filter dropdown
+        m_unit_filter = new Dropdown(tb, {"All Units"}, {}, Dropdown::ComboBox, "All Units");
+        m_unit_filter->set_min_width(150);
+        m_unit_filter->set_selected_index(0);
+        m_unit_filter->set_selected_callback([this](int idx) {
+            if (idx >= 0 && idx < static_cast<int>(m_unit_options.size())) {
+                m_filter_unit = (idx == 0) ? "" : m_unit_options[idx];
+                rebuild_room_views(m_selected_id);
+            }
+        });
+
+        tb->add_flex_spacer();
+
+        // Live search box
+        m_search_box = new TextBox(tb, "", "Search patient, unit, room, notes...");
+        m_search_box->set_editable(true);
+        m_search_box->set_min_width(240);
+        m_search_box->set_callback([this](const std::string &val) {
+            m_filter_query = val;
+            rebuild_room_views(m_selected_id);
+            return true;
+        });
+    }
+
+    void build_main_split(Widget *window, FlexLayout *root_flex) {
+        Split *split = new Split(window, Split::Orientation::Horizontal);
+        split->set_min_size(Vector2i(280, 200));
+        split->set_max_size(Vector2i(560, 4096));
+        split->set_keep_size_on_resize(true);
+        split->set_fixed_first_size(350);
+        root_flex->set_flex_item(split, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+
+        build_left_sidebar(split);
+        build_right_feeds(split);
+    }
+
+    void build_left_sidebar(Widget *parent) {
+        ScrollPanel *left_scroll = new ScrollPanel(parent, ScrollPanel::ScrollTypes::Vertical);
+        left_scroll->set_min_width(290);
+
+        Widget *left = new Widget(left_scroll);
+        left->set_min_width(276);
+        auto *left_flex = new FlexLayout(FlexDirection::Column,
+                                         JustifyContent::FlexStart,
+                                         AlignItems::Stretch, 10, 10);
+        left->set_layout(left_flex);
+
+        // ---- Header for room roster ----
+        Widget *roster_hdr = new Widget(left);
+        roster_hdr->set_layout(new FlexLayout(FlexDirection::Row,
+                                              JustifyContent::SpaceBetween,
+                                              AlignItems::Center, 2, 6));
+        Label *roster_title = new Label(roster_hdr, "Monitored Rooms", "sans-bold", 15);
+        m_heading_labels.push_back(roster_title);
+        m_room_count_lbl = new Label(roster_hdr, "", "sans", 12);
+        m_muted_labels.push_back(m_room_count_lbl);
+
+        // ---- Room roster list grouped by Unit ----
+        CardPanel *list_card = new CardPanel(left);
+        auto *list_card_flex = new FlexLayout(FlexDirection::Column,
+                                              JustifyContent::FlexStart,
+                                              AlignItems::Stretch, 4, 0);
+        list_card->set_layout(list_card_flex);
+        list_card->set_min_height(180);
+        left_flex->set_flex_item(list_card, FlexLayout::FlexItem(1.0f, 1.0f, 180));
+
+        m_room_tree = new TreeListView(list_card);
+        m_room_tree->set_selection_mode(TreeListView::SelectionMode::Single);
+        m_room_tree->set_empty_text("No monitored rooms");
+        m_room_tree->set_no_match_text("No matching rooms");
+        m_room_tree->set_selection_callback([this](TreeItem *item) {
+            if (m_suppress_callbacks || !item || item->is_section())
+                return;
+            select_room(static_cast<int>(item->id), true);
+        });
+        m_room_tree->set_activate_callback([this](TreeItem *item) {
+            if (!item || item->is_section())
+                return;
+            int rid = static_cast<int>(item->id);
+            select_room(rid, false);
+            bool entering = (m_grid->grid_mode() != GridMode::Spotlight);
+            set_grid_mode(entering ? GridMode::Spotlight : m_restore_grid_mode);
+        });
+        list_card_flex->set_flex_item(m_room_tree, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+
+        // ---- Selected Room Monitoring Information Card ----
+        CardPanel *detail_card = new CardPanel(left);
+        auto *detail_flex = new FlexLayout(FlexDirection::Column,
+                                           JustifyContent::FlexStart,
+                                           AlignItems::Stretch, 12, 8);
+        detail_card->set_layout(detail_flex);
+        detail_card->set_min_height(415);
+        left_flex->set_flex_item(detail_card, FlexLayout::FlexItem(0.0f, 0.0f, 425));
+
+        Widget *det_hdr = new Widget(detail_card);
+        det_hdr->set_layout(new FlexLayout(FlexDirection::Row,
+                                           JustifyContent::SpaceBetween,
+                                           AlignItems::Center, 0, 6));
+        m_detail_title = new Label(det_hdr, "Room Monitoring Info", "sans-bold", 15);
+        m_heading_labels.push_back(m_detail_title);
+        m_detail_status_lbl = new Label(det_hdr, "", "sans-bold", 12);
+
+        auto add_field_row = [&](const std::string &caption, Widget *&field_out) -> TextBox * {
+            Widget *row = new Widget(detail_card);
+            auto *rf = new FlexLayout(FlexDirection::Row,
+                                      JustifyContent::FlexStart,
+                                      AlignItems::Center, 0, 8);
+            row->set_layout(rf);
+            Label *lbl = new Label(row, caption, "sans", 13);
+            lbl->set_fixed_size(Vector2i(72, 0));
+            m_secondary_labels.push_back(lbl);
+            rf->set_flex_item(lbl, FlexLayout::FlexItem(0.0f, 0.0f, 72));
+
+            TextBox *tb = new TextBox(row, "");
+            tb->set_editable(true);
+            tb->set_alignment(TextBox::Alignment::Left);
+            rf->set_flex_item(tb, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+            field_out = tb;
+            return tb;
+        };
+
+        Widget *tmp = nullptr;
+        m_name_box = add_field_row("Name", tmp);
+        m_name_box->set_placeholder("Patient name");
+        m_name_box->set_callback([this](const std::string &val) {
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->patient_name = val;
+                on_room_edited(false);
+            }
+            return true;
+        });
+
+        m_unit_box = add_field_row("Unit", tmp);
+        m_unit_box->set_placeholder("e.g. ICU-North");
+        m_unit_box->set_callback([this](const std::string &val) {
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->unit = val;
+                rebuild_unit_filter_items();
+                on_room_edited(true);
+            }
+            return true;
+        });
+
+        m_room_no_box = add_field_row("Room No.", tmp);
+        m_room_no_box->set_placeholder("e.g. 402");
+        m_room_no_box->set_callback([this](const std::string &val) {
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->room_number = val;
+                on_room_edited(true);
+            }
+            return true;
+        });
+
+        // Status dropdown row
+        {
+            Widget *row = new Widget(detail_card);
+            auto *rf = new FlexLayout(FlexDirection::Row,
+                                      JustifyContent::FlexStart,
+                                      AlignItems::Center, 0, 8);
+            row->set_layout(rf);
+            Label *lbl = new Label(row, "Status", "sans", 13);
+            lbl->set_fixed_size(Vector2i(72, 0));
+            m_secondary_labels.push_back(lbl);
+            rf->set_flex_item(lbl, FlexLayout::FlexItem(0.0f, 0.0f, 72));
+
+            m_status_drop = new Dropdown(row, {"Monitoring", "Alert", "Paused", "Offline"},
+                                         {}, Dropdown::ComboBox, "Monitoring");
+            m_status_drop->set_selected_callback([this](int idx) {
+                if (m_suppress_callbacks) return;
+                if (RoomInfo *r = find_room(m_selected_id)) {
+                    r->status = static_cast<RoomStatus>(std::clamp(idx, 0, 3));
+                    on_room_edited(false);
+                }
+            });
+            rf->set_flex_item(m_status_drop, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+        }
+
+        m_stream_url_box = add_field_row("Main URL", tmp);
+        m_stream_url_box->set_placeholder("rtsp://host:554/camera (Spotlight / default)");
+        m_stream_url_box->set_callback([this](const std::string &val) {
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->stream_url = val;
+                m_grid->sync_streams();
+                on_room_edited(false);
+            }
+            return true;
+        });
+
+        m_substream_url_box = add_field_row("Sub URL", tmp);
+        m_substream_url_box->set_placeholder("optional low-res grid stream");
+        m_substream_url_box->set_callback([this](const std::string &val) {
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->substream_url = val;
+                m_grid->sync_streams();
+                on_room_edited(false);
+            }
+            return true;
+        });
+
+        // Notes label + multi-line TextEditor
+        Label *notes_lbl = new Label(detail_card, "Notes", "sans", 13);
+        m_secondary_labels.push_back(notes_lbl);
+
+        m_notes_editor = new TextEditor(detail_card, TextEditor::Mode::RichText);
+        m_notes_editor->set_show_line_numbers(false);
+        m_notes_editor->set_padding(8);
+        m_notes_editor->set_min_height(92);
+        Style note_st = m_notes_editor->default_style();
+        note_st.fontSize = 14.0f;
+        m_notes_editor->set_default_style(note_st);
+        m_notes_editor->change_callback = [this]() {
+            if (m_suppress_callbacks) return;
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->notes = m_notes_editor->plain_text();
+                sync_selected_tree_row();
+                redraw();
+            }
+        };
+        detail_flex->set_flex_item(m_notes_editor, FlexLayout::FlexItem(1.0f, 1.0f, 92));
+
+        // Quick room controls row
+        Widget *actions = new Widget(detail_card);
+        auto *af = new FlexLayout(FlexDirection::Row,
+                                  JustifyContent::SpaceBetween,
+                                  AlignItems::Center, 0, 6);
+        actions->set_layout(af);
+
+        m_audio_btn = new Button(actions, "Audio", FA_VOLUME_MUTE);
+        m_audio_btn->set_flags(Button::ToggleButton);
+        m_audio_btn->set_font_size(13);
+        m_audio_btn->set_change_callback([this](bool on) {
+            if (m_suppress_callbacks) return;
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                if (on) {
+                    for (RoomInfo &other : m_rooms) {
+                        if (other.id != r->id) {
+                            other.audio_muted = true;
+                            other.talkback_active = false;
+                        }
+                    }
+                    r->audio_muted = false;
+                } else {
+                    r->audio_muted = true;
+                    r->talkback_active = false;
+                }
+                sync_detail_actions(*r);
+                m_grid->sync_audio();
+                redraw();
+            }
+        });
+        af->set_flex_item(m_audio_btn, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+
+        m_talk_btn = new Button(actions, "Talk", FA_MICROPHONE);
+        m_talk_btn->set_flags(Button::ToggleButton);
+        m_talk_btn->set_font_size(13);
+        m_talk_btn->set_change_callback([this](bool on) {
+            if (m_suppress_callbacks) return;
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->talkback_active = on;
+                if (on) {
+                    for (RoomInfo &other : m_rooms) {
+                        if (other.id != r->id) {
+                            other.audio_muted = true;
+                            other.talkback_active = false;
+                        }
+                    }
+                    r->audio_muted = false;
+                }
+                sync_detail_actions(*r);
+                m_grid->sync_audio();
+                redraw();
+            }
+        });
+        af->set_flex_item(m_talk_btn, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+
+        m_ack_btn = new Button(actions, "Ack Alert", FA_CHECK);
+        m_ack_btn->set_font_size(13);
+        m_ack_btn->set_callback([this]() {
+            if (RoomInfo *r = find_room(m_selected_id)) {
+                r->status = RoomStatus::Monitoring;
+                on_room_edited(false);
+            }
+        });
+        af->set_flex_item(m_ack_btn, FlexLayout::FlexItem(1.0f, 1.0f, 0));
+    }
+
+    void build_right_feeds(Widget *parent) {
+        m_grid = new FeedGridWidget(parent);
+        m_grid->set_min_width(420);
+        m_grid->on_select_room = [this](int room_id) {
+            select_room(room_id, false);
+        };
+        m_grid->on_toggle_spotlight = [this](int room_id, bool spotlight) {
+            select_room(room_id, false);
+            set_grid_mode(spotlight ? GridMode::Spotlight : m_restore_grid_mode);
+        };
+        m_grid->on_toggle_mute = [this](int room_id) {
+            if (RoomInfo *r = find_room(room_id)) {
+                bool unmuting = r->audio_muted;
+                if (unmuting) {
+                    for (RoomInfo &other : m_rooms) {
+                        if (other.id != r->id) {
+                            other.audio_muted = true;
+                            other.talkback_active = false;
+                        }
+                    }
+                    r->audio_muted = false;
+                } else {
+                    r->audio_muted = true;
+                    r->talkback_active = false;
+                }
+                if (m_selected_id != room_id)
+                    select_room(room_id, false, false);
+                else
+                    sync_detail_actions(*r);
+                m_grid->sync_audio();
+                redraw();
+            }
+        };
+    }
+
+    RoomInfo *find_room(int id) {
+        for (RoomInfo &r : m_rooms)
+            if (r.id == id) return &r;
+        return nullptr;
+    }
+
+    bool matches_filters(const RoomInfo &r) const {
+        if (!m_filter_unit.empty() && r.unit != m_filter_unit)
+            return false;
+        if (!m_filter_query.empty()) {
+            std::string q = to_lower_copy(m_filter_query);
+            auto has = [&](const std::string &field) {
+                return to_lower_copy(field).find(q) != std::string::npos;
+            };
+            if (!has(r.patient_name) && !has(r.unit) &&
+                !has(r.room_number) && !has(r.notes))
+                return false;
+        }
+        return true;
+    }
+
+    void rebuild_unit_filter_items() {
+        std::vector<std::string> units;
+        for (const RoomInfo &r : m_rooms) {
+            if (!r.unit.empty() &&
+                std::find(units.begin(), units.end(), r.unit) == units.end())
+                units.push_back(r.unit);
+        }
+        std::sort(units.begin(), units.end());
+        m_unit_options.clear();
+        m_unit_options.push_back("All Units");
+        for (const auto &u : units)
+            m_unit_options.push_back(u);
+
+        int sel = 0;
+        for (size_t i = 1; i < m_unit_options.size(); ++i) {
+            if (m_unit_options[i] == m_filter_unit) {
+                sel = static_cast<int>(i);
+                break;
+            }
+        }
+        if (sel == 0)
+            m_filter_unit.clear();
+        m_unit_filter->set_items(m_unit_options);
+        m_unit_filter->set_selected_index(sel);
+    }
+
+    void rebuild_room_views(int prefer_select_id) {
+        m_suppress_callbacks = true;
+        m_room_tree->clear();
+
+        std::vector<const RoomInfo *> visible;
+        std::map<std::string, std::vector<const RoomInfo *>> by_unit;
+        for (const RoomInfo &r : m_rooms) {
+            if (!matches_filters(r))
+                continue;
+            visible.push_back(&r);
+            std::string u = r.unit.empty() ? "Unassigned Unit" : r.unit;
+            by_unit[u].push_back(&r);
+        }
+
+        TreeItem *to_select = nullptr;
+        TreeItem *first_leaf = nullptr;
+        for (const auto &[unit_name, list] : by_unit) {
+            TreeItem *sec = m_room_tree->add_section(unit_name);
+            for (const RoomInfo *r : list) {
+                std::string title = "Rm " + r->room_number + "  —  " +
+                    (r->patient_name.empty() ? "Unassigned" : r->patient_name);
+                TreeItem *it = m_room_tree->add_item(sec, title, FA_VIDEO);
+                it->id = r->id;
+                it->detail = r->notes;
+                it->badge = status_label(r->status);
+                it->icon_color = status_color(r->status);
+                it->bold = (r->status == RoomStatus::Alert);
+                if (!first_leaf) first_leaf = it;
+                if (r->id == prefer_select_id) to_select = it;
+            }
+        }
+
+        if (!to_select)
+            to_select = first_leaf;
+
+        m_selected_id = to_select ? static_cast<int>(to_select->id) : -1;
+        if (to_select)
+            m_room_tree->select(to_select, false);
+
+        m_grid->set_rooms(visible);
+        m_grid->set_selected_room_id(m_selected_id);
+
+        m_suppress_callbacks = false;
+
+        load_selected_into_form();
+        update_status_summary(visible.size());
+        redraw();
+    }
+
+    void sync_selected_tree_row() {
+        const RoomInfo *r = find_room(m_selected_id);
+        if (!r) return;
+        if (TreeItem *it = m_room_tree->find_item(r->id)) {
+            it->text = "Rm " + r->room_number + "  —  " +
+                (r->patient_name.empty() ? "Unassigned" : r->patient_name);
+            it->detail = r->notes;
+            it->badge = status_label(r->status);
+            it->icon_color = status_color(r->status);
+            it->bold = (r->status == RoomStatus::Alert);
+            m_room_tree->refresh();
+        }
+    }
+
+    void select_room(int room_id, bool scroll_grid, bool solo_audio = true) {
+        m_selected_id = room_id;
+        if (solo_audio) {
+            // Mute every other stream and play audio only for the clicked room.
+            for (RoomInfo &r : m_rooms) {
+                if (r.id == room_id &&
+                    (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert)) {
+                    r.audio_muted = false;
+                } else {
+                    r.audio_muted = true;
+                    r.talkback_active = false;
+                }
+            }
+        }
+        m_suppress_callbacks = true;
+        if (TreeItem *it = m_room_tree->find_item(room_id)) {
+            m_room_tree->select(it, false);
+            m_room_tree->ensure_visible(it);
+        }
+        m_suppress_callbacks = false;
+
+        m_grid->set_selected_room_id(room_id);
+        if (scroll_grid)
+            m_grid->ensure_room_visible(room_id);
+        m_grid->sync_audio();
+
+        load_selected_into_form();
+        redraw();
+    }
+
+    void load_selected_into_form() {
+        m_suppress_callbacks = true;
+        const RoomInfo *r = find_room(m_selected_id);
+        const bool has = (r != nullptr);
+
+        m_remove_btn->set_enabled(has);
+        m_name_box->set_enabled(has);
+        m_unit_box->set_enabled(has);
+        m_room_no_box->set_enabled(has);
+        m_status_drop->set_enabled(has);
+        m_stream_url_box->set_enabled(has);
+        m_substream_url_box->set_enabled(has);
+        m_notes_editor->set_read_only(!has);
+        m_audio_btn->set_enabled(has);
+        m_talk_btn->set_enabled(has);
+
+        if (r) {
+            m_detail_title->set_caption("Room " + r->room_number + " Details");
+            m_detail_status_lbl->set_caption(status_label(r->status));
+            m_detail_status_lbl->set_color(status_color(r->status));
+            m_name_box->set_value(r->patient_name);
+            m_unit_box->set_value(r->unit);
+            m_room_no_box->set_value(r->room_number);
+            m_status_drop->set_selected_index(static_cast<int>(r->status));
+            m_stream_url_box->set_value(r->stream_url);
+            m_substream_url_box->set_value(r->substream_url);
+            Style st = m_notes_editor->default_style();
+            st.fgColor = m_theme->m_text_color;
+            m_notes_editor->set_default_style(st);
+            m_notes_editor->set_plain_text(r->notes, &st);
+            sync_detail_actions(*r);
+        } else {
+            m_detail_title->set_caption("No Room Selected");
+            m_detail_status_lbl->set_caption("");
+            m_name_box->set_value("");
+            m_unit_box->set_value("");
+            m_room_no_box->set_value("");
+            m_stream_url_box->set_value("");
+            m_substream_url_box->set_value("");
+            m_notes_editor->set_plain_text("");
+            m_ack_btn->set_enabled(false);
+        }
+        m_suppress_callbacks = false;
+    }
+
+    void sync_detail_actions(const RoomInfo &r) {
+        bool prev = m_suppress_callbacks;
+        m_suppress_callbacks = true;
+        m_audio_btn->set_pushed(!r.audio_muted);
+        m_audio_btn->set_icon(r.audio_muted ? FA_VOLUME_MUTE : FA_VOLUME_UP);
+        m_audio_btn->set_caption(r.audio_muted ? "Muted" : "Audio On");
+        m_talk_btn->set_pushed(r.talkback_active);
+        m_talk_btn->set_caption(r.talkback_active ? "Talking" : "Talk");
+        m_ack_btn->set_enabled(r.status == RoomStatus::Alert);
+        m_suppress_callbacks = prev;
+    }
+
+    void on_room_edited(bool regroup) {
+        if (regroup) {
+            rebuild_room_views(m_selected_id);
+        } else {
+            sync_selected_tree_row();
+            m_grid->sync_streams();
+            load_selected_into_form();
+            size_t vis = 0;
+            for (const RoomInfo &r : m_rooms)
+                if (matches_filters(r)) ++vis;
+            update_status_summary(vis);
+            redraw();
+        }
+    }
+
+    void set_grid_mode(GridMode mode) {
+        if (mode != GridMode::Spotlight)
+            m_restore_grid_mode = mode;
+        m_grid->set_grid_mode(mode);
+
+        m_btn_grid_spot->set_pushed(mode == GridMode::Spotlight);
+        m_btn_grid_2x2->set_pushed(mode == GridMode::Grid2x2);
+        m_btn_grid_3x3->set_pushed(mode == GridMode::Grid3x3);
+        m_btn_grid_auto->set_pushed(mode == GridMode::Auto);
+
+        size_t vis = 0;
+        for (const RoomInfo &r : m_rooms)
+            if (matches_filters(r)) ++vis;
+        update_status_summary(vis);
+        redraw();
+    }
+
+    void add_new_room() {
+        RoomInfo r;
+        r.id = m_next_id++;
+        r.patient_name = "New Patient";
+        r.unit = m_filter_unit.empty() ? "ICU-North" : m_filter_unit;
+        r.room_number = std::to_string(420 + (r.id % 80));
+        r.notes = "Standard fall-risk visual monitoring.";
+        r.status = RoomStatus::Monitoring;
+        r.audio_muted = true;
+        r.feed_variant = r.id;
+        m_rooms.push_back(std::move(r));
+        int new_id = m_rooms.back().id;
+        rebuild_unit_filter_items();
+        rebuild_room_views(new_id);
+        m_grid->ensure_room_visible(new_id);
+    }
+
+    void remove_selected_room() {
+        if (m_selected_id < 0)
+            return;
+        auto it = std::find_if(m_rooms.begin(), m_rooms.end(),
+                               [&](const RoomInfo &r) { return r.id == m_selected_id; });
+        if (it == m_rooms.end())
+            return;
+        size_t idx = static_cast<size_t>(std::distance(m_rooms.begin(), it));
+        m_rooms.erase(it);
+        int next_id = -1;
+        if (!m_rooms.empty())
+            next_id = m_rooms[std::min(idx, m_rooms.size() - 1)].id;
+        rebuild_unit_filter_items();
+        rebuild_room_views(next_id);
+    }
+
+    void mute_all_rooms() {
+        for (RoomInfo &r : m_rooms) {
+            r.audio_muted = true;
+            r.talkback_active = false;
+        }
+        if (const RoomInfo *r = find_room(m_selected_id))
+            sync_detail_actions(*r);
+        m_grid->sync_audio();
+        redraw();
+    }
+
+    void toggle_theme() {
+        bool to_light = (m_theme->mode() == ThemeMode::Dark);
+        set_theme_mode(to_light ? ThemeMode::Light : ThemeMode::Dark);
+        m_theme->m_split_divider_width = 2;
+        m_theme_btn->set_glyph(to_light ? FA_MOON : FA_SUN);
+        sync_theme_colors();
+        load_selected_into_form();
+        redraw();
+    }
+
+    void sync_theme_colors() {
+        bool dark = (m_theme->mode() == ThemeMode::Dark);
+        for (Label *l : m_heading_labels)   l->set_color(m_theme->m_text_heading);
+        for (Label *l : m_secondary_labels) l->set_color(m_theme->m_text_secondary);
+        for (Label *l : m_muted_labels)     l->set_color(m_theme->m_text_muted);
+        if (m_notes_editor) {
+            m_notes_editor->set_background_color(
+                dark ? Color(24, 28, 35, 255) : Color(244, 246, 250, 255));
+            m_notes_editor->set_caret_color(m_theme->m_accent_color);
+            Style st = m_notes_editor->default_style();
+            st.fgColor = m_theme->m_text_color;
+            m_notes_editor->set_default_style(st);
+        }
+    }
+
+    void update_status_summary(size_t shown_count) {
+        m_last_shown_count = shown_count;
+        int alerts = 0;
+        int live = 0;
+        for (const RoomInfo &r : m_rooms) {
+            if (r.status == RoomStatus::Alert) ++alerts;
+            if (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert) ++live;
+        }
+        m_room_count_lbl->set_caption(std::to_string(shown_count) + " / " +
+                                      std::to_string(m_rooms.size()));
+
+        const char *mode_name = "Auto";
+        switch (m_grid->grid_mode()) {
+        case GridMode::Auto:      mode_name = "Auto"; break;
+        case GridMode::Grid2x2:   mode_name = "2x2"; break;
+        case GridMode::Grid3x2:   mode_name = "3x2"; break;
+        case GridMode::Grid3x3:   mode_name = "3x3"; break;
+        case GridMode::Spotlight: mode_name = "Spotlight (Esc to return)"; break;
+        }
+
+        int streaming = 0, hw = 0, zc = 0, configured = 0;
+        m_grid->live_stream_summary(streaming, hw, zc, configured);
+        m_last_streaming = streaming;
+        m_last_hw = hw;
+        m_last_zc = zc;
+        m_last_configured = configured;
+        std::string rtsp_info;
+        if (configured > 0) {
+            std::string dec = (streaming > 0)
+                ? (hw > 0 ? RtspStream::detected_hw_backend() : "SW")
+                : RtspStream::detected_hw_backend();
+            if (zc > 0)
+                dec += "+ZC";
+            rtsp_info = "  ·  RTSP: " + std::to_string(streaming) + "/" +
+                        std::to_string(configured) + " (" + dec + ")";
+        }
+
+        m_status_bar->set_alert_count(alerts);
+        m_status_bar->set_left(std::to_string(live) + " active feeds  ·  " +
+                               std::to_string(shown_count) + " shown  ·  Layout: " + mode_name +
+                               rtsp_info);
+        m_status_bar->set_right("Double-click any feed to spotlight  ·  Ctrl+T theme");
+    }
+
+    std::vector<RoomInfo> m_rooms;
+    int m_next_id = 1;
+    int m_selected_id = -1;
+    bool m_suppress_callbacks = false;
+
+    std::string m_filter_unit;
+    std::string m_filter_query;
+    std::vector<std::string> m_unit_options;
+    GridMode m_restore_grid_mode = GridMode::Auto;
+
+    ToolbarButton *m_remove_btn = nullptr;
+    ToolbarButton *m_btn_grid_spot = nullptr;
+    ToolbarButton *m_btn_grid_2x2 = nullptr;
+    ToolbarButton *m_btn_grid_3x3 = nullptr;
+    ToolbarButton *m_btn_grid_auto = nullptr;
+    ToolbarButton *m_mute_all_btn = nullptr;
+    ToolbarButton *m_theme_btn = nullptr;
+    Dropdown *m_unit_filter = nullptr;
+    TextBox *m_search_box = nullptr;
+
+    Label *m_room_count_lbl = nullptr;
+    TreeListView *m_room_tree = nullptr;
+    Label *m_detail_title = nullptr;
+    Label *m_detail_status_lbl = nullptr;
+    TextBox *m_name_box = nullptr;
+    TextBox *m_unit_box = nullptr;
+    TextBox *m_room_no_box = nullptr;
+    Dropdown *m_status_drop = nullptr;
+    TextBox *m_stream_url_box = nullptr;
+    TextBox *m_substream_url_box = nullptr;
+    TextEditor *m_notes_editor = nullptr;
+    Button *m_audio_btn = nullptr;
+    Button *m_talk_btn = nullptr;
+    Button *m_ack_btn = nullptr;
+
+    FeedGridWidget *m_grid = nullptr;
+    StatusBar *m_status_bar = nullptr;
+    size_t m_last_shown_count = 0;
+    int m_last_streaming = -1;
+    int m_last_hw = -1;
+    int m_last_zc = -1;
+    int m_last_configured = -1;
+    std::vector<Label *> m_heading_labels;
+    std::vector<Label *> m_secondary_labels;
+    std::vector<Label *> m_muted_labels;
+};
+
+int main(int argc, char **argv) {
+    std::string override_url;
+    std::string all_rooms_url;
+    std::string substream_url;
+    int requested_rooms = 0;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if ((arg == "--url" || arg == "-u") && i + 1 < argc) {
+            override_url = argv[++i];
+        } else if (arg == "--all" && i + 1 < argc) {
+            all_rooms_url = argv[++i];
+        } else if (arg == "--substream" && i + 1 < argc) {
+            substream_url = argv[++i];
+        } else if (arg == "--rooms" && i + 1 < argc) {
+            requested_rooms = std::atoi(argv[++i]);
+        }
+    }
+
+    try {
+        RtspStream::global_init();
+        nanogui::init();
+        {
+            ref<SafeWatchApp> app = new SafeWatchApp(override_url, all_rooms_url,
+                                                     substream_url, requested_rooms);
+            app->dec_ref();
+            app->set_visible(true);
+            app->draw_all();
+            // Refresh ~30 FPS so live RTSP camera feeds, timestamps, and alert pulse run smoothly.
+            nanogui::mainloop(33);
+        }
+        nanogui::shutdown();
+        RtspStream::global_shutdown();
+    } catch (const std::exception &e) {
+        std::cerr << "SafeWatch error: " << e.what() << std::endl;
+        return -1;
+    }
+    return 0;
+}

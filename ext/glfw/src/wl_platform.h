@@ -476,6 +476,7 @@ typedef struct _GLFWlibraryWayland
     int32_t                     keyRepeatRate;
     int32_t                     keyRepeatDelay;
     int                         keyRepeatScancode;
+    int                         emptyEventPipe[2];
 
     char*                       clipboardString;
     short int                   keycodes[256];

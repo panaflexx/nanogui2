@@ -1213,13 +1213,14 @@ static void handleEvents(double* timeout)
 #endif
 
     GLFWbool event = GLFW_FALSE;
-    enum { DISPLAY_FD, KEYREPEAT_FD, CURSOR_FD, LIBDECOR_FD };
+    enum { DISPLAY_FD, KEYREPEAT_FD, CURSOR_FD, LIBDECOR_FD, EMPTY_FD };
     struct pollfd fds[] =
     {
         [DISPLAY_FD] = { wl_display_get_fd(_glfw.wl.display), POLLIN },
         [KEYREPEAT_FD] = { _glfw.wl.keyRepeatTimerfd, POLLIN },
         [CURSOR_FD] = { _glfw.wl.cursorTimerfd, POLLIN },
-        [LIBDECOR_FD] = { -1, POLLIN }
+        [LIBDECOR_FD] = { -1, POLLIN },
+        [EMPTY_FD] = { _glfw.wl.emptyEventPipe[0], POLLIN }
     };
 
     if (_glfw.wl.libdecor.context)
@@ -1296,6 +1297,18 @@ static void handleEvents(double* timeout)
         {
             if (libdecor_dispatch(_glfw.wl.libdecor.context, 0) > 0)
                 event = GLFW_TRUE;
+        }
+
+        if (fds[EMPTY_FD].revents & POLLIN)
+        {
+            for (;;)
+            {
+                char dummy[64];
+                const ssize_t result = read(_glfw.wl.emptyEventPipe[0], dummy, sizeof(dummy));
+                if (result == 0 || (result == -1 && errno != EINTR))
+                    break;
+            }
+            event = GLFW_TRUE;
         }
     }
 }
@@ -2700,8 +2713,16 @@ void _glfwWaitEventsTimeoutWayland(double timeout)
 
 void _glfwPostEmptyEventWayland(void)
 {
-    wl_display_sync(_glfw.wl.display);
-    flushDisplay();
+    if (_glfw.wl.emptyEventPipe[1] < 0)
+        return;
+
+    for (;;)
+    {
+        const char byte = 0;
+        const ssize_t result = write(_glfw.wl.emptyEventPipe[1], &byte, 1);
+        if (result == 1 || (result == -1 && errno != EINTR))
+            break;
+    }
 }
 
 void _glfwGetCursorPosWayland(_GLFWwindow* window, double* xpos, double* ypos)

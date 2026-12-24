@@ -110,7 +110,8 @@ public:
            would paint menubar chrome and the (empty) caption over the
            chevron chrome drawn below. */
         if (!m_popup->visible()) {
-            set_pushed(false);
+            if (m_pushed)
+                set_pushed(false);
         } else {
             update_popup_geometry();
             m_popup->perform_layout(ctx);
