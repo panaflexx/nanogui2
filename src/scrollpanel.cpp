@@ -135,8 +135,10 @@ bool ScrollPanel::keyboard_event(int key, int scancode, int action, int modifier
         for (Widget *w = leaf ? leaf->parent() : nullptr; w; w = w->parent())
             if (w == this) { inside = true; break; }
         if (inside && leaf->focused() &&
-            leaf->keyboard_event(key, scancode, action, modifiers))
+            leaf->keyboard_event(key, scancode, action, modifiers)) {
+            leaf->propagate_cache_dirty();
             return true;
+        }
     }
 
     const float range_y = (float) (m_child_preferred_size.y() - m_size.y());

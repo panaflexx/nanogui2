@@ -1,0 +1,92 @@
+/*
+ * fourty-two/net.h — libcurl-backed HTTP/HTTPS/file/about networking layer
+ * with shared cookies/DNS/TLS sessions and an async worker thread pool.
+ */
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace ft {
+
+struct NetRequest {
+    std::string url;
+    std::string method = "GET";
+    std::string body;
+    std::string referer;
+    std::string content_type;
+    std::vector<std::pair<std::string, std::string>> headers;
+    int         timeout_sec = 20;
+    size_t      max_bytes   = 32u * 1024u * 1024u;
+
+    // Optional streaming hooks (invoked on worker thread during fetch_sync/fetch_async)
+    std::shared_ptr<std::atomic<bool>> abort_flag;
+    std::function<void(int status, const std::string &final_url,
+                       const std::vector<std::pair<std::string, std::string>> &headers)> on_headers;
+    std::function<void(const char *data, size_t len)> on_chunk;
+};
+
+struct NetResponse {
+    bool        ok = false;
+    int         status = 0;
+    std::string final_url;
+    std::string content_type;
+    std::string body;
+    std::string error;
+    double      elapsed_ms = 0.0;
+    std::vector<std::pair<std::string, std::string>> headers;
+
+    std::string header(const std::string &name_lower) const;
+};
+
+/* Global curl init/cleanup + shared cookie/DNS/SSL session store. */
+class NetClient {
+public:
+    explicit NetClient(int worker_threads = 6, std::string cookie_path = default_cookie_path());
+    ~NetClient();
+
+    static std::string default_cookie_path();
+
+    NetClient(const NetClient &) = delete;
+    NetClient &operator=(const NetClient &) = delete;
+
+    /* Blocking fetch (safe from any thread). Supports http/https/file/data/about. */
+    NetResponse fetch_sync(const NetRequest &req);
+    NetResponse get_sync(const std::string &url, const std::string &referer = "");
+
+    /* Async fetch on worker pool. Callback runs on worker thread — caller
+     * marshals to GUI thread via nanogui::async() + glfwPostEmptyEvent(). */
+    void fetch_async(NetRequest req, std::function<void(NetResponse)> cb);
+
+    /* Built-in about:* page HTML generator. */
+    static bool builtin_page(const std::string &url, NetResponse &resp);
+
+private:
+    struct Job {
+        NetRequest req;
+        std::function<void(NetResponse)> cb;
+    };
+
+    void worker_loop();
+
+    void *m_share = nullptr; // CURLSH*
+    std::mutex m_share_mtx;  // serializes CURLSH lock callbacks
+    std::string m_cookie_path;
+    bool        m_cookies_loaded = false;
+
+    std::mutex m_q_mtx;
+    std::condition_variable m_q_cv;
+    std::deque<Job> m_queue;
+    std::atomic<bool> m_stop{false};
+    std::vector<std::thread> m_workers;
+};
+
+} // namespace ft

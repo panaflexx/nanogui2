@@ -1536,6 +1536,70 @@ if (NANOGUI_BUILD_EXAMPLES)
       RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}/bin
       RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_CURRENT_BINARY_DIR}/bin)
 
+  # ---- Fourty-Two: web browser (NanoGUI + Gumbo + libcurl + QuickJS-NG) ----
+  find_package(CURL QUIET)
+  if (CURL_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ext/quickjs-ng/CMakeLists.txt")
+    if (NOT TARGET qjs)
+      set(_FT_BUILD_SHARED_SAVED ${BUILD_SHARED_LIBS})
+      set(BUILD_SHARED_LIBS OFF)
+      set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+      set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+      set(QJS_BUILD_WERROR   OFF CACHE BOOL "" FORCE)
+      set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+      add_subdirectory(ext/quickjs-ng EXCLUDE_FROM_ALL)
+      set(BUILD_SHARED_LIBS ${_FT_BUILD_SHARED_SAVED})
+    endif()
+
+    add_executable(fourty_two
+        fourty-two/main.cpp
+        fourty-two/url.cpp
+        fourty-two/net.cpp
+        fourty-two/dom.cpp
+        fourty-two/css.cpp
+        fourty-two/js_quickjs.cpp
+        fourty-two/page_view.cpp
+        fourty-two/svg_raster.cpp
+        fourty-two/browser_tab.cpp
+        fourty-two/browser_app.cpp
+        pagemade/src/plugin/xml.cpp
+        pagemade/src/plugin/svg_import.cpp
+        pagemade/src/geometry.cpp)
+    target_include_directories(fourty_two PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/fourty-two
+        ${CMAKE_CURRENT_SOURCE_DIR}/pagemade/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/ext/quickjs-ng
+        ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fourty_two PRIVATE
+        nanogui gumbo qjs CURL::libcurl ${NANOGUI_LIBS})
+
+    if (PkgConfig_FOUND)
+      pkg_check_modules(FT_LIBWEBP QUIET libwebp)
+    endif()
+    if (FT_LIBWEBP_FOUND)
+      target_compile_definitions(fourty_two PRIVATE FT_HAVE_WEBP=1)
+      target_include_directories(fourty_two PRIVATE ${FT_LIBWEBP_INCLUDE_DIRS})
+      target_link_directories(fourty_two PRIVATE ${FT_LIBWEBP_LIBRARY_DIRS})
+      target_link_libraries(fourty_two PRIVATE ${FT_LIBWEBP_LIBRARIES})
+    endif()
+
+    if (LIBHEIF_FOUND)
+      target_compile_definitions(fourty_two PRIVATE FT_HAVE_HEIF=1 NMAIL_HAVE_HEIF=1)
+      target_include_directories(fourty_two PRIVATE ${LIBHEIF_INCLUDE_DIRS})
+      target_link_directories(fourty_two PRIVATE ${LIBHEIF_LIBRARY_DIRS})
+      target_link_libraries(fourty_two PRIVATE ${LIBHEIF_LIBRARIES})
+    endif()
+
+    set_target_properties(fourty_two PROPERTIES
+        OUTPUT_NAME fourty-two
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_CURRENT_BINARY_DIR}/bin
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}/bin
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_CURRENT_BINARY_DIR}/bin)
+    message(STATUS "fourty-two: browser enabled (libcurl + QuickJS-NG).")
+  else()
+    message(STATUS "fourty-two: skipped (requires libcurl and ext/quickjs-ng).")
+  endif()
+
   # Copy icons for example application
   file(COPY resources/icons DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 endif()

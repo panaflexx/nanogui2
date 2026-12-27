@@ -361,6 +361,7 @@ bool TextBox::mouse_button_event(const Vector2i &p, int button, bool down,
                leave the cursor at position 0 after every click. */
             m_mouse_drag_pos = Vector2i(-1, -1);
         }
+        propagate_cache_dirty();
         return true;
     } else if (m_spinnable && !focused()) {
         if (down) {
@@ -411,8 +412,10 @@ bool TextBox::mouse_drag_event(const Vector2i &p, const Vector2i &/* rel */,
     m_mouse_pos = p;
     m_mouse_drag_pos = p;
 
-    if (m_editable && focused())
+    if (m_editable && focused()) {
+        propagate_cache_dirty();
         return true;
+    }
     return false;
 }
 
@@ -545,6 +548,7 @@ bool TextBox::keyboard_event(int key, int /* scancode */, int action, int modifi
 
             m_valid_format =
                 (m_value_temp == "") || check_format(m_value_temp, m_format);
+            propagate_cache_dirty();
         }
 
         return true;
@@ -564,6 +568,7 @@ bool TextBox::keyboard_character_event(unsigned int codepoint) {
         m_cursor_pos++;
 
         m_valid_format = (m_value_temp == "") || check_format(m_value_temp, m_format);
+        propagate_cache_dirty();
 
         return true;
     }

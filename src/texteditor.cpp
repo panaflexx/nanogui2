@@ -304,6 +304,7 @@ void TextEditor::set_caret(Position p, bool extend_selection) {
         m_typing_style_active = false;
     }
     if (caret_callback) caret_callback(m_caret);
+    propagate_cache_dirty();
 }
 
 void TextEditor::select_word(Position p) {
@@ -593,6 +594,7 @@ void TextEditor::fire_changed() {
     if (m_doc) m_doc->markLayoutDirty();
     if (change_callback) change_callback();
     if (caret_callback) caret_callback(m_caret);
+    propagate_cache_dirty();
 }
 
 void TextEditor::insert_text(const std::string& s) {

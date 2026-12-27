@@ -1,0 +1,2261 @@
+/*
+ * fourty-two/page_view.cpp — DomDocument -> NanoGUI widget tree builder,
+ * viewport-culled painter, HTML forms, and event dispatch.
+ */
+#include "page_view.h"
+#include "url.h"
+
+#include <nanogui/button.h>
+#include <nanogui/checkbox.h>
+#include <nanogui/layout.h>
+#include <nanogui/menu.h>
+#include <nanogui/screen.h>
+#include <nanogui/scrollpanel.h>
+#include <nanogui/textbox.h>
+#include <nanogui/zoomscrollpanel.h>
+#include <GLFW/glfw3.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+
+namespace ft {
+
+using namespace nanogui;
+
+static Vector2i visual_screen_pos(const Widget *w, const Vector2i &logical_abs) {
+    const ZoomScrollPanel *zsp = nullptr;
+    for (const Widget *p = w; p && !zsp; p = p->parent())
+        zsp = dynamic_cast<const ZoomScrollPanel *>(p);
+    if (!zsp) return logical_abs;
+    Vector2i zsp_abs = zsp->absolute_position();
+    Vector2i rel = logical_abs - zsp_abs;
+    double z = zsp->zoom();
+    auto pan = zsp->pan_offset();
+    return zsp_abs + Vector2i(
+        (int)std::lround(pan.x() + rel.x() * z),
+        (int)std::lround(pan.y() + rel.y() * z));
+}
+
+class PageBlock;
+static std::string ancestor_block_link(const Widget *from);
+
+// ---------------------------------------------------------------------------
+// PageText: renders a nanogui::Document (paragraphs, styled runs, links, imgs)
+// ---------------------------------------------------------------------------
+class PageText : public Widget {
+public:
+    Document    m_doc;
+    NVGcolor    m_bg = nvgRGBA(0, 0, 0, 0);
+    int         m_measured_w = -1;
+    int         m_measured_h = 0;
+    int         m_natural_w  = -1;
+    std::unordered_map<std::string, DomNode *> m_link_nodes;
+
+    PageText(Widget *parent, Document &&doc, NVGcolor bg = nvgRGBA(0, 0, 0, 0))
+        : Widget(parent), m_doc(std::move(doc)), m_bg(bg) {
+        set_live(true);
+    }
+
+    PageView *owner() const {
+        for (const Widget *p = parent(); p; p = p->parent())
+            if (auto *pv = dynamic_cast<const PageView *>(p))
+                return const_cast<PageView *>(pv);
+        return nullptr;
+    }
+
+    void measure(NVGcontext *ctx, int w) {
+        w = std::max(w, 16);
+        if (w == m_measured_w && m_measured_h > 0 && !m_doc.layoutDirty())
+            return;
+        m_doc.contentWidth = (float)w;
+        m_doc.markLayoutDirty();
+        m_doc.layout_only = true;
+        m_doc.draw(ctx, 0.f, 0.f);
+        m_doc.layout_only = false;
+        m_measured_h = (int)std::ceil(m_doc.last_drawn_height);
+        m_measured_w = w;
+    }
+
+    int parent_content_w() const {
+        const Widget *p = parent();
+        if (!p || p->size().x() <= 0) return 0;
+        int cw = p->size().x();
+        if (auto *fl = dynamic_cast<const FlexLayout *>(p->layout()))
+            cw -= 2 * fl->margin() + fl->padding_x() + fl->padding_right();
+        return std::max(cw, 16);
+    }
+
+    Vector2i preferred_size(NVGcontext *ctx) const override {
+        return preferred_size_for_width(ctx, parent_content_w());
+    }
+
+    Vector2i preferred_size_for_width(NVGcontext *ctx, int avail_w) const override {
+        int cap = avail_w > 16 ? avail_w : 760;
+        PageText *self = const_cast<PageText *>(this);
+        if (self->m_natural_w < 0) {
+            int n = ctx ? (int)std::ceil(self->m_doc.measure_natural_width(ctx)) : 0;
+            if (n > 0) n += 4;
+            self->m_natural_w = std::max(n, 1);
+        }
+        bool stretch_col = false;
+        if (parent()) {
+            if (auto *fl = dynamic_cast<const FlexLayout *>(parent()->layout())) {
+                FlexDirection d = fl->direction();
+                stretch_col = (d == FlexDirection::Column || d == FlexDirection::ColumnReverse) &&
+                              fl->align_items() == AlignItems::Stretch;
+            }
+        }
+        int w = (stretch_col && avail_w > 16)
+                    ? cap
+                    : std::min(std::max(self->m_natural_w, 16), cap);
+        self->measure(ctx, w);
+        return Vector2i(std::min(self->m_natural_w, cap), std::max(m_measured_h, 1));
+    }
+
+    void draw(NVGcontext *ctx) override {
+        if (nvgIsRecordingDisplayList(ctx)) return;
+        float x = (float)m_pos.x(), y = (float)m_pos.y();
+        if (m_bg.a > 0.f) {
+            nvgBeginPath(ctx);
+            nvgRect(ctx, x, y, (float)m_size.x(), (float)m_size.y());
+            nvgFillColor(ctx, m_bg);
+            nvgFill(ctx);
+        }
+        int w = std::max(m_size.x(), 16);
+        if (w != m_measured_w || m_doc.layoutDirty() || m_doc.m_rich_layout.empty()) {
+            nvgSave(ctx);
+            nvgResetTransform(ctx);
+            measure(ctx, w);
+            nvgRestore(ctx);
+        }
+        m_doc.contentWidth = (float)w;
+        m_doc.draw(ctx, x, y);
+
+        int h = (int)std::ceil(m_doc.last_drawn_height);
+        if (w != m_measured_w || h != m_measured_h) {
+            m_measured_w = w;
+            m_measured_h = h;
+            if (PageView *pv = owner()) pv->request_reflow();
+        }
+    }
+
+    std::string hit_url(const Vector2i &p) const {
+        if (m_doc.m_rich_layout.empty()) return {};
+        float x = (float)p.x() - (float)m_pos.x() + m_doc.m_layout_origin_x;
+        float y = (float)p.y() - (float)m_pos.y() + m_doc.m_layout_origin_y;
+        for (const auto &rl : m_doc.m_rich_layout) {
+            if (y >= rl.y_top - 2 && y < rl.y_bottom + 2) {
+                if (rl.para_idx < m_doc.paragraphs.size()) {
+                    const auto &para = m_doc.paragraphs[rl.para_idx];
+                    if (para->isImage && !para->linkUrl.empty())
+                        return para->linkUrl;
+                }
+                for (const auto &w : rl.words) {
+                    if (!w.linkUrl.empty() && x >= w.x - 2 && x < w.x + w.advance + 2)
+                        return w.linkUrl;
+                }
+                break;
+            }
+        }
+        return {};
+    }
+
+    std::string hit_image(const Vector2i &p) const {
+        if (m_doc.m_rich_layout.empty()) return {};
+        float x = (float)p.x() - (float)m_pos.x() + m_doc.m_layout_origin_x;
+        float y = (float)p.y() - (float)m_pos.y() + m_doc.m_layout_origin_y;
+        for (const auto &rl : m_doc.m_rich_layout) {
+            if (y >= rl.y_top - 2 && y < rl.y_bottom + 2) {
+                if (rl.para_idx < m_doc.paragraphs.size()) {
+                    const auto &para = m_doc.paragraphs[rl.para_idx];
+                    if (para->isImage && !para->image_src.empty())
+                        return para->image_src;
+                    // Inline image run?
+                    for (const auto &w : rl.words) {
+                        if (w.image > 0 && x >= w.x - 2 && x < w.x + w.advance + 2) {
+                            for (const auto &r : para->runs) {
+                                if (r.isImageRun && r.image == w.image && !r.image_src.empty())
+                                    return r.image_src;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        return {};
+    }
+
+    bool focus_event(bool) override { return false; }
+
+    bool mouse_motion_event(const Vector2i &p, const Vector2i &rel, int b, int m) override {
+        std::string u = hit_url(p);
+        if (u.empty()) u = ancestor_block_link(parent());
+        set_cursor(u.empty() ? Cursor::Arrow : Cursor::Hand);
+        if (PageView *pv = owner()) pv->notify_hover(u);
+        return !u.empty() || Widget::mouse_motion_event(p, rel, b, m);
+    }
+
+    bool mouse_enter_event(const Vector2i &p, bool enter) override {
+        if (!enter) {
+            set_cursor(Cursor::Arrow);
+            if (PageView *pv = owner()) pv->notify_hover("");
+        } else {
+            std::string u = hit_url(p);
+            if (u.empty()) u = ancestor_block_link(parent());
+            set_cursor(u.empty() ? Cursor::Arrow : Cursor::Hand);
+            if (PageView *pv = owner()) pv->notify_hover(u);
+        }
+        return Widget::mouse_enter_event(p, enter);
+    }
+
+    bool mouse_button_event(const Vector2i &p, int button, bool down, int mods) override {
+        if (down && button == GLFW_MOUSE_BUTTON_RIGHT) {
+            if (PageView *pv = owner()) {
+                ContextHit hit;
+                hit.image_url = hit_image(p);
+                hit.link_url = hit_url(p);
+                if (hit.link_url.empty()) hit.link_url = ancestor_block_link(parent());
+                Vector2i logical_abs = (parent() ? parent()->absolute_position() : Vector2i(0, 0)) + p;
+                hit.screen_pos = visual_screen_pos(this, logical_abs);
+                pv->notify_context_menu(hit);
+                return true;
+            }
+        }
+        if (down && button == GLFW_MOUSE_BUTTON_LEFT) {
+            // Unfocus any previously focused input (like URL bar) without drawing a
+            // focus ring around this paragraph.
+            if (Screen *s = screen()) s->update_focus(nullptr);
+            return false;
+        }
+        if (!down && (button == GLFW_MOUSE_BUTTON_LEFT || button == GLFW_MOUSE_BUTTON_MIDDLE)) {
+            std::string u = hit_url(p);
+            if (!u.empty()) {
+                if (PageView *pv = owner()) {
+                    bool new_tab = (button == GLFW_MOUSE_BUTTON_MIDDLE) ||
+                                   ((mods & SYSTEM_COMMAND_MOD) != 0);
+                    DomNode *an = nullptr;
+                    auto it = m_link_nodes.find(u);
+                    if (it != m_link_nodes.end()) an = it->second;
+                    pv->handle_link_click(an, u, new_tab);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// PageBlock: CSS box container (bg, border, radius, margin, clip, link/click)
+// ---------------------------------------------------------------------------
+class PageBlock : public Widget {
+public:
+    DomNode    *m_dom = nullptr;
+    NVGcolor    m_bg = nvgRGBA(0, 0, 0, 0);
+    float       m_radius = 0.0f;
+    float       m_border_t = 0, m_border_r = 0, m_border_b = 0, m_border_l = 0;
+    NVGcolor    m_border_color = nvgRGBA(0, 0, 0, 0);
+    int         m_bg_image = 0;
+    std::string m_bg_image_src;
+    std::string m_link_url;
+    bool        m_clip = false;
+    bool        m_is_button = false;
+    bool        m_is_submit = false;
+    int         m_mar_t = 0, m_mar_r = 0, m_mar_b = 0, m_mar_l = 0;
+
+    explicit PageBlock(Widget *parent, DomNode *dom = nullptr)
+        : Widget(parent), m_dom(dom) {
+        set_live(true);
+    }
+
+    PageView *owner() const {
+        for (const Widget *p = parent(); p; p = p->parent())
+            if (auto *pv = dynamic_cast<const PageView *>(p))
+                return const_cast<PageView *>(pv);
+        return nullptr;
+    }
+
+    Vector2i preferred_size(NVGcontext *ctx) const override {
+        return preferred_size_for_width(ctx, m_size.x() > 0 ? m_size.x() : 0);
+    }
+
+    Vector2i preferred_size_for_width(NVGcontext *ctx, int avail_w) const override {
+        int cap = avail_w;
+        if (m_max_size.x() > 0)
+            cap = (cap > 0) ? std::min(cap, m_max_size.x()) : m_max_size.x();
+        Vector2i p = (cap > 0)
+            ? Widget::preferred_size_for_width(ctx, cap)
+            : Widget::preferred_size(ctx);
+        if (m_min_size.x() > 0) p.x() = std::max(p.x(), m_min_size.x());
+        if (m_min_size.y() > 0) p.y() = std::max(p.y(), m_min_size.y());
+        if (m_max_size.x() > 0) p.x() = std::min(p.x(), m_max_size.x());
+        if (m_max_size.y() > 0) p.y() = std::min(p.y(), m_max_size.y());
+        return p;
+    }
+
+    void draw_box_bg(NVGcontext *ctx) {
+        float x = (float)m_pos.x(), y = (float)m_pos.y();
+        float w = (float)m_size.x(), h = (float)m_size.y();
+        if (w <= 0 || h <= 0) return;
+
+        float r = (m_radius > 0.f) ? std::min(m_radius, std::min(w, h) * 0.5f) : 0.f;
+        if (m_bg.a > 0.f) {
+            nvgBeginPath(ctx);
+            if (r > 0.f) nvgRoundedRect(ctx, x, y, w, h, r);
+            else         nvgRect(ctx, x, y, w, h);
+            nvgFillColor(ctx, m_bg);
+            nvgFill(ctx);
+        }
+        if (m_bg_image > 0) {
+            int iw = 0, ih = 0;
+            nvgImageSize(ctx, m_bg_image, &iw, &ih);
+            if (iw > 0 && ih > 0) {
+                float sx = w / (float)iw, sy = h / (float)ih;
+                float sc = std::min(sx, sy);
+                float dw = iw * sc, dh = ih * sc;
+                NVGpaint img = nvgImagePattern(ctx, x + (w - dw) * 0.5f, y + (h - dh) * 0.5f,
+                                               dw, dh, 0.f, m_bg_image, 1.f);
+                nvgBeginPath(ctx);
+                if (r > 0.f) nvgRoundedRect(ctx, x, y, w, h, r);
+                else         nvgRect(ctx, x, y, w, h);
+                nvgFillPaint(ctx, img);
+                nvgFill(ctx);
+            }
+        }
+        if (m_border_color.a > 0.f) {
+            bool uniform = (m_border_t > 0 && m_border_t == m_border_r &&
+                            m_border_t == m_border_b && m_border_t == m_border_l);
+            if (uniform) {
+                float bw = m_border_t;
+                nvgBeginPath(ctx);
+                if (r > 0.f)
+                    nvgRoundedRect(ctx, x + bw * 0.5f, y + bw * 0.5f,
+                                   std::max(0.f, w - bw), std::max(0.f, h - bw), r);
+                else
+                    nvgRect(ctx, x + bw * 0.5f, y + bw * 0.5f,
+                            std::max(0.f, w - bw), std::max(0.f, h - bw));
+                nvgStrokeWidth(ctx, bw);
+                nvgStrokeColor(ctx, m_border_color);
+                nvgStroke(ctx);
+            } else {
+                auto stroke_side = [&](float x0, float y0, float x1, float y1, float bw) {
+                    if (bw <= 0.f) return;
+                    nvgBeginPath(ctx);
+                    nvgMoveTo(ctx, x0, y0);
+                    nvgLineTo(ctx, x1, y1);
+                    nvgStrokeWidth(ctx, bw);
+                    nvgStrokeColor(ctx, m_border_color);
+                    nvgStroke(ctx);
+                };
+                stroke_side(x, y + m_border_t * 0.5f, x + w, y + m_border_t * 0.5f, m_border_t);
+                stroke_side(x, y + h - m_border_b * 0.5f, x + w, y + h - m_border_b * 0.5f, m_border_b);
+                stroke_side(x + m_border_l * 0.5f, y, x + m_border_l * 0.5f, y + h, m_border_l);
+                stroke_side(x + w - m_border_r * 0.5f, y, x + w - m_border_r * 0.5f, y + h, m_border_r);
+            }
+        }
+    }
+
+    void draw_culled(NVGcontext *ctx, int vis_y0, int vis_y1, bool cull) {
+        if (!m_visible) return;
+        draw_box_bg(ctx);
+        if (m_children.empty()) return;
+
+        nvgSave(ctx);
+        if (m_clip)
+            nvgIntersectScissor(ctx, (float)m_pos.x(), (float)m_pos.y(),
+                                (float)m_size.x(), (float)m_size.y());
+        nvgTranslate(ctx, (float)m_pos.x(), (float)m_pos.y());
+        int c_y0 = vis_y0 - m_pos.y();
+        int c_y1 = vis_y1 - m_pos.y();
+        for (Widget *child : m_children) {
+            if (!child->visible()) continue;
+            if (cull) {
+                int cy0 = child->position().y();
+                int cy1 = cy0 + child->size().y();
+                if (cy1 < c_y0 || cy0 > c_y1) continue;
+            }
+            if (auto *pb = dynamic_cast<PageBlock *>(child))
+                pb->draw_culled(ctx, c_y0, c_y1, cull);
+            else
+                child->draw(ctx);
+        }
+        nvgRestore(ctx);
+    }
+
+    void draw(NVGcontext *ctx) override {
+        draw_culled(ctx, 0, 0, false);
+    }
+
+    bool mouse_motion_event(const Vector2i &p, const Vector2i &rel, int b, int m) override {
+        bool handled = Widget::mouse_motion_event(p, rel, b, m);
+        if (!handled && (!m_link_url.empty() || m_is_button)) {
+            set_cursor(Cursor::Hand);
+            if (!m_link_url.empty()) {
+                if (PageView *pv = owner()) pv->notify_hover(m_link_url);
+            }
+            return true;
+        }
+        return handled;
+    }
+
+    bool focus_event(bool) override { return false; }
+
+    bool mouse_button_event(const Vector2i &p, int button, bool down, int mods) override {
+        // Dispatch to children directly without calling Widget::mouse_button_event(),
+        // which would request_focus() on non-interactive PageBlocks and draw a focus square.
+        for (auto it = m_children.rbegin(); it != m_children.rend(); ++it) {
+            Widget *child = *it;
+            if (child->visible() && child->contains(p - m_pos)) {
+                if (child->mouse_button_event(p - m_pos, button, down, mods))
+                    return true;
+            }
+        }
+        if (down && button == GLFW_MOUSE_BUTTON_RIGHT) {
+            if (PageView *pv = owner()) {
+                ContextHit hit;
+                if (!m_bg_image_src.empty() && m_bg_image_src.rfind("mask:#", 0) != 0)
+                    hit.image_url = m_bg_image_src;
+                hit.link_url = !m_link_url.empty() ? m_link_url : ancestor_block_link(parent());
+                Vector2i logical_abs = (parent() ? parent()->absolute_position() : Vector2i(0, 0)) + p;
+                hit.screen_pos = visual_screen_pos(this, logical_abs);
+                pv->notify_context_menu(hit);
+                return true;
+            }
+        }
+        if (down && button == GLFW_MOUSE_BUTTON_LEFT) {
+            if (m_is_button) return true;
+            if (Screen *s = screen()) s->update_focus(nullptr);
+            return false;
+        }
+        if (!down && (button == GLFW_MOUSE_BUTTON_LEFT || button == GLFW_MOUSE_BUTTON_MIDDLE)) {
+            if (!m_link_url.empty()) {
+                if (PageView *pv = owner()) {
+                    bool new_tab = (button == GLFW_MOUSE_BUTTON_MIDDLE) ||
+                                   ((mods & SYSTEM_COMMAND_MOD) != 0);
+                    pv->handle_link_click(m_dom, m_link_url, new_tab);
+                    return true;
+                }
+            } else if (button == GLFW_MOUSE_BUTTON_LEFT && m_dom) {
+                if (PageView *pv = owner()) {
+                    bool prevented = pv->dispatch_dom_event(m_dom, "click");
+                    if (m_is_button && !prevented && m_is_submit) {
+                        if (DomNode *form = m_dom->closest_tag("form"))
+                            pv->submit_form(form);
+                    }
+                    if (m_is_button) return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+static std::string ancestor_block_link(const Widget *from) {
+    for (const Widget *w = from; w; w = w->parent()) {
+        if (dynamic_cast<const PageView *>(w)) break;
+        if (auto *pb = dynamic_cast<const PageBlock *>(w))
+            if (!pb->m_link_url.empty()) return pb->m_link_url;
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Inline flow accumulator (builds one Document / PageText leaf)
+// ---------------------------------------------------------------------------
+struct InlineFlow {
+    Document  doc;
+    Paragraph *cur = nullptr;
+    bool      cur_has_text = false;
+    bool      pre = false;
+    TextAlignment align = TextAlignment::Left;
+    int       header_level = 0;
+    bool      pending_br = false;
+    std::unordered_map<std::string, DomNode *> link_nodes;
+
+    InlineFlow() {
+        doc.paragraphSpacing = 0.0f;
+        doc.lineSpacing = 1.0f;
+    }
+
+    Paragraph *para() {
+        if (!cur) {
+            cur = doc.addParagraph();
+            cur->alignment = align;
+            cur->headerLevel = header_level;
+            cur->softBreak = pending_br;
+            cur_has_text = false;
+            pending_br = false;
+        }
+        return cur;
+    }
+
+    void brk() { cur = nullptr; cur_has_text = false; pending_br = false; }
+
+    void line_break(const Style &st) {
+        if (!cur && !pending_br) return;
+        if (!cur) para()->addText(Text("", st));
+        brk();
+        pending_br = true;
+    }
+
+    void emit_text(const std::string &raw, const Style &st, DomNode *link_node = nullptr) {
+        std::string t;
+        if (pre || st.whiteSpace == WhiteSpace::Pre || st.whiteSpace == WhiteSpace::PreWrap) {
+            t = raw;
+        } else {
+            t.reserve(raw.size());
+            bool ws = false;
+            for (char c : raw) {
+                if (std::isspace((unsigned char)c)) {
+                    if (!ws) t += ' ';
+                    ws = true;
+                } else {
+                    t += c;
+                    ws = false;
+                }
+            }
+            if (!cur_has_text && !t.empty() && t.front() == ' ')
+                t.erase(0, 1);
+        }
+        if (t.empty()) return;
+        if (st.allCaps)
+            for (char &c : t) c = (char)std::toupper((unsigned char)c);
+        // Allow wrapping before '[' in adjacent citation chains like "snow.[1][2][page needed]"
+        if (cur && !cur->runs.empty() && !t.empty() && t[0] == '[') {
+            const std::string &prev = cur->runs.back().content;
+            if (!prev.empty() && !std::isspace((unsigned char)prev.back())) {
+                Text sp(" ", st);
+                sp.style.fontSize = std::min(st.fontSize * 0.25f, 3.f);
+                cur->addText(sp);
+            }
+        }
+        Text run(t, st);
+        if (!st.linkUrl.empty()) {
+            run.linkUrl = st.linkUrl;
+            if (link_node) link_nodes[st.linkUrl] = link_node;
+        }
+        para()->addText(run);
+        cur_has_text = true;
+    }
+
+    void emit_inline_image(int img_id, float w, float h, const std::string &src,
+                           const std::string &link_url, DomNode *link_node) {
+        Text run;
+        run.isImageRun = true;
+        run.image = img_id;
+        run.image_w = w;
+        run.image_h = h;
+        run.image_src = src;
+        if (!link_url.empty()) {
+            run.linkUrl = link_url;
+            if (link_node) link_nodes[link_url] = link_node;
+        }
+        para()->addText(run);
+        cur_has_text = true;
+    }
+
+    bool has_content() const {
+        for (const auto &p : doc.paragraphs) {
+            if (p->isRule || p->isImage) return true;
+            for (const auto &r : p->runs) {
+                if (r.isImageRun) return true;
+                for (char c : r.content)
+                    if (!std::isspace((unsigned char)c)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Builder context
+// ---------------------------------------------------------------------------
+struct BuildCtx {
+    PageView          *view = nullptr;
+    DomDocument       *doc = nullptr;
+    const Stylesheet  *sheet = nullptr;
+    float              viewport_w = 1000.0f;
+    bool               dark = false;
+    std::string        base_url;
+    NVGcolor           code_bg;
+    NVGcolor           hr_color;
+    int                widget_count = 0;
+    static constexpr int kMaxWidgets = 12000;
+};
+
+static FlexDirection to_nvg_dir(FlexDir d) {
+    switch (d) {
+        case FlexDir::Column: return FlexDirection::Column;
+        case FlexDir::RowReverse: return FlexDirection::RowReverse;
+        case FlexDir::ColumnReverse: return FlexDirection::ColumnReverse;
+        default: return FlexDirection::Row;
+    }
+}
+
+static JustifyContent to_nvg_justify(FlexJustify j) {
+    switch (j) {
+        case FlexJustify::Center: return JustifyContent::Center;
+        case FlexJustify::FlexEnd: return JustifyContent::FlexEnd;
+        case FlexJustify::SpaceBetween: return JustifyContent::SpaceBetween;
+        case FlexJustify::SpaceAround: return JustifyContent::SpaceAround;
+        default: return JustifyContent::FlexStart;
+    }
+}
+
+static AlignItems to_nvg_align(FlexAlign a) {
+    switch (a) {
+        case FlexAlign::FlexStart: return AlignItems::FlexStart;
+        case FlexAlign::Center: return AlignItems::Center;
+        case FlexAlign::FlexEnd: return AlignItems::FlexEnd;
+        default: return AlignItems::Stretch;
+    }
+}
+
+static PageBlock *make_block(Widget *parent, DomNode *dom,
+                             FlexDirection dir = FlexDirection::Column,
+                             JustifyContent justify = JustifyContent::FlexStart,
+                             AlignItems align = AlignItems::Stretch,
+                             int gap = 0) {
+    auto *b = new PageBlock(parent, dom);
+    b->set_layout(new FlexLayout(dir, justify, align, 0, gap));
+    return b;
+}
+
+static void add_vspacer(Widget *parent, int px) {
+    if (px <= 0) return;
+    int h = std::min(px, 200);
+    auto *sp = new Widget(parent);
+    sp->set_min_height(h);
+    sp->set_max_height(h);
+    sp->set_height(h);
+    sp->set_live(true);
+}
+
+static void add_hspacer(Widget *parent, int px) {
+    if (px <= 0) return;
+    int w = std::min(px, 200);
+    auto *sp = new Widget(parent);
+    sp->set_min_width(w);
+    sp->set_max_width(w);
+    sp->set_width(w);
+    sp->set_live(true);
+}
+
+static bool is_visually_hidden(const ComputedStyle &cs) {
+    if (cs.display == Display::None) return true;
+    if (cs.text.opacity <= 0.01f) return true;
+    if (cs.clip_sr_only) return true;
+    if (cs.offscreen_hidden && (cs.position == Position::Fixed || cs.position == Position::Absolute))
+        return true;
+    // Fixed under-layer panels (z-index: 0 or negative, e.g. mobile reveal sidebars behind main view)
+    if (cs.position == Position::Fixed && cs.has_z_index && cs.z_index <= 0)
+        return true;
+    if (cs.overflow_hidden && cs.width_px > 0.f && cs.width_px <= 1.5f &&
+        cs.height_px > 0.f && cs.height_px <= 1.5f)
+        return true;
+    if (cs.visibility_hidden &&
+        (cs.position == Position::Absolute || cs.position == Position::Fixed || cs.height_zero))
+        return true;
+    return false;
+}
+
+static std::string color_to_hex(NVGcolor c) {
+    auto b = [](float v) { return (unsigned)std::clamp(std::lround(v * 255.f), 0L, 255L); };
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", b(c.r), b(c.g), b(c.b));
+    return buf;
+}
+
+static void serialize_svg_rec(const DomNode *n, const std::string &cur_hex, std::string &out) {
+    if (!n) return;
+    if (n->is_text()) {
+        out += n->text;
+        return;
+    }
+    if (!n->is_element()) return;
+    out += '<';
+    out += n->tag;
+    bool is_root_svg = (n->tag == "svg");
+    bool has_xmlns = false;
+    bool has_fill = false;
+    for (const auto &kv : n->attrs) {
+        if (kv.first == "class" || kv.first == "style" || kv.first.rfind("data-", 0) == 0 ||
+            kv.first.rfind("aria-", 0) == 0)
+            continue;
+        if (kv.first == "xmlns") has_xmlns = true;
+        if (kv.first == "fill") has_fill = true;
+        std::string val = kv.second;
+        // Replace currentColor (case-insensitive) with resolved CSS foreground color
+        std::string low = val;
+        for (char &ch : low) ch = (char)std::tolower((unsigned char)ch);
+        if (low == "currentcolor") val = cur_hex;
+        out += ' ';
+        out += kv.first;
+        out += "=\"";
+        for (char ch : val) {
+            if (ch == '"') out += "&quot;";
+            else if (ch == '&') out += "&amp;";
+            else if (ch == '<') out += "&lt;";
+            else out += ch;
+        }
+        out += '"';
+    }
+    if (is_root_svg && !has_xmlns)
+        out += " xmlns=\"http://www.w3.org/2000/svg\"";
+    if (is_root_svg && !has_fill)
+        out += " fill=\"" + cur_hex + "\"";
+    if (n->children.empty()) {
+        out += "/>";
+        return;
+    }
+    out += '>';
+    for (const auto &c : n->children)
+        serialize_svg_rec(c.get(), cur_hex, out);
+    out += "</";
+    out += n->tag;
+    out += '>';
+}
+
+static bool has_descendant_tag(const DomNode *n, const char *tag, int depth = 0) {
+    if (!n || depth > 6) return false;
+    for (const auto &c : n->children) {
+        if (c->is_element()) {
+            if (c->tag == tag) return true;
+            if (has_descendant_tag(c.get(), tag, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+static std::string make_mask_key(NVGcolor c, const std::string &url) {
+    auto b = [](float v) { return (unsigned)std::clamp(std::lround(v * 255.f), 0L, 255L); };
+    char prefix[32];
+    std::snprintf(prefix, sizeof(prefix), "mask:#%02x%02x%02x%02x|",
+                  b(c.r), b(c.g), b(c.b), b(c.a));
+    return std::string(prefix) + url;
+}
+
+static bool is_form_control_tag(const std::string &t) {
+    return t == "input" || t == "button" || t == "textarea" || t == "select";
+}
+
+static bool is_inline_tag(const std::string &t) {
+    return t == "span" || t == "a" || t == "b" || t == "strong" || t == "i" ||
+           t == "em" || t == "u" || t == "s" || t == "strike" || t == "del" ||
+           t == "ins" || t == "code" || t == "kbd" || t == "samp" || t == "tt" ||
+           t == "small" || t == "big" || t == "sub" || t == "sup" || t == "mark" ||
+           t == "abbr" || t == "cite" || t == "q" || t == "time" || t == "font" ||
+           t == "label" || t == "br" || t == "wbr" || t == "img";
+}
+
+static bool contains_block_or_form(const DomNode *n, int depth = 0) {
+    if (!n || depth > 8) return false;
+    for (const auto &c : n->children) {
+        if (!c->is_element()) continue;
+        if (is_form_control_tag(c->tag) || !is_inline_tag(c->tag))
+            return true;
+        if (contains_block_or_form(c.get(), depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static void apply_block_decoration(PageBlock *blk, const ComputedStyle &cs, BuildCtx &B) {
+    if (!cs.mask_image_url.empty()) {
+        // CSS mask-image uses background-color as the icon tint, not a solid box fill
+        blk->m_bg = nvgRGBA(0, 0, 0, 0);
+        NVGcolor tint = cs.background_color.a > 0.f ? cs.background_color : cs.text.fgColor;
+        std::string key = make_mask_key(tint, cs.mask_image_url);
+        blk->m_bg_image_src = key;
+        if (B.view->image_resolver) {
+            ImageInfo info = B.view->image_resolver(key);
+            if (info.id > 0) blk->m_bg_image = info.id;
+        }
+    } else {
+        blk->m_bg = cs.background_color;
+    }
+    blk->m_radius = cs.border_radius;
+    blk->m_border_t = cs.border_t;
+    blk->m_border_r = cs.border_r;
+    blk->m_border_b = cs.border_b;
+    blk->m_border_l = cs.border_l;
+    blk->m_border_color = cs.border_color;
+    blk->m_clip = cs.overflow_hidden;
+    if (cs.mask_image_url.empty() && !cs.background_image_url.empty() && B.view->image_resolver) {
+        blk->m_bg_image_src = cs.background_image_url;
+        ImageInfo info = B.view->image_resolver(cs.background_image_url);
+        if (info.id > 0) blk->m_bg_image = info.id;
+    }
+    if (auto *fl = dynamic_cast<FlexLayout *>(blk->layout())) {
+        int pl = (int)std::lround(cs.pad_l + cs.border_l);
+        int pt = (int)std::lround(cs.pad_t + cs.border_t);
+        int pr = (int)std::lround(cs.pad_r + cs.border_r);
+        int pb = (int)std::lround(cs.pad_b + cs.border_b);
+        if (pl || pt || pr || pb)
+            fl->set_padding(std::min(pl, 240), std::min(pt, 240),
+                            std::min(pr, 240), std::min(pb, 240));
+    }
+    if (cs.width_px > 0.f && cs.width_pct <= 0.f) {
+        int w = std::clamp((int)std::lround(cs.width_px), 1, 2400);
+        blk->set_min_size(Vector2i(w, blk->min_size().y()));
+        blk->set_max_size(Vector2i(w, blk->max_size().y()));
+    }
+    if (cs.min_width_px > 0.f)
+        blk->set_min_size(Vector2i(std::clamp((int)std::lround(cs.min_width_px), 1, 2400),
+                                   blk->min_size().y()));
+    if (cs.max_width_px > 0.f)
+        blk->set_max_size(Vector2i(std::clamp((int)std::lround(cs.max_width_px), 1, 2400),
+                                   blk->max_size().y()));
+    if (cs.height_px > 0.f)
+        blk->set_min_size(Vector2i(blk->min_size().x(),
+                                   std::clamp((int)std::lround(cs.height_px), 1, 4000)));
+    if (cs.min_height_px > 0.f)
+        blk->set_min_size(Vector2i(blk->min_size().x(),
+                                   std::max(blk->min_size().y(),
+                                            std::clamp((int)std::lround(cs.min_height_px), 1, 4000))));
+    if (cs.max_height_px > 0.f)
+        blk->set_max_size(Vector2i(blk->max_size().x(),
+                                   std::clamp((int)std::lround(cs.max_height_px), 1, 4000)));
+}
+
+static void build_node(Widget *container, DomNode *node, const ComputedStyle &parent_cs,
+                       BuildCtx &B, InlineFlow &flow, DomNode *active_link,
+                       int list_depth, int ol_index, int depth);
+
+static void build_children_flow(Widget *container, const std::vector<DomNode::Ptr> &kids,
+                                const ComputedStyle &parent_cs, BuildCtx &B,
+                                InlineFlow &flow, DomNode *active_link,
+                                int list_depth, bool is_ol, int depth);
+
+static void flush_flow(Widget *container, InlineFlow &flow, BuildCtx &B) {
+    if (!flow.has_content()) {
+        flow.doc = Document{};
+        flow.doc.paragraphSpacing = 0.0f;
+        flow.doc.lineSpacing = 1.0f;
+        flow.cur = nullptr;
+        flow.cur_has_text = false;
+        flow.pending_br = false;
+        flow.link_nodes.clear();
+        return;
+    }
+    auto *pt = new PageText(container, std::move(flow.doc));
+    pt->m_link_nodes = std::move(flow.link_nodes);
+    ++B.widget_count;
+    flow.doc = Document{};
+    flow.doc.paragraphSpacing = 0.0f;
+    flow.doc.lineSpacing = 1.0f;
+    flow.cur = nullptr;
+    flow.cur_has_text = false;
+    flow.pending_br = false;
+    flow.link_nodes.clear();
+}
+
+static void build_form_control(Widget *container, DomNode *el,
+                               const ComputedStyle &cs, BuildCtx &B) {
+    const std::string &tag = el->tag;
+    PageView *pv = B.view;
+
+    if (tag == "input") {
+        std::string type = el->get_attr("type");
+        for (char &c : type) c = (char)std::tolower((unsigned char)c);
+        if (type.empty()) type = "text";
+
+        if (type == "hidden") return;
+
+        if (type == "submit" || type == "button" || type == "reset") {
+            std::string cap = el->current_value();
+            if (cap.empty()) cap = (type == "reset") ? "Reset" : "Submit";
+            auto *btn = new Button(container, cap);
+            btn->set_font_size(15);
+            btn->set_live(true);
+            btn->set_callback([pv, el, type]() {
+                bool prevented = pv->dispatch_dom_event(el, "click");
+                if (!prevented && type == "submit") {
+                    if (DomNode *form = el->closest_tag("form"))
+                        pv->submit_form(form);
+                }
+            });
+            ++B.widget_count;
+            return;
+        }
+
+        if (type == "checkbox" || type == "radio") {
+            auto *cb = new CheckBox(container, "");
+            cb->set_checked(el->current_checked());
+            cb->set_live(true);
+            cb->set_callback([pv, el](bool checked) {
+                el->form_checked = checked;
+                el->form_checked_dirty = true;
+                pv->dispatch_dom_event(el, "change");
+                pv->dispatch_dom_event(el, "input");
+            });
+            ++B.widget_count;
+            return;
+        }
+
+        // Text / search / email / url / password / number
+        auto *tb = new TextBox(container, el->current_value(), el->get_attr("placeholder"));
+        tb->set_editable(true);
+        tb->set_alignment(TextBox::Alignment::Left);
+        tb->set_font_size(15);
+        int w = cs.width_px > 20.f ? (int)cs.width_px : 260;
+        tb->set_min_size(Vector2i(w, 30));
+        tb->set_live(true);
+        if (auto *fl = dynamic_cast<FlexLayout *>(container->layout())) {
+            if (fl->direction() == FlexDirection::Row && cs.flex_grow > 0.f)
+                fl->set_flex_item(tb, FlexLayout::FlexItem(cs.flex_grow));
+            else if (fl->direction() == FlexDirection::Row && type == "search")
+                fl->set_flex_item(tb, FlexLayout::FlexItem(1.0f));
+        }
+        tb->set_callback([pv, el](const std::string &val) {
+            el->form_value = val;
+            el->form_value_dirty = true;
+            pv->dispatch_dom_event(el, "input");
+            pv->dispatch_dom_event(el, "change");
+            if (DomNode *form = el->closest_tag("form"))
+                pv->submit_form(form);
+            return true;
+        });
+        ++B.widget_count;
+        return;
+    }
+
+    if (tag == "button") {
+        std::string type = el->get_attr("type");
+        for (char &c : type) c = (char)std::tolower((unsigned char)c);
+        bool is_submit = type.empty() || type == "submit";
+
+        bool has_svg = has_descendant_tag(el, "svg");
+        bool styled_btn = has_svg || cs.has_author_pad || cs.background_color.a > 0.f ||
+                          cs.width_px > 0.f || cs.border_radius > 0.f ||
+                          cs.display == Display::Flex || cs.display == Display::InlineFlex;
+        if (styled_btn) {
+            FlexDirection dir = (cs.display == Display::Flex || cs.display == Display::InlineFlex)
+                                    ? to_nvg_dir(cs.flex_direction) : FlexDirection::Row;
+            JustifyContent jc = (cs.display == Display::Flex || cs.display == Display::InlineFlex)
+                                    ? to_nvg_justify(cs.justify_content) : JustifyContent::Center;
+            AlignItems ai     = (cs.display == Display::Flex || cs.display == Display::InlineFlex)
+                                    ? to_nvg_align(cs.align_items) : AlignItems::Center;
+            int gap = (int)std::lround(cs.gap);
+            PageBlock *blk = make_block(container, el, dir, jc, ai, gap);
+            blk->m_is_button = true;
+            blk->m_is_submit = is_submit;
+            apply_block_decoration(blk, cs, B);
+            ++B.widget_count;
+
+            InlineFlow bflow;
+            bflow.align = TextAlignment::Center;
+            for (auto &c : el->children)
+                build_node(blk, c.get(), cs, B, bflow, nullptr, 0, 0, 0);
+            flush_flow(blk, bflow, B);
+            return;
+        }
+
+        std::string cap = el->text_content();
+        size_t a = 0; while (a < cap.size() && std::isspace((unsigned char)cap[a])) ++a;
+        size_t b = cap.size(); while (b > a && std::isspace((unsigned char)cap[b - 1])) --b;
+        cap = cap.substr(a, b - a);
+        if (cap.empty()) cap = "Button";
+
+        auto *btn = new Button(container, cap);
+        btn->set_font_size(15);
+        btn->set_live(true);
+        if (cs.background_color.a > 0.f)
+            btn->set_background_color(Color(cs.background_color.r, cs.background_color.g,
+                                            cs.background_color.b, cs.background_color.a));
+        btn->set_callback([pv, el, is_submit]() {
+            bool prevented = pv->dispatch_dom_event(el, "click");
+            if (!prevented && is_submit) {
+                if (DomNode *form = el->closest_tag("form"))
+                    pv->submit_form(form);
+            }
+        });
+        ++B.widget_count;
+        return;
+    }
+
+    if (tag == "textarea") {
+        auto *tb = new TextBox(container, el->current_value(), el->get_attr("placeholder"));
+        tb->set_editable(true);
+        tb->set_alignment(TextBox::Alignment::Left);
+        tb->set_font_size(15);
+        tb->set_min_size(Vector2i(cs.width_px > 40.f ? (int)cs.width_px : 340, 36));
+        tb->set_live(true);
+        tb->set_callback([pv, el](const std::string &val) {
+            el->form_value = val;
+            el->form_value_dirty = true;
+            pv->dispatch_dom_event(el, "input");
+            pv->dispatch_dom_event(el, "change");
+            return true;
+        });
+        ++B.widget_count;
+        return;
+    }
+
+    if (tag == "select") {
+        std::vector<std::string> items;
+        int sel_idx = el->form_selected_index >= 0 ? el->form_selected_index : 0;
+        int idx = 0;
+        for (const auto &c : el->children) {
+            if (c->is_element() && c->tag == "option") {
+                std::string label = c->text_content();
+                size_t a = 0; while (a < label.size() && std::isspace((unsigned char)label[a])) ++a;
+                size_t b = label.size(); while (b > a && std::isspace((unsigned char)label[b - 1])) --b;
+                items.push_back(label.substr(a, b - a));
+                if (el->form_selected_index < 0 && c->has_attr("selected"))
+                    sel_idx = idx;
+                ++idx;
+            }
+        }
+        if (items.empty()) items.push_back("");
+        auto *dd = new Dropdown(container, items, {}, Dropdown::ComboBox,
+                                items[std::clamp(sel_idx, 0, (int)items.size() - 1)]);
+        dd->set_selected_index(std::clamp(sel_idx, 0, (int)items.size() - 1));
+        dd->set_live(true);
+        dd->set_selected_callback([pv, el](int chosen) {
+            el->form_selected_index = chosen;
+            pv->dispatch_dom_event(el, "change");
+        });
+        ++B.widget_count;
+        return;
+    }
+}
+
+// Estimate max-content width of a table cell for HTML column sizing
+static float estimate_cell_natural_width(const DomNode *n, const ComputedStyle &cs,
+                                         const Stylesheet &sheet, float vw, bool dark,
+                                         const std::string &base_url, int depth = 0) {
+    if (!n || depth > 8) return 0.f;
+    if (n->is_text()) {
+        // Collapse whitespace and count visible chars
+        int chars = 0;
+        bool ws = false;
+        for (char c : n->text) {
+            if (std::isspace((unsigned char)c)) {
+                if (!ws) { ++chars; ws = true; }
+            } else {
+                ++chars; ws = false;
+            }
+        }
+        return (float)chars * (cs.text.fontSize * 0.50f);
+    }
+    if (!n->is_element()) return 0.f;
+    const std::string &t = n->tag;
+    if (t == "table") return 400.f; // nested tables want full available width
+    if (t == "img") {
+        float w = 0.f;
+        if (n->has_attr("width")) w = (float)std::atof(n->get_attr("width").c_str());
+        if (w <= 0.f) {
+            ComputedStyle ics = compute_style(n, cs, sheet, vw, dark, base_url);
+            w = ics.width_px > 0.f ? ics.width_px : 18.f;
+        }
+        return w + 4.f;
+    }
+    ComputedStyle ccs = compute_style(n, cs, sheet, vw, dark, base_url);
+    if (ccs.display == Display::None) return 0.f;
+    if (ccs.width_px > 0.f)
+        return ccs.width_px + ccs.pad_l + ccs.pad_r + ccs.mar_l + ccs.mar_r;
+    float sum = 0.f;
+    for (const auto &ch : n->children)
+        sum += estimate_cell_natural_width(ch.get(), ccs, sheet, vw, dark, base_url, depth + 1);
+    return sum + ccs.pad_l + ccs.pad_r + ccs.mar_l + ccs.mar_r;
+}
+
+static void build_table(Widget *container, DomNode *table_el, const ComputedStyle &table_cs,
+                        const ComputedStyle &parent_cs, BuildCtx &B,
+                        DomNode *active_link, int list_depth, int depth) {
+    float avail_w = std::max(240.f, B.viewport_w - 16.f);
+    float target_w = avail_w;
+    bool explicit_narrow = false;
+    if (table_cs.width_pct > 0.f) {
+        target_w = avail_w * (table_cs.width_pct / 100.f);
+        if (table_cs.width_pct < 99.5f) explicit_narrow = true;
+    } else if (table_cs.width_px > 0.f) {
+        target_w = table_cs.width_px;
+        explicit_narrow = true;
+    }
+    if (table_cs.min_width_px > 0.f) target_w = std::max(target_w, table_cs.min_width_px);
+    if (table_cs.max_width_px > 0.f) target_w = std::min(target_w, table_cs.max_width_px);
+    target_w = std::min(target_w, avail_w);
+
+    // Center table if inside <center> or margin:auto and narrower than viewport
+    Widget *host = container;
+    bool center_tbl = explicit_narrow && target_w < avail_w - 4.f &&
+                      (parent_cs.text_align == TextAlignment::Center || table_cs.margin_auto_x);
+    if (center_tbl) {
+        host = make_block(container, nullptr, FlexDirection::Column,
+                          JustifyContent::FlexStart, AlignItems::Center, 0);
+        ++B.widget_count;
+    }
+
+    PageBlock *tbl = make_block(host, table_el, FlexDirection::Column,
+                                JustifyContent::FlexStart, AlignItems::Stretch, 0);
+    apply_block_decoration(tbl, table_cs, B);
+    if (center_tbl) {
+        int tw = (int)std::lround(target_w);
+        tbl->set_min_size(Vector2i(tw, tbl->min_size().y()));
+        tbl->set_max_size(Vector2i(tw, tbl->max_size().y()));
+    }
+    ++B.widget_count;
+
+    // cellpadding attribute on <table> overrides UA 1px cell padding when cell has no author CSS pad
+    int cellpadding = -1;
+    if (table_el->has_attr("cellpadding"))
+        cellpadding = std::max(0, std::atoi(table_el->get_attr("cellpadding").c_str()));
+
+    // Collect all direct <tr> rows (including inside thead/tbody/tfoot)
+    std::vector<DomNode *> rows;
+    std::function<void(DomNode *)> gather_rows = [&](DomNode *n) {
+        for (auto &c : n->children) {
+            if (!c->is_element()) continue;
+            if (c->tag == "tr") rows.push_back(c.get());
+            else if (c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot")
+                gather_rows(c.get());
+        }
+    };
+    gather_rows(table_el);
+
+    // Pass 1: inspect grid structure & column natural/explicit widths
+    struct CellInfo {
+        DomNode      *el = nullptr;
+        ComputedStyle cs;
+        int           col = 0;
+        int           colspan = 1;
+        float         nat_w = 0.f;
+    };
+    struct RowInfo {
+        DomNode              *el = nullptr;
+        ComputedStyle         cs;
+        std::vector<CellInfo> cells;
+    };
+
+    std::vector<RowInfo> grid;
+    grid.reserve(rows.size());
+    int num_cols = 0;
+    for (DomNode *tr : rows) {
+        RowInfo ri;
+        ri.el = tr;
+        ri.cs = compute_style(tr, table_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+        if (ri.cs.display == Display::None) continue;
+        int col = 0;
+        for (auto &cp : tr->children) {
+            DomNode *cell = cp.get();
+            if (!cell->is_element() || (cell->tag != "td" && cell->tag != "th")) continue;
+            ComputedStyle ccs = compute_style(cell, ri.cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+            if (ccs.display == Display::None) continue;
+            if (cellpadding >= 0 && !ccs.has_author_pad) {
+                ccs.pad_t = ccs.pad_r = ccs.pad_b = ccs.pad_l = (float)cellpadding;
+            }
+            int span = std::max(1, std::atoi(cell->get_attr("colspan").c_str()));
+            float nw = 0.f;
+            if (span == 1) {
+                for (const auto &ch : cell->children)
+                    nw += estimate_cell_natural_width(ch.get(), ccs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+                nw += ccs.pad_l + ccs.pad_r + ccs.border_l + ccs.border_r + 2.f;
+            }
+            ri.cells.push_back(CellInfo{ cell, std::move(ccs), col, span, nw });
+            col += span;
+        }
+        num_cols = std::max(num_cols, col);
+        grid.push_back(std::move(ri));
+    }
+
+    // Pass 2: solve column widths
+    std::vector<float> col_fixed(std::max(num_cols, 1), 0.f);
+    std::vector<float> col_pct(std::max(num_cols, 1), 0.f);
+    std::vector<float> col_nat(std::max(num_cols, 1), 0.f);
+    for (const auto &ri : grid) {
+        for (const auto &ci : ri.cells) {
+            if (ci.colspan != 1 || ci.col >= num_cols) continue;
+            if (ci.cs.width_px > 0.f) {
+                float fw = ci.cs.width_px + ci.cs.pad_l + ci.cs.pad_r;
+                col_fixed[ci.col] = std::max(col_fixed[ci.col], fw);
+            } else if (ci.cs.width_pct > 0.f) {
+                col_pct[ci.col] = std::max(col_pct[ci.col], ci.cs.width_pct);
+            }
+            col_nat[ci.col] = std::max(col_nat[ci.col], ci.nat_w);
+        }
+    }
+
+    std::vector<float> col_w(std::max(num_cols, 1), 0.f);
+    std::vector<bool>  col_is_flex(std::max(num_cols, 1), false);
+    float used_w = 0.f;
+    float inner_table_w = std::max(120.f, target_w - table_cs.pad_l - table_cs.pad_r);
+
+    // First assign explicit px, explicit %, and genuinely narrow intrinsic columns (<= 96px)
+    int widest_flex = -1;
+    float widest_nat = -1.f;
+    for (int c = 0; c < num_cols; ++c) {
+        if (col_fixed[c] > 0.f) {
+            col_w[c] = col_fixed[c];
+            used_w += col_w[c];
+        } else if (col_pct[c] > 0.f) {
+            col_w[c] = inner_table_w * (col_pct[c] / 100.f);
+            used_w += col_w[c];
+        } else {
+            if (col_nat[c] > widest_nat) { widest_nat = col_nat[c]; widest_flex = c; }
+        }
+    }
+    // Lock narrow content-sized columns (e.g. rank "1.", votearrow, "login") to natural width
+    // so they never bloat into equal 33% slabs!
+    int flex_count = 0;
+    for (int c = 0; c < num_cols; ++c) {
+        if (col_w[c] > 0.f) continue;
+        if (num_cols > 1 && c != widest_flex && col_nat[c] > 0.f && col_nat[c] <= 110.f) {
+            col_w[c] = std::ceil(col_nat[c]) + 2.f;
+            used_w += col_w[c];
+        } else {
+            col_is_flex[c] = true;
+            ++flex_count;
+        }
+    }
+    if (flex_count == 0 && num_cols > 0) {
+        int pick = widest_flex >= 0 ? widest_flex : (num_cols - 1);
+        col_is_flex[pick] = true;
+        flex_count = 1;
+    }
+
+    float rem_w = std::max(80.f, inner_table_w - used_w);
+    float flex_nat_sum = 0.f;
+    for (int c = 0; c < num_cols; ++c)
+        if (col_is_flex[c]) flex_nat_sum += std::max(col_nat[c], 40.f);
+    for (int c = 0; c < num_cols; ++c) {
+        if (col_is_flex[c]) {
+            col_w[c] = rem_w * (std::max(col_nat[c], 40.f) / std::max(flex_nat_sum, 1.f));
+        }
+    }
+
+    // Pass 3: build rows & cells
+    BuildCtx subB = B;
+    subB.viewport_w = inner_table_w;
+
+    for (auto &ri : grid) {
+        // HTML table cells default to vertical-align: middle unless valign="top"/"bottom"
+        PageBlock *row = make_block(tbl, ri.el, FlexDirection::Row,
+                                    JustifyContent::FlexStart, AlignItems::Center, 0);
+        apply_block_decoration(row, ri.cs, subB);
+        if (ri.cells.empty() && ri.cs.height_px > 0.f) {
+            int rh = std::clamp((int)std::lround(ri.cs.height_px), 1, 400);
+            row->set_min_height(rh);
+            row->set_max_height(rh);
+            row->set_height(rh);
+        }
+        ++B.widget_count;
+
+        auto *row_fl = dynamic_cast<FlexLayout *>(row->layout());
+        for (auto &ci : ri.cells) {
+            AlignItems valign_self = AlignItems::Auto; // inherit row's Center (CSS td default)
+            if (ci.el->has_attr("valign")) {
+                std::string va = ci.el->get_attr("valign");
+                for (char &ch : va) ch = (char)std::tolower((unsigned char)ch);
+                if (va == "top") valign_self = AlignItems::FlexStart;
+                else if (va == "bottom") valign_self = AlignItems::FlexEnd;
+                else if (va == "middle" || va == "center") valign_self = AlignItems::Center;
+            }
+            PageBlock *cb = make_block(row, ci.el, FlexDirection::Column,
+                                       JustifyContent::FlexStart, AlignItems::Stretch, 0);
+            // Don't let apply_block_decoration clamp cell width before our solver sets it
+            ComputedStyle dec_cs = ci.cs;
+            dec_cs.width_px = 0.f;
+            dec_cs.width_pct = 0.f;
+            apply_block_decoration(cb, dec_cs, subB);
+            ++B.widget_count;
+
+            bool spans_flex = false;
+            float span_px = 0.f;
+            for (int c = ci.col; c < std::min(ci.col + ci.colspan, num_cols); ++c) {
+                if (col_is_flex[c]) spans_flex = true;
+                span_px += col_w[c];
+            }
+
+            if (row_fl) {
+                FlexLayout::FlexItem fi;
+                fi.align_self = valign_self;
+                if (!spans_flex && span_px > 0.f) {
+                    int sw = std::max(1, (int)std::lround(span_px));
+                    fi.flex_basis = sw;
+                    fi.flex_grow = 0.f;
+                    fi.flex_shrink = 0.f;
+                    cb->set_min_size(Vector2i(sw, cb->min_size().y()));
+                    cb->set_max_size(Vector2i(sw, cb->max_size().y()));
+                } else if (flex_count == 1 && spans_flex) {
+                    fi.flex_grow = 1.f;
+                    fi.flex_shrink = 1.f;
+                    fi.flex_basis = 0;
+                } else {
+                    fi.flex_grow = std::max(1.f, span_px / 100.f);
+                    fi.flex_shrink = 1.f;
+                    fi.flex_basis = 0;
+                }
+                row_fl->set_flex_item(cb, fi);
+            }
+
+            BuildCtx cellB = subB;
+            if (span_px > 20.f) cellB.viewport_w = span_px;
+            InlineFlow cell_flow;
+            cell_flow.align = ci.cs.text_align;
+            for (auto &k : ci.el->children)
+                build_node(cb, k.get(), ci.cs, cellB, cell_flow, active_link, list_depth, 0, depth + 1);
+            flush_flow(cb, cell_flow, cellB);
+            B.widget_count = cellB.widget_count;
+        }
+    }
+}
+
+static void build_node(Widget *container, DomNode *node, const ComputedStyle &parent_cs,
+                       BuildCtx &B, InlineFlow &flow, DomNode *active_link,
+                       int list_depth, int ol_index, int depth) {
+    if (!node || depth > 96 || B.widget_count >= BuildCtx::kMaxWidgets) return;
+
+    if (node->is_text()) {
+        if (!parent_cs.visibility_hidden)
+            flow.emit_text(node->text, parent_cs.text, active_link);
+        return;
+    }
+    if (!node->is_element()) {
+        for (auto &c : node->children)
+            build_node(container, c.get(), parent_cs, B, flow, active_link, list_depth, 0, depth + 1);
+        return;
+    }
+
+    const std::string &tag = node->tag;
+    ComputedStyle cs = compute_style(node, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+    static const bool kDbgDom = (std::getenv("FT_DEBUG_DOM") != nullptr);
+    if (kDbgDom && depth <= 20) {
+        fprintf(stderr, "%*s<%s class=\"%s\"> disp=%d pos=%d hid=%d(op=%.2f clip=%d off=%d) bg=#%02x%02x%02x/%02x fg=#%02x%02x%02x w=%.0f/%.0f%% maxw=%.0f h=%.0f\n",
+                depth * 2, "", tag.c_str(), node->get_attr("class").c_str(),
+                (int)cs.display, (int)cs.position, is_visually_hidden(cs) ? 1 : 0,
+                cs.text.opacity, cs.clip_sr_only ? 1 : 0, cs.offscreen_hidden ? 1 : 0,
+                (int)(cs.background_color.r*255), (int)(cs.background_color.g*255), (int)(cs.background_color.b*255), (int)(cs.background_color.a*255),
+                (int)(cs.text.fgColor.r*255), (int)(cs.text.fgColor.g*255), (int)(cs.text.fgColor.b*255),
+                cs.width_px, cs.width_pct, cs.max_width_px, cs.height_px);
+    }
+    if (is_visually_hidden(cs)) return;
+
+    // <body>: set page background
+    if (tag == "body") {
+        if (cs.background_color.a > 0.f) {
+            if (auto *pb = dynamic_cast<PageBlock *>(container))
+                pb->m_bg = cs.background_color;
+            B.view->set_base_colors(cs.text.fgColor,
+                                    B.dark ? nvgRGB(150, 155, 170) : nvgRGB(100, 110, 125),
+                                    cs.background_color);
+        }
+        // Apply body padding/margin to root block
+        if (auto *fl = dynamic_cast<FlexLayout *>(container->layout())) {
+            int pl = (int)std::lround(cs.pad_l + cs.mar_l);
+            int pt = (int)std::lround(cs.pad_t + cs.mar_t);
+            int pr = (int)std::lround(cs.pad_r + cs.mar_r);
+            int pb = (int)std::lround(cs.pad_b + cs.mar_b);
+            fl->set_padding(pl, pt, pr, pb);
+        }
+        for (auto &c : node->children)
+            build_node(container, c.get(), cs, B, flow, active_link, list_depth, 0, depth + 1);
+        return;
+    }
+
+    if (tag == "html" || cs.display == Display::Contents) {
+        for (auto &c : node->children)
+            build_node(container, c.get(), cs, B, flow, active_link, list_depth, 0, depth + 1);
+        return;
+    }
+
+    if (tag == "br") {
+        flow.line_break(cs.text);
+        return;
+    }
+
+    if (tag == "hr") {
+        flush_flow(container, flow, B);
+        InlineFlow hr_flow;
+        Paragraph *p = hr_flow.doc.addParagraph();
+        p->isRule = true;
+        p->ruleColor = B.hr_color;
+        p->ruleThickness = 1.0f;
+        p->ruleWidth = 1.0f;
+        flush_flow(container, hr_flow, B);
+        return;
+    }
+
+    // Inline <svg>: rasterize via in-tree pagemade SVG engine
+    if (tag == "svg") {
+        std::string svg_xml;
+        serialize_svg_rec(node, color_to_hex(cs.text.fgColor), svg_xml);
+        std::string key = "svg:" + svg_xml;
+        ImageInfo info;
+        if (B.view->image_resolver)
+            info = B.view->image_resolver(key);
+
+        float w = cs.width_px;
+        float h = cs.height_px;
+        if (w <= 0.f && node->has_attr("width"))  w = (float)std::atof(node->get_attr("width").c_str());
+        if (h <= 0.f && node->has_attr("height")) h = (float)std::atof(node->get_attr("height").c_str());
+        if (w <= 0.f && h > 0.f) w = h;
+        if (h <= 0.f && w > 0.f) h = w;
+        if (w <= 0.f) w = 18.f;
+        if (h <= 0.f) h = 18.f;
+        w = std::clamp(w, 8.f, B.viewport_w);
+        h = std::clamp(h, 8.f, 400.f);
+
+        bool in_flex = false;
+        if (auto *fl = dynamic_cast<FlexLayout *>(container->layout()))
+            in_flex = (fl->direction() == FlexDirection::Row || fl->direction() == FlexDirection::RowReverse);
+        if (in_flex || cs.display == Display::Block) {
+            flush_flow(container, flow, B);
+            PageBlock *ib = make_block(container, node);
+            ib->m_bg_image = info.id;
+            ib->m_bg_image_src = key;
+            int iw = (int)std::lround(w), ih = (int)std::lround(h);
+            ib->set_min_size(Vector2i(iw, ih));
+            ib->set_max_size(Vector2i(iw, ih));
+            ++B.widget_count;
+        } else if (info.id > 0) {
+            flow.emit_inline_image(info.id, w, h, key,
+                                   active_link ? cs.text.linkUrl : std::string{}, active_link);
+        }
+        return;
+    }
+
+    // contenteditable="true" (e.g. CodeMirror 6 / rich text inputs)
+    if (node->get_attr("contenteditable") == "true") {
+        flush_flow(container, flow, B);
+        std::string placeholder;
+        if (DomNode *ph = node->query_selector(".cm-placeholder"))
+            placeholder = ph->text_content();
+        if (placeholder.empty()) placeholder = node->get_attr("aria-placeholder");
+        if (placeholder.empty()) placeholder = node->get_attr("placeholder");
+        std::string cur_val = node->form_value_dirty ? node->form_value : "";
+
+        auto *tb = new TextBox(container, cur_val, placeholder);
+        tb->set_editable(true);
+        tb->set_alignment(TextBox::Alignment::Left);
+        tb->set_font_size(16);
+        tb->set_min_size(Vector2i(140, 36));
+        tb->set_live(true);
+        // Seamless theme matching the page's foreground color (blends into rich editors like CodeMirror)
+        if (Screen *scr = container->screen()) {
+            Theme *nt = new Theme(scr->nvg_context());
+            nt->m_text_box_bg_top = Color(0, 0, 0, 0);
+            nt->m_text_box_bg_bot = Color(0, 0, 0, 0);
+            nt->m_text_box_focused_bg_top = Color(0, 0, 0, 0);
+            nt->m_text_box_focused_bg_bot = Color(0, 0, 0, 0);
+            nt->m_glass_border = Color(0, 0, 0, 0);
+            nt->m_border_dark = Color(0, 0, 0, 0);
+            nt->m_text_color = Color(cs.text.fgColor.r, cs.text.fgColor.g, cs.text.fgColor.b, 1.0f);
+            nt->m_disabled_text_color = Color(cs.text.fgColor.r, cs.text.fgColor.g, cs.text.fgColor.b, 0.45f);
+            tb->set_theme(nt);
+        }
+        if (auto *fl = dynamic_cast<FlexLayout *>(container->layout())) {
+            if (fl->direction() == FlexDirection::Row)
+                fl->set_flex_item(tb, FlexLayout::FlexItem(1.0f));
+        }
+        PageView *pv = B.view;
+        tb->set_callback([pv, node](const std::string &val) {
+            node->form_value = val;
+            node->form_value_dirty = true;
+            pv->dispatch_dom_event(node, "input");
+            return true;
+        });
+        ++B.widget_count;
+        return;
+    }
+
+    // <img>
+    if (tag == "img") {
+        std::string raw_src = node->get_attr("src");
+        std::string alt = node->get_attr("alt");
+        if (raw_src.empty()) {
+            if (!alt.empty()) flow.emit_text(alt, cs.text, active_link);
+            return;
+        }
+        std::string abs_src = resolve_url(B.base_url, raw_src);
+        ImageInfo info;
+        if (B.view->image_resolver)
+            info = B.view->image_resolver(abs_src);
+
+        float w = cs.width_px;
+        float h = cs.height_px;
+        if (w <= 0.f && node->has_attr("width"))  w = (float)std::atof(node->get_attr("width").c_str());
+        if (h <= 0.f && node->has_attr("height")) h = (float)std::atof(node->get_attr("height").c_str());
+        if (info.w > 0.f && info.h > 0.f) {
+            if (w <= 0.f && h <= 0.f) { w = info.w; h = info.h; }
+            else if (w > 0.f && h <= 0.f) { h = w * (info.h / info.w); }
+            else if (h > 0.f && w <= 0.f) { w = h * (info.w / info.h); }
+        }
+        if (w <= 0.f) w = 180.f;
+        if (h <= 0.f) h = 120.f;
+        // Clamp oversized images to current container width
+        float max_w = (B.viewport_w < 500.f)
+                          ? std::max(100.f, B.viewport_w - 8.f)
+                          : std::max(200.f, B.viewport_w - 32.f);
+        if (w > max_w) {
+            float sc = max_w / w;
+            w *= sc;
+            h *= sc;
+        }
+
+        bool has_border = (cs.border_t > 0.f || cs.border_r > 0.f ||
+                           cs.border_b > 0.f || cs.border_l > 0.f);
+        bool as_block = (cs.display == Display::Block || has_border || w >= 120.f || h >= 80.f);
+        if (!as_block) {
+            flow.emit_inline_image(info.id, w, h, abs_src, cs.text.linkUrl, active_link);
+        } else {
+            flush_flow(container, flow, B);
+            Widget *img_host = container;
+            if (has_border) {
+                PageBlock *frame = make_block(container, node, FlexDirection::Column,
+                                              JustifyContent::FlexStart, AlignItems::FlexStart, 0);
+                frame->m_border_t = cs.border_t;
+                frame->m_border_r = cs.border_r;
+                frame->m_border_b = cs.border_b;
+                frame->m_border_l = cs.border_l;
+                frame->m_border_color = cs.border_color;
+                frame->m_bg = cs.background_color;
+                frame->m_radius = cs.border_radius;
+                if (!cs.text.linkUrl.empty()) frame->m_link_url = cs.text.linkUrl;
+                int fw = (int)std::lround(w + cs.border_l + cs.border_r);
+                int fh = (int)std::lround(h + cs.border_t + cs.border_b);
+                frame->set_min_size(Vector2i(fw, fh));
+                frame->set_max_size(Vector2i(fw, fh));
+                if (auto *ffl = dynamic_cast<FlexLayout *>(frame->layout()))
+                    ffl->set_padding((int)std::lround(cs.border_l), (int)std::lround(cs.border_t),
+                                     (int)std::lround(cs.border_r), (int)std::lround(cs.border_b));
+                ++B.widget_count;
+                img_host = frame;
+            }
+            InlineFlow im_flow;
+            Paragraph *p = im_flow.doc.addParagraph();
+            p->isImage = true;
+            p->image = info.id;
+            p->image_w = w;
+            p->image_h = h;
+            p->image_src = abs_src;
+            p->linkUrl = cs.text.linkUrl;
+            p->alignment = cs.text_align;
+            flush_flow(img_host, im_flow, B);
+        }
+        return;
+    }
+
+    // <iframe>
+    if (tag == "iframe") {
+        flush_flow(container, flow, B);
+        if (!B.view->iframe_factory) return;
+
+        IframeSpec spec;
+        spec.node = node;
+        std::string raw_src = node->get_attr("src");
+        if (!raw_src.empty())
+            spec.src = resolve_url(B.base_url, raw_src);
+        spec.srcdoc = node->get_attr("srcdoc");
+
+        // Compute dimensions from CSS or HTML width/height attributes (default 300x150)
+        float w = cs.width_px;
+        float h = cs.height_px;
+        if (cs.width_pct >= 99.f) {
+            spec.full_width = true;
+            w = std::max(240.f, B.viewport_w - cs.mar_l - cs.mar_r);
+        } else if (cs.width_pct > 0.f) {
+            w = std::max(100.f, B.viewport_w * (cs.width_pct / 100.f));
+        }
+        if (w <= 0.f && node->has_attr("width")) {
+            std::string wa = node->get_attr("width");
+            float px = 0.f, pct = 0.f;
+            if (parse_css_length(wa, kCssRootPx, B.viewport_w, px, pct)) {
+                if (pct >= 99.f) { spec.full_width = true; w = B.viewport_w; }
+                else if (pct > 0.f) w = B.viewport_w * (pct / 100.f);
+                else w = px;
+            }
+        }
+        if (h <= 0.f && node->has_attr("height")) {
+            std::string ha = node->get_attr("height");
+            float px = 0.f, pct = 0.f;
+            if (parse_css_length(ha, kCssRootPx, B.viewport_w, px, pct)) {
+                if (pct > 0.f) h = 760.f * (pct / 100.f);
+                else h = px;
+            }
+        }
+        if (w <= 0.f) w = 300.f;
+        if (h <= 0.f) h = 150.f;
+        // Skip 0x0 / 1x1 hidden tracking iframes
+        if (w <= 2.f && h <= 2.f) return;
+
+        spec.width = std::clamp((int)std::lround(w), 40, (int)std::max(300.f, B.viewport_w));
+        spec.height = std::clamp((int)std::lround(h), 40, 2400);
+
+        if (cs.mar_t > 0.f) add_vspacer(container, (int)cs.mar_t);
+
+        PageBlock *frame = make_block(container, node, FlexDirection::Column,
+                                      JustifyContent::FlexStart, AlignItems::Stretch, 0);
+        frame->m_clip = true;
+        apply_block_decoration(frame, cs, B);
+        // Default subtle iframe border unless CSS or frameborder="0" removed it
+        std::string fb = node->get_attr("frameborder");
+        bool no_border = (fb == "0" || fb == "no");
+        if (!no_border && frame->m_border_t <= 0.f && frame->m_border_l <= 0.f &&
+            frame->m_border_r <= 0.f && frame->m_border_b <= 0.f) {
+            frame->m_border_t = frame->m_border_r = frame->m_border_b = frame->m_border_l = 1.f;
+            frame->m_border_color = B.hr_color;
+        }
+        frame->set_min_size(Vector2i(spec.full_width ? 0 : spec.width, spec.height));
+        frame->set_max_size(Vector2i(spec.full_width ? 0 : spec.width, spec.height));
+        frame->set_height(spec.height);
+
+        Widget *sub = B.view->iframe_factory(frame, spec);
+        if (sub) {
+            if (auto *fl = dynamic_cast<FlexLayout *>(frame->layout()))
+                fl->set_flex_item(sub, FlexLayout::FlexItem(1.0f));
+        }
+        ++B.widget_count;
+
+        if (cs.mar_b > 0.f) add_vspacer(container, (int)cs.mar_b);
+        return;
+    }
+
+    // Form controls
+    if (is_form_control_tag(tag)) {
+        flush_flow(container, flow, B);
+        build_form_control(container, node, cs, B);
+        return;
+    }
+
+    // <a>
+    if (tag == "a") {
+        std::string href = node->get_attr("href");
+        std::string abs_href = href.empty() ? "" : resolve_url(B.base_url, href);
+        bool is_flex_a = (cs.display == Display::Flex || cs.display == Display::InlineFlex);
+        bool block_anchor = (cs.display == Display::Block || is_flex_a ||
+                             contains_block_or_form(node));
+        if (!block_anchor) {
+            ComputedStyle link_cs = cs;
+            if (!abs_href.empty()) link_cs.text.linkUrl = abs_href;
+            for (auto &c : node->children)
+                build_node(container, c.get(), link_cs, B, flow, node, list_depth, 0, depth + 1);
+            return;
+        }
+        flush_flow(container, flow, B);
+        FlexDirection adir = is_flex_a ? to_nvg_dir(cs.flex_direction) : FlexDirection::Column;
+        JustifyContent ajust = is_flex_a ? to_nvg_justify(cs.justify_content) : JustifyContent::FlexStart;
+        AlignItems aal = is_flex_a ? to_nvg_align(cs.align_items) : AlignItems::Stretch;
+        int agap = is_flex_a ? (int)std::lround(cs.gap) : 0;
+        PageBlock *blk = make_block(container, node, adir, ajust, aal, agap);
+        blk->m_link_url = abs_href;
+        apply_block_decoration(blk, cs, B);
+        ++B.widget_count;
+        ComputedStyle link_cs = cs;
+        if (!abs_href.empty()) link_cs.text.linkUrl = abs_href;
+        InlineFlow sub_flow;
+        sub_flow.align = link_cs.text_align;
+        for (auto &c : node->children)
+            build_node(blk, c.get(), link_cs, B, sub_flow, node, list_depth, 0, depth + 1);
+        flush_flow(blk, sub_flow, B);
+        return;
+    }
+
+    // <table>
+    if (tag == "table") {
+        flush_flow(container, flow, B);
+        if (cs.mar_t > 0.f) add_vspacer(container, (int)cs.mar_t);
+        build_table(container, node, cs, parent_cs, B, active_link, list_depth, depth);
+        if (cs.mar_b > 0.f) add_vspacer(container, (int)cs.mar_b);
+        return;
+    }
+
+    // Icon element (mask-image or empty box with bg-image) -> always a sized PageBlock
+    if (!cs.mask_image_url.empty()) {
+        flush_flow(container, flow, B);
+        PageBlock *icon = make_block(container, node, FlexDirection::Column,
+                                     JustifyContent::Center, AlignItems::Center, 0);
+        int iw = cs.width_px > 1.f ? (int)std::lround(cs.width_px) : 20;
+        int ih = cs.height_px > 1.f ? (int)std::lround(cs.height_px) : 20;
+        icon->set_min_size(Vector2i(iw, ih));
+        icon->set_max_size(Vector2i(iw, ih));
+        apply_block_decoration(icon, cs, B);
+        ++B.widget_count;
+        return;
+    }
+
+    // Inline elements (when CSS didn't turn them into block/flex)
+    bool has_mask_child = false;
+    for (const auto &c : node->children) {
+        if (c->is_element()) {
+            ComputedStyle ccs = compute_style(c.get(), cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+            if (!ccs.mask_image_url.empty()) { has_mask_child = true; break; }
+        }
+    }
+    bool is_inline = (cs.display == Display::Inline) ||
+                     (cs.display == Display::InlineBlock && !contains_block_or_form(node) &&
+                      !has_mask_child && cs.background_color.a <= 0.f &&
+                      cs.border_t <= 0.f && cs.pad_l <= 0.f);
+    if (is_inline && !contains_block_or_form(node) && !has_mask_child) {
+        ComputedStyle in_cs = cs;
+        if (cs.background_color.a > 0.f) {
+            in_cs.text.bgColor = cs.background_color;
+            in_cs.text.padX = cs.pad_l;
+            in_cs.text.padY = cs.pad_t;
+        } else if (tag == "code" || tag == "kbd" || tag == "samp") {
+            in_cs.text.bgColor = B.code_bg;
+            in_cs.text.padX = 4.0f;
+            in_cs.text.padY = 1.0f;
+        }
+        if (tag == "sup") in_cs.text.superscript = true;
+        if (cs.mar_l >= 3.f && flow.cur_has_text)
+            flow.emit_text(" ", parent_cs.text, nullptr);
+        for (auto &c : node->children)
+            build_node(container, c.get(), in_cs, B, flow, active_link, list_depth, 0, depth + 1);
+        if (cs.mar_r >= 3.f && flow.cur_has_text)
+            flow.emit_text(" ", parent_cs.text, nullptr);
+        return;
+    }
+
+    // Block / Flex / List / Heading / Pre / InlineBlock container
+    flush_flow(container, flow, B);
+    auto *parent_fl = dynamic_cast<FlexLayout *>(container->layout());
+    bool parent_is_row = parent_fl && (parent_fl->direction() == FlexDirection::Row ||
+                                       parent_fl->direction() == FlexDirection::RowReverse);
+    if (!parent_is_row && cs.mar_t > 0.f) add_vspacer(container, (int)cs.mar_t);
+    if (parent_is_row && cs.mar_l > 0.f)  add_hspacer(container, (int)cs.mar_l);
+
+    bool is_flex = (cs.display == Display::Flex || cs.display == Display::InlineFlex);
+    FlexDirection dir = is_flex ? to_nvg_dir(cs.flex_direction)
+                                : (has_mask_child ? FlexDirection::Row : FlexDirection::Column);
+    JustifyContent just = is_flex ? to_nvg_justify(cs.justify_content) : JustifyContent::FlexStart;
+    AlignItems al = is_flex ? to_nvg_align(cs.align_items)
+                            : (has_mask_child ? AlignItems::Center : AlignItems::Stretch);
+    int gap = is_flex ? (int)std::lround(cs.gap) : (has_mask_child ? 4 : 0);
+
+    // Centered container (`max-width: 800px; margin: 0 auto` or fixed-width block inside <center>)
+    Widget *host = container;
+    bool centered_box = !parent_is_row &&
+                        ((cs.margin_auto_x &&
+                          ((cs.max_width_px > 0.f && cs.max_width_px < B.viewport_w - 4.f) ||
+                           (cs.width_px > 0.f && cs.width_px < B.viewport_w - 4.f))) ||
+                         (parent_cs.text_align == TextAlignment::Center && cs.width_px > 0.f && cs.width_px < B.viewport_w - 4.f));
+    if (centered_box) {
+        host = make_block(container, nullptr, FlexDirection::Column,
+                          JustifyContent::FlexStart, AlignItems::Center, 0);
+        ++B.widget_count;
+    }
+
+    PageBlock *blk = make_block(host, node, dir, just, al, gap);
+    apply_block_decoration(blk, cs, B);
+    if (centered_box && cs.max_width_px > 0.f && cs.width_px <= 0.f) {
+        int cap_w = std::min((int)std::lround(cs.max_width_px),
+                             std::max(160, (int)std::floor(B.viewport_w)));
+        blk->set_min_size(Vector2i(cap_w, blk->min_size().y()));
+        blk->set_max_size(Vector2i(cap_w, blk->max_size().y()));
+    }
+    if (is_flex && cs.flex_wrap) {
+        if (auto *fl = dynamic_cast<FlexLayout *>(blk->layout()))
+            fl->set_flex_wrap(FlexWrap::Wrap);
+    }
+    if (auto *pfl = dynamic_cast<FlexLayout *>(host->layout())) {
+        float grow = cs.flex_grow;
+        if (parent_is_row && grow <= 0.f && (cs.width_pct >= 99.f || cs.margin_auto_r || tag == "h1"))
+            grow = 1.0f;
+        if (grow > 0.f)
+            pfl->set_flex_item(blk, FlexLayout::FlexItem(grow));
+    }
+    ++B.widget_count;
+
+    // List item bullet/number prefix
+    InlineFlow sub_flow;
+    sub_flow.align = cs.text_align;
+    sub_flow.pre = (tag == "pre" || cs.text.whiteSpace == WhiteSpace::Pre ||
+                    cs.text.whiteSpace == WhiteSpace::PreWrap);
+    if (tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6')
+        sub_flow.header_level = tag[1] - '0';
+
+    if (tag == "li" && !cs.list_style_none) {
+        if (ol_index > 0) {
+            sub_flow.emit_text(std::to_string(ol_index) + ". ", cs.text, active_link);
+        } else {
+            sub_flow.para()->isBullet = true;
+            sub_flow.para()->leftIndent = 14.0f;
+        }
+    }
+
+    BuildCtx childB = B;
+    float inner_w = B.viewport_w - cs.pad_l - cs.pad_r - cs.border_l - cs.border_r;
+    if (cs.width_px > 0.f && cs.width_pct <= 0.f)
+        inner_w = std::min(inner_w, cs.width_px - cs.pad_l - cs.pad_r);
+    if (cs.max_width_px > 0.f)
+        inner_w = std::min(inner_w, cs.max_width_px - cs.pad_l - cs.pad_r);
+    childB.viewport_w = std::max(120.f, inner_w);
+
+    int next_list_depth = (tag == "ul" || tag == "ol") ? list_depth + 1 : list_depth;
+    if (dir == FlexDirection::Column && !is_flex) {
+        build_children_flow(blk, node->children, cs, childB, sub_flow, active_link,
+                            next_list_depth, tag == "ol", depth + 1);
+    } else if (is_flex) {
+        // Flatten `display: contents` wrappers so CSS `order` (e.g. `order-first`) applies to flex items
+        struct FlexChild { DomNode *node; int order; };
+        std::vector<FlexChild> items;
+        bool any_ordered = false;
+        std::function<void(const std::vector<DomNode::Ptr> &, int)> collect_flex =
+            [&](const std::vector<DomNode::Ptr> &kids, int d) {
+                for (const auto &c : kids) {
+                    if (c->is_element() && d < 6) {
+                        ComputedStyle ccs = compute_style(c.get(), cs, *childB.sheet, childB.viewport_w, childB.dark, childB.base_url);
+                        if (ccs.display == Display::Contents) {
+                            collect_flex(c->children, d + 1);
+                            continue;
+                        }
+                        if (ccs.flex_order != 0) any_ordered = true;
+                        items.push_back(FlexChild{ c.get(), ccs.flex_order });
+                    } else {
+                        items.push_back(FlexChild{ c.get(), 0 });
+                    }
+                }
+            };
+        collect_flex(node->children, 0);
+        if (any_ordered) {
+            std::stable_sort(items.begin(), items.end(),
+                             [](const FlexChild &a, const FlexChild &b) { return a.order < b.order; });
+        }
+        for (const auto &it : items) {
+            build_node(blk, it.node, cs, childB, sub_flow, active_link, next_list_depth, 0, depth + 1);
+        }
+    } else {
+        int child_ol = 0;
+        for (auto &c : node->children) {
+            if (tag == "ol" && c->is_element() && c->tag == "li") ++child_ol;
+            build_node(blk, c.get(), cs, childB, sub_flow, active_link, next_list_depth,
+                       (tag == "ol" && c->is_element() && c->tag == "li") ? child_ol : 0,
+                       depth + 1);
+        }
+    }
+    B.widget_count = childB.widget_count;
+    flush_flow(blk, sub_flow, B);
+
+    if (!parent_is_row && cs.mar_b > 0.f) add_vspacer(container, (int)cs.mar_b);
+    if (parent_is_row && cs.mar_r > 0.f)  add_hspacer(container, (int)cs.mar_r);
+}
+
+// Helper: estimate dimensions of a floated box (e.g. <figure> thumbnail or infobox)
+static void estimate_float_box(const DomNode *el, const ComputedStyle &cs,
+                               float avail_w, float &out_w, float &out_h) {
+    out_w = cs.width_px;
+    out_h = cs.height_px;
+    std::function<void(const DomNode *, int)> find_img = [&](const DomNode *n, int d) {
+        if (!n || d > 6) return;
+        if (n->is_element() && n->tag == "img") {
+            float iw = (float)std::atof(n->get_attr("width").c_str());
+            float ih = (float)std::atof(n->get_attr("height").c_str());
+            if (iw > 0.f && out_w <= 0.f) out_w = iw + 12.f;
+            if (ih > 0.f && out_h <= 0.f) out_h = ih + 44.f;
+            return;
+        }
+        for (const auto &c : n->children) find_img(c.get(), d + 1);
+    };
+    find_img(el, 0);
+    if (out_w <= 0.f) out_w = std::min(280.f, avail_w * 0.45f);
+    if (out_h <= 0.f) out_h = 260.f;
+    float cap_w = std::max(160.f, avail_w * 0.54f);
+    if (out_w > cap_w) {
+        float sc = cap_w / out_w;
+        out_w = cap_w;
+        out_h *= sc;
+    }
+}
+
+static bool is_heading_tag(const std::string &t) {
+    return t.size() == 2 && t[0] == 'h' && t[1] >= '1' && t[1] <= '6';
+}
+
+static void build_children_flow(Widget *container, const std::vector<DomNode::Ptr> &kids,
+                                const ComputedStyle &parent_cs, BuildCtx &B,
+                                InlineFlow &flow, DomNode *active_link,
+                                int list_depth, bool is_ol, int depth) {
+    int child_ol = 0;
+    for (size_t i = 0; i < kids.size(); ++i) {
+        DomNode *ch = kids[i].get();
+        if (is_ol && ch->is_element() && ch->tag == "li") ++child_ol;
+
+        // Detect floated block (e.g. Wikipedia <figure typeof="mw:File/Thumb"> or infobox)
+        if (ch->is_element() && !is_ol && B.viewport_w >= 460.f) {
+            ComputedStyle fcs = compute_style(ch, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+            if (!is_visually_hidden(fcs) &&
+                (fcs.float_side == FloatSide::Right || fcs.float_side == FloatSide::Left) &&
+                (ch->tag == "figure" || ch->tag == "table" || ch->tag == "div" || ch->tag == "aside")) {
+                // Gather subsequent non-floated flow siblings to sit beside the float
+                float fw = 0.f, fh = 0.f;
+                estimate_float_box(ch, fcs, B.viewport_w, fw, fh);
+                float text_col_w = std::max(180.f, B.viewport_w - fw - 20.f);
+
+                std::vector<size_t> beside;
+                float est_text_h = 0.f;
+                size_t j = i + 1;
+                while (j < kids.size()) {
+                    DomNode *nxt = kids[j].get();
+                    if (nxt->is_text()) {
+                        bool all_ws = true;
+                        for (char c : nxt->text) if (!std::isspace((unsigned char)c)) { all_ws = false; break; }
+                        if (all_ws) { ++j; continue; }
+                        break;
+                    }
+                    if (!nxt->is_element()) { ++j; continue; }
+                    ComputedStyle ncs = compute_style(nxt, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+                    if (is_visually_hidden(ncs)) { ++j; continue; }
+                    if (is_heading_tag(nxt->tag) || ncs.clear_float || ncs.float_side != FloatSide::None)
+                        break;
+                    if (nxt->tag == "section" || nxt->tag == "table" || nxt->tag == "figure")
+                        break;
+                    beside.push_back(j);
+                    // Estimate paragraph height in the narrowed text column
+                    size_t chars = nxt->text_content().size();
+                    float chars_per_line = std::max(20.f, text_col_w / (ncs.text.fontSize * 0.52f));
+                    float lines = std::ceil((float)chars / chars_per_line);
+                    est_text_h += lines * (ncs.text.fontSize * 1.35f) + 12.f;
+                    ++j;
+                    if (est_text_h >= fh * 0.85f) break;
+                }
+
+                if (!beside.empty()) {
+                    flush_flow(container, flow, B);
+                    if (fcs.mar_t > 0.f) add_vspacer(container, (int)fcs.mar_t);
+
+                    PageBlock *row = make_block(container, nullptr, FlexDirection::Row,
+                                                JustifyContent::FlexStart, AlignItems::FlexStart, 16);
+                    auto *rfl = dynamic_cast<FlexLayout *>(row->layout());
+                    ++B.widget_count;
+
+                    auto make_text_col = [&]() {
+                        PageBlock *tcol = make_block(row, nullptr, FlexDirection::Column,
+                                                     JustifyContent::FlexStart, AlignItems::Stretch, 0);
+                        if (rfl) rfl->set_flex_item(tcol, FlexLayout::FlexItem(1.0f));
+                        BuildCtx tB = B;
+                        tB.viewport_w = text_col_w;
+                        InlineFlow tf;
+                        tf.align = parent_cs.text_align;
+                        for (size_t idx : beside)
+                            build_node(tcol, kids[idx].get(), parent_cs, tB, tf, active_link, list_depth, 0, depth);
+                        flush_flow(tcol, tf, tB);
+                        B.widget_count = tB.widget_count;
+                    };
+                    auto make_float_col = [&]() {
+                        PageBlock *fcol = make_block(row, nullptr, FlexDirection::Column,
+                                                     JustifyContent::FlexStart, AlignItems::Stretch, 0);
+                        int ifw = (int)std::lround(fw);
+                        fcol->set_min_size(Vector2i(ifw, 0));
+                        fcol->set_max_size(Vector2i(ifw, 0));
+                        if (rfl) {
+                            FlexLayout::FlexItem fi(0.f, 0.f, ifw);
+                            rfl->set_flex_item(fcol, fi);
+                        }
+                        BuildCtx fB = B;
+                        fB.viewport_w = fw;
+                        InlineFlow ff;
+                        ff.align = parent_cs.text_align;
+                        build_node(fcol, ch, parent_cs, fB, ff, active_link, list_depth, 0, depth);
+                        flush_flow(fcol, ff, fB);
+                        B.widget_count = fB.widget_count;
+                    };
+
+                    if (fcs.float_side == FloatSide::Left) {
+                        make_float_col();
+                        make_text_col();
+                    } else {
+                        make_text_col();
+                        make_float_col();
+                    }
+                    if (fcs.mar_b > 0.f) add_vspacer(container, (int)fcs.mar_b);
+                    i = beside.back();
+                    continue;
+                }
+            }
+        }
+
+        build_node(container, ch, parent_cs, B, flow, active_link, list_depth,
+                   (is_ol && ch->is_element() && ch->tag == "li") ? child_ol : 0, depth);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PageView implementation
+// ---------------------------------------------------------------------------
+PageView::PageView(Widget *parent) : Widget(parent) {
+    set_layout(new FlexLayout(FlexDirection::Column, JustifyContent::FlexStart,
+                              AlignItems::Stretch, 0, 0));
+    set_live(true);
+}
+
+void PageView::clear() {
+    while (!m_children.empty())
+        remove_child(m_children.back());
+    m_doc = nullptr;
+    m_page_bg = m_base_bg;
+    m_reflow_budget = 6;
+    notify_hover("");
+}
+
+void PageView::render(DomDocument *doc, const Stylesheet &sheet,
+                      float viewport_w, bool dark_mode) {
+    while (!m_children.empty())
+        remove_child(m_children.back());
+    m_doc = doc;
+    m_page_bg = m_base_bg;
+    m_reflow_budget = 6;
+    if (!doc || !doc->root()) return;
+
+    BuildCtx B;
+    B.view = this;
+    B.doc = doc;
+    B.sheet = &sheet;
+    B.viewport_w = std::max(viewport_w, 320.0f);
+    B.dark = dark_mode;
+    B.base_url = doc->base_url();
+    B.code_bg = dark_mode ? nvgRGBA(45, 55, 72, 255) : nvgRGBA(241, 245, 249, 255);
+    B.hr_color = dark_mode ? nvgRGBA(71, 85, 105, 255) : nvgRGBA(203, 213, 225, 255);
+
+    ComputedStyle root_cs;
+    root_cs.text.fontSize = kBaseFontPx;
+    root_cs.text.fgColor = m_text_color;
+    root_cs.text.opacity = 1.0f;
+
+    PageBlock *root_blk = make_block(this, doc->body(), FlexDirection::Column,
+                                     JustifyContent::FlexStart, AlignItems::Stretch, 0);
+    root_blk->m_bg = m_base_bg;
+
+    InlineFlow flow;
+    build_node(root_blk, doc->root().get(), root_cs, B, flow, nullptr, 0, 0, 0);
+    flush_flow(root_blk, flow, B);
+
+    m_page_bg = root_blk->m_bg.a > 0.f ? root_blk->m_bg : m_base_bg;
+}
+
+int PageView::bind_loaded_images() {
+    if (!image_resolver) return 0;
+    int bound = 0;
+    std::function<void(Widget *, int)> walk = [&](Widget *w, int depth) {
+        if (depth > 96) return;
+        if (auto *pt = dynamic_cast<PageText *>(w)) {
+            bool dirty = false;
+            for (auto &p : pt->m_doc.paragraphs) {
+                if (p->isImage && p->image <= 0 && !p->image_src.empty()) {
+                    ImageInfo info = image_resolver(p->image_src);
+                    if (info.id > 0) {
+                        p->image = info.id;
+                        if (info.w > 0.f && info.h > 0.f) {
+                            float max_w = std::max(200.f, (float)std::max(size().x(), 600) - 48.f);
+                            float iw = info.w, ih = info.h;
+                            if (iw > max_w) { float sc = max_w / iw; iw *= sc; ih *= sc; }
+                            p->image_w = iw;
+                            p->image_h = ih;
+                        }
+                        dirty = true;
+                        ++bound;
+                    }
+                }
+                for (auto &r : p->runs) {
+                    if (r.isImageRun && r.image <= 0 && !r.image_src.empty()) {
+                        ImageInfo info = image_resolver(r.image_src);
+                        if (info.id > 0) {
+                            r.image = info.id;
+                            if (info.w > 0.f && info.h > 0.f && r.image_w <= 0.f) {
+                                r.image_w = info.w;
+                                r.image_h = info.h;
+                            }
+                            dirty = true;
+                            ++bound;
+                        }
+                    }
+                }
+            }
+            if (dirty) {
+                pt->m_doc.markLayoutDirty();
+                pt->m_measured_w = -1;
+                pt->m_natural_w = -1;
+            }
+        } else if (auto *pb = dynamic_cast<PageBlock *>(w)) {
+            if (pb->m_bg_image <= 0 && !pb->m_bg_image_src.empty()) {
+                ImageInfo info = image_resolver(pb->m_bg_image_src);
+                if (info.id > 0) {
+                    pb->m_bg_image = info.id;
+                    ++bound;
+                }
+            }
+        }
+        for (Widget *c : w->children()) walk(c, depth + 1);
+    };
+    walk(this, 0);
+    if (bound > 0) request_reflow();
+    return bound;
+}
+
+void PageView::notify_hover(const std::string &url) {
+    if (m_last_hover_url == url) return;
+    m_last_hover_url = url;
+    if (on_link_hover) on_link_hover(url);
+}
+
+void PageView::handle_link_click(DomNode *anchor_node, const std::string &url, bool new_tab) {
+    if (anchor_node && dispatch_dom_event(anchor_node, "click"))
+        return; // JS called event.preventDefault()
+    if (on_link_click) on_link_click(url, new_tab);
+}
+
+bool PageView::dispatch_dom_event(DomNode *node, const std::string &type) {
+    if (on_dom_event && node)
+        return on_dom_event(node, type);
+    return false;
+}
+
+void PageView::submit_form(DomNode *form_node) {
+    if (!form_node || !m_doc) return;
+    if (dispatch_dom_event(form_node, "submit"))
+        return; // JS called event.preventDefault()
+
+    FormSubmission sub;
+    std::string action = form_node->get_attr("action");
+    sub.action_url = action.empty() ? m_doc->url : resolve_url(m_doc->base_url(), action);
+    sub.method = form_node->get_attr("method");
+    for (char &c : sub.method) c = (char)std::toupper((unsigned char)c);
+    if (sub.method != "POST") sub.method = "GET";
+
+    std::function<void(DomNode *)> gather = [&](DomNode *n) {
+        for (auto &c : n->children) {
+            if (!c->is_element()) continue;
+            if (c->tag == "input" || c->tag == "textarea" || c->tag == "select") {
+                std::string name = c->get_attr("name");
+                if (!name.empty() && !c->has_attr("disabled")) {
+                    std::string type = c->get_attr("type");
+                    for (char &ch : type) ch = (char)std::tolower((unsigned char)ch);
+                    if (type == "checkbox" || type == "radio") {
+                        if (c->current_checked()) {
+                            std::string v = c->current_value();
+                            sub.fields.emplace_back(name, v.empty() ? "on" : v);
+                        }
+                    } else if (type != "submit" && type != "button" && type != "reset") {
+                        sub.fields.emplace_back(name, c->current_value());
+                    }
+                }
+            }
+            gather(c.get());
+        }
+    };
+    gather(form_node);
+
+    if (on_form_submit) on_form_submit(sub);
+}
+
+void PageView::notify_context_menu(const ContextHit &hit) {
+    if (on_context_menu) on_context_menu(hit);
+}
+
+void PageView::request_reflow() {
+    if (m_size.x() != m_reflow_last_w) {
+        m_reflow_last_w = m_size.x();
+        m_reflow_budget = 6;
+    }
+    if (m_reflow_budget <= 0) return;
+    --m_reflow_budget;
+    m_reflow_pending = true;
+    if (Screen *s = screen()) s->redraw();
+}
+
+bool PageView::mouse_enter_event(const Vector2i &p, bool enter) {
+    if (!enter) notify_hover("");
+    return Widget::mouse_enter_event(p, enter);
+}
+
+bool PageView::mouse_button_event(const Vector2i &p, int button, bool down, int mods) {
+    for (auto it = m_children.rbegin(); it != m_children.rend(); ++it) {
+        Widget *child = *it;
+        if (child->visible() && child->contains(p - m_pos)) {
+            if (child->mouse_button_event(p - m_pos, button, down, mods))
+                return true;
+        }
+    }
+    if (down && button == GLFW_MOUSE_BUTTON_RIGHT) {
+        ContextHit hit;
+        Vector2i logical_abs = (parent() ? parent()->absolute_position() : Vector2i(0, 0)) + p;
+        hit.screen_pos = visual_screen_pos(this, logical_abs);
+        notify_context_menu(hit);
+        return true;
+    }
+    if (down && button == GLFW_MOUSE_BUTTON_LEFT) {
+        if (Screen *s = screen()) s->update_focus(nullptr);
+        return true; // consume so ancestor tab container doesn't grab focus ring
+    }
+    return false;
+}
+
+Vector2i PageView::preferred_size(NVGcontext *ctx) const {
+    return preferred_size_for_width(ctx, m_size.x());
+}
+
+Vector2i PageView::preferred_size_for_width(NVGcontext *ctx, int avail_w) const {
+    Vector2i p = (avail_w > 0)
+        ? Widget::preferred_size_for_width(ctx, avail_w)
+        : Widget::preferred_size(ctx);
+    p.x() = 0; // width comes from viewport
+    return p;
+}
+
+void PageView::draw(NVGcontext *ctx) {
+    if (m_reflow_pending) {
+        m_reflow_pending = false;
+        if (Screen *s = screen()) s->perform_layout();
+    }
+    if (m_page_bg.a > 0.f) {
+        nvgBeginPath(ctx);
+        nvgRect(ctx, (float)m_pos.x(), (float)m_pos.y(),
+                (float)m_size.x(), (float)m_size.y());
+        nvgFillColor(ctx, m_page_bg);
+        nvgFill(ctx);
+    }
+
+    // Compute visible vertical band for viewport culling
+    bool cull = false;
+    int vis_y0 = 0, vis_y1 = m_size.y();
+    if (auto *zsp = dynamic_cast<const ZoomScrollPanel *>(parent())) {
+        double z = std::max(zsp->zoom(), 0.1);
+        double py = zsp->pan_offset().y();
+        vis_y0 = (int)std::floor((-py) / z) - 200;
+        vis_y1 = (int)std::ceil((zsp->height() - py) / z) + 200;
+        cull = true;
+    }
+
+    nvgSave(ctx);
+    nvgTranslate(ctx, (float)m_pos.x(), (float)m_pos.y());
+    for (Widget *child : m_children) {
+        if (!child->visible()) continue;
+        if (auto *pb = dynamic_cast<PageBlock *>(child))
+            pb->draw_culled(ctx, vis_y0, vis_y1, cull);
+        else
+            child->draw(ctx);
+    }
+    nvgRestore(ctx);
+}
+
+std::string PageView::debug_summary() const {
+    std::ostringstream out;
+    std::function<void(const Widget *, int)> walk = [&](const Widget *w, int d) {
+        if (auto *pt = dynamic_cast<const PageText *>(w)) {
+            std::string txt;
+            for (const auto &p : pt->m_doc.paragraphs) {
+                if (!txt.empty()) txt += " | ";
+                txt += p->plain_text();
+                if (txt.size() > 80) break;
+            }
+            out << std::string((size_t)d * 2, ' ') << "Text("
+                << w->position().x() << "," << w->position().y() << " "
+                << w->size().x() << "x" << w->size().y() << "): "
+                << txt.substr(0, 80) << "\n";
+        } else if (auto *btn = dynamic_cast<const Button *>(w)) {
+            out << std::string((size_t)d * 2, ' ') << "Button: " << btn->caption() << "\n";
+        } else if (auto *tb = dynamic_cast<const TextBox *>(w)) {
+            out << std::string((size_t)d * 2, ' ') << "Input: " << tb->value() << "\n";
+        }
+        for (const Widget *c : w->children()) walk(c, d + 1);
+    };
+    walk(this, 0);
+    return out.str();
+}
+
+} // namespace ft
