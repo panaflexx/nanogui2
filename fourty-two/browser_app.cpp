@@ -29,8 +29,8 @@ static std::string truncate_tab_title(const std::string &s) {
     return s.substr(0, 24) + "...";
 }
 
-BrowserApp::BrowserApp(const std::string &initial_url)
-    : Screen(Vector2i(1240, 860), "Fourty-Two"), m_net(6) {
+BrowserApp::BrowserApp(const std::string &initial_url, int init_w, int init_h, bool resizable)
+    : Screen(Vector2i(init_w, init_h), "Fourty-Two", resizable), m_net(6) {
     inc_ref();
     set_theme_mode(ThemeMode::Light);
 
@@ -221,6 +221,7 @@ int BrowserApp::open_tab(const std::string &url, bool activate) {
     auto tab = std::make_unique<BrowserTab>(m_tabs, &m_net, nvg_context(), m_dark);
     int id = m_tabs->append_tab("Loading...", tab->root_widget());
     BrowserTab *raw = tab.get();
+    raw->set_foreground(activate);
 
     raw->on_state_changed = [this, id, raw]() {
         if (m_tabs) {
@@ -245,7 +246,7 @@ int BrowserApp::open_tab(const std::string &url, bool activate) {
 #ifdef FT_DEBUG_EVENTS
         if (true) {
 #else
-        if (!m_screenshot_path.empty()) {
+        if (!m_screenshot_path.empty() || !m_perf_prompt.empty()) {
 #endif
             const char *lvl = e.level == ConsoleLevel::Error ? "ERR"
                             : e.level == ConsoleLevel::Warn  ? "WARN" : "LOG";
@@ -555,7 +556,34 @@ bool BrowserApp::keyboard_event(int key, int scancode, int action, int mods) {
             }
         }
     }
-    return Screen::keyboard_event(key, scancode, action, mods);
+    if (Screen::keyboard_event(key, scancode, action, mods))
+        return true;
+
+    // Forward navigation/dismiss keys (Escape, Arrow keys, Enter, Space) to page JS
+    // when no native input/popup consumed them (e.g. closing an open floating menu).
+    if (action == GLFW_PRESS && (!m_url_bar || !m_url_bar->focused()) &&
+        (!m_console_in || !m_console_in->focused())) {
+        if (BrowserTab *t = active_tab()) {
+            std::string js_key;
+            if (key == GLFW_KEY_ESCAPE) js_key = "Escape";
+            else if (t->has_floating_overlays()) {
+                if (key == GLFW_KEY_DOWN) js_key = "ArrowDown";
+                else if (key == GLFW_KEY_UP) js_key = "ArrowUp";
+                else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) js_key = "Enter";
+                else if (key == GLFW_KEY_SPACE) js_key = " ";
+                else if (key == GLFW_KEY_TAB) js_key = "Tab";
+            }
+            if (!js_key.empty()) {
+                bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+                bool ctrl  = (mods & GLFW_MOD_CONTROL) != 0;
+                bool meta  = (mods & GLFW_MOD_SUPER) != 0;
+                bool alt   = (mods & GLFW_MOD_ALT) != 0;
+                t->dispatch_key_event("keydown", js_key, shift, ctrl, meta, alt);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void BrowserApp::set_screenshot_path(const std::string &path) {
@@ -563,6 +591,119 @@ void BrowserApp::set_screenshot_path(const std::string &path) {
     m_screenshot_done = false;
     m_screenshot_deadline = glfwGetTime() + 15.0;
     m_screenshot_grace = -1.0;
+}
+
+void BrowserApp::set_perf_prompt(const std::string &prompt) {
+    m_perf_prompt = prompt;
+    m_perf_submitted = false;
+    m_perf_done = false;
+    m_perf_deadline = glfwGetTime() + 240.0;
+    m_perf_ready_at = -1.0;
+    m_perf_finish_grace = -1.0;
+    m_perf_last_frame = 0.0;
+    m_perf_last_log = 0.0;
+}
+
+void BrowserApp::step_perf_benchmark() {
+    if (m_perf_prompt.empty() || m_perf_done) return;
+    BrowserTab *t = active_tab();
+    if (!t) return;
+    double now = glfwGetTime();
+
+    if (!m_perf_submitted) {
+        if (!t->has_selector("[contenteditable='true']") || t->has_pending_work()) {
+            m_perf_ready_at = -1.0;
+            redraw();
+            return;
+        }
+        if (m_perf_ready_at < 0.0) m_perf_ready_at = now + 0.8;
+        if (now < m_perf_ready_at) {
+            redraw();
+            return;
+        }
+        t->perf() = PerfCounters{};
+        t->set_perf_enabled(true);
+        m_perf_submitted = true;
+        m_perf_start_time = now;
+        m_perf_last_frame = now;
+        m_perf_last_log = now;
+        m_perf_deadline = now + 240.0;
+        fprintf(stderr, "[PERF] Submitting prompt: %s\n", m_perf_prompt.c_str());
+        t->submit_chat_prompt(m_perf_prompt);
+        redraw();
+        return;
+    }
+
+    double gap_ms = (now - m_perf_last_frame) * 1000.0;
+    m_perf_last_frame = now;
+    if (gap_ms > t->perf().max_frame_gap_ms)
+        t->perf().max_frame_gap_ms = gap_ms;
+    if (gap_ms > 50.0)  ++t->perf().gaps_over_50;
+    if (gap_ms > 100.0) ++t->perf().gaps_over_100;
+    if (gap_ms > 200.0) ++t->perf().gaps_over_200;
+    if (gap_ms > 100.0)
+        fprintf(stderr, "[PERF] UI STALL gap=%.1fms (t=%.2fs, dom=%zu, renders=%d, chunks=%d)\n",
+                gap_ms, now - m_perf_start_time, t->perf().peak_dom_nodes,
+                t->perf().renders, t->perf().chunks);
+
+    if (now - m_perf_last_log >= 15.0) {
+        m_perf_last_log = now;
+        const auto &p = t->perf();
+        fprintf(stderr, "[PERF t=%.0fs] renders=%d (max_pv=%.1fms max_lay=%.1fms) chunks=%d (max=%.1fms) dom=%zu widgets=%zu max_gap=%.1fms (>100:%d >200:%d)\n",
+                now - m_perf_start_time, p.renders, p.page_render_max_ms, p.layout_max_ms,
+                p.chunks, p.js_chunk_max_ms, p.peak_dom_nodes, p.peak_widgets,
+                p.max_frame_gap_ms, p.gaps_over_100, p.gaps_over_200);
+    }
+
+    bool timed_out = now >= m_perf_deadline;
+    bool finished_stream = t->perf().completions_finished > 0 && !t->has_pending_work();
+    if (finished_stream) {
+        if (m_perf_finish_grace < 0.0) m_perf_finish_grace = now + 0.6;
+    } else {
+        m_perf_finish_grace = -1.0;
+    }
+    if ((m_perf_finish_grace > 0.0 && now >= m_perf_finish_grace) || timed_out) {
+        m_perf_done = true;
+        const auto &p = t->perf();
+        const auto &s = t->stylesheet();
+        JsPerfStats jp = t->js_perf_stats();
+        double wall_s = now - m_perf_start_time;
+        printf("\n========== PERFORMANCE SUMMARY (wall=%.2fs, timed_out=%d) ==========\n",
+               wall_s, timed_out ? 1 : 0);
+        printf("  Max UI frame gap (freeze): %.1f ms (gaps >50ms: %d, >100ms: %d, >200ms: %d)\n",
+               p.max_frame_gap_ms, p.gaps_over_50, p.gaps_over_100, p.gaps_over_200);
+        printf("  Renders:    %4d | CSS parse: total=%.1fms max=%.1fms | PageView::render: total=%.1fms max=%.1fms (clear=%.1fms style=%.1fms svg=%.1fms) | Layout: total=%.1fms max=%.1fms\n",
+               p.renders, p.css_parse_ms, p.css_parse_max_ms,
+               p.page_render_ms, p.page_render_max_ms,
+               p.render_clear_ms, p.render_style_ms, p.render_svg_ms,
+               p.layout_ms, p.layout_max_ms);
+        printf("  Style cache: calls=%d hits=%d (%.1f%% hit rate) | sheet flags: mask=%d(uncls=%d) float=%d order=%d\n",
+               p.total_style_calls, p.total_style_cache_hits,
+               (p.total_style_calls + p.total_style_cache_hits) > 0
+                   ? 100.0 * p.total_style_cache_hits / (p.total_style_calls + p.total_style_cache_hits)
+                   : 0.0,
+               s.has_mask_image_rules ? 1 : 0, s.has_unclassed_mask_rules ? 1 : 0,
+               s.has_float_rules ? 1 : 0, s.has_contents_or_order_rules ? 1 : 0);
+        printf("  JS chunks:  %4d | total=%.1fms max=%.1fms\n", p.chunks, p.js_chunk_ms, p.js_chunk_max_ms);
+        printf("  JS ticks:   %4d | total=%.1fms max=%.1fms (task_max=%.1fms timer_max=%.1fms raf_max=%.1fms)\n",
+               p.ticks, p.js_tick_ms, p.js_tick_max_ms,
+               jp.task_max_ms, jp.timer_max_ms, jp.raf_max_ms);
+        printf("  JS DOM ops: innerHTML=%d (total=%.1fms max=%.1fms) | querySel=%d (total=%.1fms max=%.1fms) | wrappers=%zu\n",
+               jp.inner_html_calls, jp.inner_html_ms, jp.inner_html_max_ms,
+               jp.qs_calls, jp.qs_ms, jp.qs_max_ms, jp.node_wrappers);
+        printf("  Draws:      %4d | total=%.1fms max=%.1fms\n", p.draws, p.draw_ms, p.draw_max_ms);
+        printf("  Peak DOM nodes: %zu | Peak NanoGUI widgets: %zu | completions=%d\n",
+               p.peak_dom_nodes, p.peak_widgets, p.completions_finished);
+        printf("  Stylesheet index: rules=%zu universal=%zu by_class=%zu by_tag=%zu by_attr=%zu by_id=%zu\n",
+               s.rules.size(), s.universal_rules.size(),
+               s.by_class.size(), s.by_tag.size(), s.by_attr.size(), s.by_id.size());
+        printf("===================================================================\n");
+        fflush(stdout);
+        nanogui::async([]() { nanogui::leave(); glfwPostEmptyEvent(); });
+        glfwPostEmptyEvent();
+    } else {
+        redraw();
+    }
 }
 
 bool BrowserApp::save_screenshot(const std::string &path) {
@@ -590,6 +731,13 @@ void BrowserApp::maybe_finish_screenshot() {
                 redraw();
                 return;
             }
+            if (!m_screenshot_click.empty() && !m_screenshot_clicked && !timed_out && t) {
+                m_screenshot_clicked = true;
+                t->click_selector(m_screenshot_click);
+                m_screenshot_grace = now + 0.6;
+                redraw();
+                return;
+            }
         }
         m_screenshot_done = true;
         bool ok = save_screenshot(m_screenshot_path);
@@ -602,10 +750,22 @@ void BrowserApp::maybe_finish_screenshot() {
 }
 
 void BrowserApp::draw(NVGcontext *ctx) {
-    for (auto &kv : m_tab_map)
-        kv.second->tick();
+    BrowserTab *t = active_tab();
+    for (auto &kv : m_tab_map) {
+        kv.second->set_foreground(kv.second.get() == t);
+        if (!kv.second->consume_async_tick_flag())
+            kv.second->tick();
+    }
+    double t0 = (t && t->perf().enabled) ? glfwGetTime() : 0.0;
     Screen::draw(ctx);
+    if (t && t->perf().enabled) {
+        double ms = (glfwGetTime() - t0) * 1000.0;
+        ++t->perf().draws;
+        t->perf().draw_ms += ms;
+        if (ms > t->perf().draw_max_ms) t->perf().draw_max_ms = ms;
+    }
     maybe_finish_screenshot();
+    step_perf_benchmark();
 }
 
 } // namespace ft

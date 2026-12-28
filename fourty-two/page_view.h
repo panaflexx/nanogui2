@@ -44,6 +44,22 @@ struct IframeSpec {
     bool        full_width = false;
 };
 
+struct FloatingOverlay {
+    nanogui::Widget *widget = nullptr;
+    DomNode         *dom = nullptr;
+    int              z_index = 0;
+    float            x = 0.0f;
+    float            y = 0.0f;
+    bool             has_x = false;
+    bool             has_y = false;
+    bool             has_right = false;
+    float            right = 0.0f;
+    bool             has_bottom = false;
+    float            bottom = 0.0f;
+    bool             full_height = false;
+    float            explicit_w = 0.0f;
+};
+
 class PageView : public nanogui::Widget {
 public:
     explicit PageView(nanogui::Widget *parent);
@@ -70,6 +86,14 @@ public:
     std::function<void(const std::string &url)>          on_link_hover;
     std::function<void(const std::string &url, bool new_tab)> on_link_click;
     std::function<bool(DomNode *node, const std::string &event_type)> on_dom_event;
+    std::function<bool(DomNode *node, const std::string &type,
+                       float client_x, float client_y,
+                       int button, int buttons, int detail,
+                       bool shift, bool ctrl, bool meta, bool alt)> on_pointer_event;
+    std::function<bool(DomNode *node, const std::string &type,
+                       const std::string &key, bool shift,
+                       bool ctrl, bool meta, bool alt)> on_key_event;
+    std::function<void()> on_layout_rects_updated;
     std::function<void(const FormSubmission &sub)>       on_form_submit;
     std::function<void(const ContextHit &hit)>           on_context_menu;
     std::function<nanogui::Widget *(nanogui::Widget *parent,
@@ -79,22 +103,48 @@ public:
     void notify_hover(const std::string &url);
     void handle_link_click(DomNode *anchor_node, const std::string &url, bool new_tab);
     bool dispatch_dom_event(DomNode *node, const std::string &type);
+    bool dispatch_pointer_event(DomNode *node, const std::string &type,
+                                float client_x, float client_y,
+                                int button = 0, int buttons = 0, int detail = 1,
+                                bool shift = false, bool ctrl = false,
+                                bool meta = false, bool alt = false);
+    bool dispatch_key_event(DomNode *node, const std::string &type,
+                            const std::string &key, bool shift = false,
+                            bool ctrl = false, bool meta = false, bool alt = false);
     void submit_form(DomNode *form_node);
     void notify_context_menu(const ContextHit &hit);
     void request_reflow();
+    void add_floating_overlay(const FloatingOverlay &ov);
+    bool has_floating_overlays() const { return !m_overlays.empty(); }
+    nanogui::Vector2f to_viewport_coords(const nanogui::Widget *w,
+                                         const nanogui::Vector2i &p_in_parent) const;
 
     // Widget overrides
     bool mouse_enter_event(const nanogui::Vector2i &p, bool enter) override;
+    bool mouse_motion_event(const nanogui::Vector2i &p, const nanogui::Vector2i &rel,
+                            int button, int modifiers) override;
     bool mouse_button_event(const nanogui::Vector2i &p, int button, bool down, int mods) override;
     bool focus_event(bool focused) override { (void)focused; return false; }
+    void perform_layout(NVGcontext *ctx) override;
     void draw(NVGcontext *ctx) override;
     nanogui::Vector2i preferred_size(NVGcontext *ctx) const override;
     nanogui::Vector2i preferred_size_for_width(NVGcontext *ctx, int avail_w) const override;
 
     std::string debug_summary() const;
+    int last_style_calls() const { return m_last_style_calls; }
+    int last_style_cache_hits() const { return m_last_style_cache_hits; }
+    double last_clear_ms() const { return m_last_clear_ms; }
+    double last_style_ms() const { return m_last_style_ms; }
+    double last_svg_ms() const { return m_last_svg_ms; }
+    nanogui::Theme *get_ce_theme(NVGcontext *ctx, NVGcolor fg);
 
 private:
+    void position_overlays(NVGcontext *ctx);
+    void sync_layout_rects();
+
     DomDocument *m_doc = nullptr;
+    nanogui::Widget *m_flow_root = nullptr;
+    std::vector<FloatingOverlay> m_overlays;
     NVGcolor     m_text_color = nvgRGB(20, 20, 25);
     NVGcolor     m_meta_color = nvgRGB(100, 110, 125);
     NVGcolor     m_base_bg    = nvgRGB(255, 255, 255);
@@ -103,6 +153,13 @@ private:
     bool         m_reflow_pending = false;
     int          m_reflow_budget = 6;
     int          m_reflow_last_w = -1;
+    int          m_last_style_calls = 0;
+    int          m_last_style_cache_hits = 0;
+    double       m_last_clear_ms = 0.0;
+    double       m_last_style_ms = 0.0;
+    double       m_last_svg_ms = 0.0;
+    nanogui::ref<nanogui::Theme> m_ce_theme;
+    NVGcolor     m_ce_theme_fg = nvgRGBA(0, 0, 0, 0);
 };
 
 } // namespace ft

@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ft {
 
@@ -34,6 +35,21 @@ struct JsHostCallbacks {
     std::function<void()>                                  on_timer_armed;
     std::function<int()>                                   viewport_width;
     std::function<int()>                                   viewport_height;
+    std::function<bool()>                                  is_dark_mode;
+    std::function<std::vector<std::string>(bool multiple, const std::string &accept)> on_file_dialog;
+};
+
+struct JsPerfStats {
+    int    inner_html_calls = 0;
+    double inner_html_ms = 0.0;
+    double inner_html_max_ms = 0.0;
+    int    qs_calls = 0;
+    double qs_ms = 0.0;
+    double qs_max_ms = 0.0;
+    double task_max_ms = 0.0;
+    double timer_max_ms = 0.0;
+    double raf_max_ms = 0.0;
+    size_t node_wrappers = 0;
 };
 
 class JsEngine {
@@ -57,10 +73,25 @@ public:
      * Returns true if event.preventDefault() was called. */
     virtual bool dispatch_event(DomNode *target, const std::string &type) = 0;
 
-    /* Dispatch a KeyboardEvent at `target` (bubbles to document & window). */
+    /* Dispatch a KeyboardEvent at `target` (bubbles to document & window).
+     * When target is nullptr, dispatches to activeElement or document.body. */
     virtual bool dispatch_key_event(DomNode *target, const std::string &type,
                                     const std::string &key, bool shift = false,
                                     bool ctrl = false, bool meta = false, bool alt = false) = 0;
+
+    /* Dispatch a PointerEvent (pointer*) or MouseEvent (mouse*, click, etc.) at `target`.
+     * Coordinates are viewport-relative (clientX/clientY). */
+    virtual bool dispatch_pointer_event(DomNode *target, const std::string &type,
+                                        float client_x, float client_y,
+                                        int button = 0, int buttons = 0, int detail = 1,
+                                        bool shift = false, bool ctrl = false,
+                                        bool meta = false, bool alt = false) = 0;
+
+    /* Notify active ResizeObservers after PageView updates element layout rects. */
+    virtual void notify_resize_observers() = 0;
+
+    /* Re-evaluate live matchMedia queries (firing 'change') and dispatch window 'resize'. */
+    virtual void notify_viewport_changed() = 0;
 
     /* Synchronize a contenteditable element (and CodeMirror 6 EditorView if present)
      * with user-typed text from the native TextBox widget. */
@@ -85,6 +116,10 @@ public:
                                        const std::vector<std::pair<std::string, std::string>> &headers) = 0;
     virtual void deliver_fetch_chunk(uint64_t fetch_id, const char *data, size_t len) = 0;
     virtual void deliver_fetch_end(uint64_t fetch_id, bool ok, const std::string &error) = 0;
+
+    virtual void set_perf_enabled(bool) {}
+    virtual JsPerfStats perf_stats() const { return {}; }
+    virtual void reset_perf_stats() {}
 };
 
 /* Factory for the default QuickJS-NG backend. */

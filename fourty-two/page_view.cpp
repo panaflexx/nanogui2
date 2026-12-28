@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <sstream>
@@ -41,6 +42,61 @@ static Vector2i visual_screen_pos(const Widget *w, const Vector2i &logical_abs) 
 
 class PageBlock;
 static std::string ancestor_block_link(const Widget *from);
+static bool ancestor_block_pointer(const Widget *from);
+
+// ---------------------------------------------------------------------------
+// ContentEditableBox: TextBox subclass for contenteditable="true" (e.g. CM6)
+// Dispatches Enter/Escape KeyboardEvents cleanly after syncing text to JS.
+// ---------------------------------------------------------------------------
+class ContentEditableBox : public TextBox {
+public:
+    ContentEditableBox(Widget *parent, const std::string &value, const std::string &placeholder)
+        : TextBox(parent, value, placeholder) {}
+
+    DomNode *m_dom = nullptr;
+    std::function<void(const std::string &)> on_sync;
+    std::function<void(const std::string &)> on_live_text;
+    std::function<bool(const std::string &type, const std::string &key,
+                       bool shift, bool ctrl, bool meta, bool alt)> on_key;
+    std::function<void(const Vector2i &p_in_parent, bool down, int mods)> on_pointer;
+
+    bool mouse_button_event(const Vector2i &p, int button, bool down, int modifiers) override {
+        if (button == GLFW_MOUSE_BUTTON_LEFT && on_pointer)
+            on_pointer(p, down, modifiers);
+        return TextBox::mouse_button_event(p, button, down, modifiers);
+    }
+
+    bool keyboard_event(int key, int scancode, int action, int modifiers) override {
+        if (m_editable && focused() && action == GLFW_PRESS &&
+            (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER)) {
+            bool shift = (modifiers & GLFW_MOD_SHIFT) != 0;
+            bool ctrl  = (modifiers & GLFW_MOD_CONTROL) != 0;
+            bool meta  = (modifiers & GLFW_MOD_SUPER) != 0;
+            bool alt   = (modifiers & GLFW_MOD_ALT) != 0;
+            if (m_valid_format)
+                m_value = m_value_temp;
+            m_committed = true;
+            if (on_sync) on_sync(m_value);
+            if (on_key) on_key("keydown", "Enter", shift, ctrl, meta, alt);
+            propagate_cache_dirty();
+            return true;
+        }
+        if (m_editable && focused() && action == GLFW_PRESS && key == GLFW_KEY_ESCAPE) {
+            if (on_key) on_key("keydown", "Escape", false, false, false, false);
+        }
+        bool handled = TextBox::keyboard_event(key, scancode, action, modifiers);
+        if (handled && focused() && on_live_text)
+            on_live_text(m_value_temp);
+        return handled;
+    }
+
+    bool keyboard_character_event(unsigned int codepoint) override {
+        bool handled = TextBox::keyboard_character_event(codepoint);
+        if (handled && focused() && on_live_text)
+            on_live_text(m_value_temp);
+        return handled;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // PageText: renders a nanogui::Document (paragraphs, styled runs, links, imgs)
@@ -115,7 +171,7 @@ public:
         return Vector2i(std::min(self->m_natural_w, cap), std::max(m_measured_h, 1));
     }
 
-    void draw(NVGcontext *ctx) override {
+    void draw_culled(NVGcontext *ctx, int vis_y0, int vis_y1, bool cull) {
         if (nvgIsRecordingDisplayList(ctx)) return;
         float x = (float)m_pos.x(), y = (float)m_pos.y();
         if (m_bg.a > 0.f) {
@@ -132,6 +188,8 @@ public:
             nvgRestore(ctx);
         }
         m_doc.contentWidth = (float)w;
+        m_doc.clip_y_min = cull ? (float)(vis_y0 - 32) : -1e9f;
+        m_doc.clip_y_max = cull ? (float)(vis_y1 + 32) :  1e9f;
         m_doc.draw(ctx, x, y);
 
         int h = (int)std::ceil(m_doc.last_drawn_height);
@@ -140,6 +198,10 @@ public:
             m_measured_h = h;
             if (PageView *pv = owner()) pv->request_reflow();
         }
+    }
+
+    void draw(NVGcontext *ctx) override {
+        draw_culled(ctx, 0, 0, false);
     }
 
     std::string hit_url(const Vector2i &p) const {
@@ -194,9 +256,10 @@ public:
     bool mouse_motion_event(const Vector2i &p, const Vector2i &rel, int b, int m) override {
         std::string u = hit_url(p);
         if (u.empty()) u = ancestor_block_link(parent());
-        set_cursor(u.empty() ? Cursor::Arrow : Cursor::Hand);
+        bool ptr = !u.empty() || ancestor_block_pointer(parent());
+        set_cursor(ptr ? Cursor::Hand : Cursor::Arrow);
         if (PageView *pv = owner()) pv->notify_hover(u);
-        return !u.empty() || Widget::mouse_motion_event(p, rel, b, m);
+        return ptr || Widget::mouse_motion_event(p, rel, b, m);
     }
 
     bool mouse_enter_event(const Vector2i &p, bool enter) override {
@@ -206,7 +269,8 @@ public:
         } else {
             std::string u = hit_url(p);
             if (u.empty()) u = ancestor_block_link(parent());
-            set_cursor(u.empty() ? Cursor::Arrow : Cursor::Hand);
+            bool ptr = !u.empty() || ancestor_block_pointer(parent());
+            set_cursor(ptr ? Cursor::Hand : Cursor::Arrow);
             if (PageView *pv = owner()) pv->notify_hover(u);
         }
         return Widget::mouse_enter_event(p, enter);
@@ -265,6 +329,10 @@ public:
     bool        m_clip = false;
     bool        m_is_button = false;
     bool        m_is_submit = false;
+    bool        m_cursor_pointer = false;
+    bool        m_is_menu_item = false;
+    bool        m_elevated = false;
+    bool        m_hovered = false;
     int         m_mar_t = 0, m_mar_r = 0, m_mar_b = 0, m_mar_l = 0;
 
     explicit PageBlock(Widget *parent, DomNode *dom = nullptr)
@@ -303,11 +371,26 @@ public:
         if (w <= 0 || h <= 0) return;
 
         float r = (m_radius > 0.f) ? std::min(m_radius, std::min(w, h) * 0.5f) : 0.f;
+        if (m_elevated && m_bg.a > 0.01f) {
+            NVGpaint sh = nvgBoxGradient(ctx, x, y + 3.f, w, h, r, 14.f,
+                                         nvgRGBA(0, 0, 0, 52), nvgRGBA(0, 0, 0, 0));
+            nvgBeginPath(ctx);
+            nvgRect(ctx, x - 16.f, y - 10.f, w + 32.f, h + 32.f);
+            nvgFillPaint(ctx, sh);
+            nvgFill(ctx);
+        }
         if (m_bg.a > 0.f) {
             nvgBeginPath(ctx);
             if (r > 0.f) nvgRoundedRect(ctx, x, y, w, h, r);
             else         nvgRect(ctx, x, y, w, h);
             nvgFillColor(ctx, m_bg);
+            nvgFill(ctx);
+        }
+        if (m_hovered && m_is_menu_item) {
+            float hr = r > 0.f ? r : 6.f;
+            nvgBeginPath(ctx);
+            nvgRoundedRect(ctx, x, y, w, h, hr);
+            nvgFillColor(ctx, nvgRGBA(128, 128, 128, 38));
             nvgFill(ctx);
         }
         if (m_bg_image > 0) {
@@ -380,6 +463,8 @@ public:
             }
             if (auto *pb = dynamic_cast<PageBlock *>(child))
                 pb->draw_culled(ctx, c_y0, c_y1, cull);
+            else if (auto *pt = dynamic_cast<PageText *>(child))
+                pt->draw_culled(ctx, c_y0, c_y1, cull);
             else
                 child->draw(ctx);
         }
@@ -390,9 +475,24 @@ public:
         draw_culled(ctx, 0, 0, false);
     }
 
+    bool mouse_enter_event(const Vector2i &p, bool enter) override {
+        if (m_is_menu_item && m_hovered != enter) {
+            m_hovered = enter;
+            if (Screen *s = screen()) s->redraw();
+        }
+        if (m_dom) {
+            if (PageView *pv = owner()) {
+                Vector2f vp = pv->to_viewport_coords(this, p);
+                pv->dispatch_pointer_event(m_dom, enter ? "mouseenter" : "mouseleave",
+                                           vp.x(), vp.y(), 0, 0, 0);
+            }
+        }
+        return Widget::mouse_enter_event(p, enter);
+    }
+
     bool mouse_motion_event(const Vector2i &p, const Vector2i &rel, int b, int m) override {
         bool handled = Widget::mouse_motion_event(p, rel, b, m);
-        if (!handled && (!m_link_url.empty() || m_is_button)) {
+        if (!handled && (!m_link_url.empty() || m_is_button || m_cursor_pointer || m_is_menu_item)) {
             set_cursor(Cursor::Hand);
             if (!m_link_url.empty()) {
                 if (PageView *pv = owner()) pv->notify_hover(m_link_url);
@@ -405,6 +505,10 @@ public:
     bool focus_event(bool) override { return false; }
 
     bool mouse_button_event(const Vector2i &p, int button, bool down, int mods) override {
+        // Ignore stray external drag-release callbacks when mouse-up happened outside this block
+        if (!down && !contains(p))
+            return false;
+
         // Dispatch to children directly without calling Widget::mouse_button_event(),
         // which would request_focus() on non-interactive PageBlocks and draw a focus square.
         for (auto it = m_children.rbegin(); it != m_children.rend(); ++it) {
@@ -426,28 +530,78 @@ public:
                 return true;
             }
         }
+
+        // Locate nearest DOM target and any enclosing button / anchor block
+        DomNode *target_dom = m_dom;
+        const PageBlock *btn_blk = nullptr;
+        const PageBlock *link_blk = nullptr;
+        for (const Widget *w = this; w && !dynamic_cast<const PageView *>(w); w = w->parent()) {
+            if (auto *pb = dynamic_cast<const PageBlock *>(w)) {
+                if (!target_dom && pb->m_dom) target_dom = pb->m_dom;
+                if (!btn_blk && pb->m_is_button) btn_blk = pb;
+                if (!link_blk && !pb->m_link_url.empty()) link_blk = pb;
+            }
+        }
+        bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+        bool ctrl  = (mods & GLFW_MOD_CONTROL) != 0;
+        bool meta  = (mods & GLFW_MOD_SUPER) != 0;
+        bool alt   = (mods & GLFW_MOD_ALT) != 0;
+        auto is_disabled_btn = [&]() {
+            if (!btn_blk || !btn_blk->m_dom) return false;
+            const std::string *dv = btn_blk->m_dom->find_attr("disabled");
+            return dv != nullptr && *dv != "false";
+        };
+
         if (down && button == GLFW_MOUSE_BUTTON_LEFT) {
-            if (m_is_button) return true;
+            // Blur focused ContentEditableBox FIRST so it syncs pending text into JS
+            // and clears `disabled` on submit buttons before we check disabled state!
             if (Screen *s = screen()) s->update_focus(nullptr);
-            return false;
+            if (is_disabled_btn()) return true;
+            if (PageView *pv = owner()) {
+                if (target_dom) {
+                    Vector2f vp = pv->to_viewport_coords(this, p);
+                    pv->dispatch_pointer_event(target_dom, "pointerdown", vp.x(), vp.y(),
+                                               0, 1, 1, shift, ctrl, meta, alt);
+                    pv->dispatch_pointer_event(target_dom, "mousedown", vp.x(), vp.y(),
+                                               0, 1, 1, shift, ctrl, meta, alt);
+                    return true; // Leaf dispatched; JS event already bubbled to ancestors & document
+                }
+            }
+            return btn_blk != nullptr;
         }
         if (!down && (button == GLFW_MOUSE_BUTTON_LEFT || button == GLFW_MOUSE_BUTTON_MIDDLE)) {
-            if (!m_link_url.empty()) {
-                if (PageView *pv = owner()) {
-                    bool new_tab = (button == GLFW_MOUSE_BUTTON_MIDDLE) ||
-                                   ((mods & SYSTEM_COMMAND_MOD) != 0);
-                    pv->handle_link_click(m_dom, m_link_url, new_tab);
-                    return true;
+            if (is_disabled_btn()) return true;
+            if (PageView *pv = owner()) {
+                int js_btn = (button == GLFW_MOUSE_BUTTON_MIDDLE) ? 1 : 0;
+                Vector2f vp = pv->to_viewport_coords(this, p);
+                std::string link_url = link_blk ? link_blk->m_link_url : std::string{};
+                bool is_submit_btn = (btn_blk && btn_blk->m_is_submit);
+                DomNode *btn_dom = btn_blk ? btn_blk->m_dom : nullptr;
+                bool had_hit = (target_dom != nullptr || !link_url.empty() || btn_blk != nullptr);
+                if (target_dom) {
+                    pv->dispatch_pointer_event(target_dom, "pointerup", vp.x(), vp.y(),
+                                               js_btn, 0, 1, shift, ctrl, meta, alt);
+                    pv->dispatch_pointer_event(target_dom, "mouseup", vp.x(), vp.y(),
+                                               js_btn, 0, 1, shift, ctrl, meta, alt);
                 }
-            } else if (button == GLFW_MOUSE_BUTTON_LEFT && m_dom) {
-                if (PageView *pv = owner()) {
-                    bool prevented = pv->dispatch_dom_event(m_dom, "click");
-                    if (m_is_button && !prevented && m_is_submit) {
-                        if (DomNode *form = m_dom->closest_tag("form"))
-                            pv->submit_form(form);
+                if (button == GLFW_MOUSE_BUTTON_LEFT) {
+                    bool prevented = target_dom
+                        ? pv->dispatch_pointer_event(target_dom, "click", vp.x(), vp.y(),
+                                                     0, 0, 1, shift, ctrl, meta, alt)
+                        : false;
+                    if (!prevented) {
+                        if (!link_url.empty()) {
+                            bool new_tab = (mods & SYSTEM_COMMAND_MOD) != 0;
+                            if (pv->on_link_click) pv->on_link_click(link_url, new_tab);
+                        } else if (is_submit_btn && btn_dom) {
+                            if (DomNode *form = btn_dom->closest_tag("form"))
+                                pv->submit_form(form);
+                        }
                     }
-                    if (m_is_button) return true;
+                } else if (button == GLFW_MOUSE_BUTTON_MIDDLE && !link_url.empty()) {
+                    if (pv->on_link_click) pv->on_link_click(link_url, true);
                 }
+                return had_hit;
             }
         }
         return false;
@@ -461,6 +615,16 @@ static std::string ancestor_block_link(const Widget *from) {
             if (!pb->m_link_url.empty()) return pb->m_link_url;
     }
     return {};
+}
+
+static bool ancestor_block_pointer(const Widget *from) {
+    for (const Widget *w = from; w; w = w->parent()) {
+        if (dynamic_cast<const PageView *>(w)) break;
+        if (auto *pb = dynamic_cast<const PageBlock *>(w))
+            if (pb->m_is_button || pb->m_cursor_pointer || pb->m_is_menu_item || !pb->m_link_url.empty())
+                return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -579,11 +743,17 @@ struct BuildCtx {
     DomDocument       *doc = nullptr;
     const Stylesheet  *sheet = nullptr;
     float              viewport_w = 1000.0f;
+    float              fixed_offset_x = 0.0f;
     bool               dark = false;
+    bool               in_overlay = false;
     std::string        base_url;
     NVGcolor           code_bg;
     NVGcolor           hr_color;
     int                widget_count = 0;
+    int               *style_calls = nullptr;
+    int               *style_cache_hits = nullptr;
+    double            *style_ms = nullptr;
+    double            *svg_ms = nullptr;
     static constexpr int kMaxWidgets = 12000;
 };
 
@@ -645,15 +815,17 @@ static void add_hspacer(Widget *parent, int px) {
     sp->set_live(true);
 }
 
-static bool is_visually_hidden(const ComputedStyle &cs) {
+static bool is_visually_hidden(const ComputedStyle &cs, const DomNode *node = nullptr) {
     if (cs.display == Display::None) return true;
     if (cs.text.opacity <= 0.01f) return true;
     if (cs.clip_sr_only) return true;
     if (cs.offscreen_hidden && (cs.position == Position::Fixed || cs.position == Position::Absolute))
         return true;
-    // Fixed under-layer panels (z-index: 0 or negative, e.g. mobile reveal sidebars behind main view)
-    if (cs.position == Position::Fixed && cs.has_z_index && cs.z_index <= 0)
-        return true;
+    // Fixed under-layer panels (z-index: 0 or negative, e.g. collapsed mobile reveal sidebars behind main view)
+    if (cs.position == Position::Fixed && cs.has_z_index && cs.z_index <= 0) {
+        if (!(node && node->tag == "aside" && node->has_class("is-expanded")))
+            return true;
+    }
     if (cs.overflow_hidden && cs.width_px > 0.f && cs.width_px <= 1.5f &&
         cs.height_px > 0.f && cs.height_px <= 1.5f)
         return true;
@@ -693,8 +865,18 @@ static void serialize_svg_rec(const DomNode *n, const std::string &cur_hex, std:
         std::string low = val;
         for (char &ch : low) ch = (char)std::tolower((unsigned char)ch);
         if (low == "currentcolor") val = cur_hex;
+        const std::string &k = kv.first;
+        const char *attr_name = k.c_str();
+        if (k == "viewbox") attr_name = "viewBox";
+        else if (k == "preserveaspectratio") attr_name = "preserveAspectRatio";
+        else if (k == "gradientunits") attr_name = "gradientUnits";
+        else if (k == "gradienttransform") attr_name = "gradientTransform";
+        else if (k == "patternunits") attr_name = "patternUnits";
+        else if (k == "clippathunits") attr_name = "clipPathUnits";
+        else if (k == "maskunits") attr_name = "maskUnits";
+        else if (k == "stddeviation") attr_name = "stdDeviation";
         out += ' ';
-        out += kv.first;
+        out += attr_name;
         out += "=\"";
         for (char ch : val) {
             if (ch == '"') out += "&quot;";
@@ -785,6 +967,26 @@ static void apply_block_decoration(PageBlock *blk, const ComputedStyle &cs, Buil
     blk->m_border_l = cs.border_l;
     blk->m_border_color = cs.border_color;
     blk->m_clip = cs.overflow_hidden;
+    blk->m_cursor_pointer = cs.cursor_pointer;
+    if (blk->m_dom) {
+        std::string role = blk->m_dom->get_attr("role");
+        std::string slot = blk->m_dom->get_attr("data-slot");
+        if (role == "menuitem" || role == "option" || slot == "dropdown-menu-item") {
+            blk->m_is_menu_item = true;
+            blk->m_cursor_pointer = true;
+        }
+        if (role == "menu" || role == "dialog" || role == "alertdialog" ||
+            slot == "dropdown-menu-content" || slot == "popover-content" || slot == "dialog-content") {
+            blk->m_elevated = true;
+            if (blk->m_bg.a <= 0.01f)
+                blk->m_bg = B.dark ? nvgRGBA(30, 32, 38, 252) : nvgRGBA(255, 255, 255, 252);
+            if (blk->m_border_t <= 0.f && blk->m_border_l <= 0.f && blk->m_border_r <= 0.f && blk->m_border_b <= 0.f) {
+                blk->m_border_t = blk->m_border_r = blk->m_border_b = blk->m_border_l = 1.f;
+                blk->m_border_color = B.hr_color;
+            }
+            if (blk->m_radius <= 0.f) blk->m_radius = 8.f;
+        }
+    }
     if (cs.mask_image_url.empty() && !cs.background_image_url.empty() && B.view->image_resolver) {
         blk->m_bg_image_src = cs.background_image_url;
         ImageInfo info = B.view->image_resolver(cs.background_image_url);
@@ -824,7 +1026,8 @@ static void apply_block_decoration(PageBlock *blk, const ComputedStyle &cs, Buil
 
 static void build_node(Widget *container, DomNode *node, const ComputedStyle &parent_cs,
                        BuildCtx &B, InlineFlow &flow, DomNode *active_link,
-                       int list_depth, int ol_index, int depth);
+                       int list_depth, int ol_index, int depth,
+                       const ComputedStyle *precomputed_cs = nullptr);
 
 static void build_children_flow(Widget *container, const std::vector<DomNode::Ptr> &kids,
                                 const ComputedStyle &parent_cs, BuildCtx &B,
@@ -1308,7 +1511,8 @@ static void build_table(Widget *container, DomNode *table_el, const ComputedStyl
 
 static void build_node(Widget *container, DomNode *node, const ComputedStyle &parent_cs,
                        BuildCtx &B, InlineFlow &flow, DomNode *active_link,
-                       int list_depth, int ol_index, int depth) {
+                       int list_depth, int ol_index, int depth,
+                       const ComputedStyle *precomputed_cs) {
     if (!node || depth > 96 || B.widget_count >= BuildCtx::kMaxWidgets) return;
 
     if (node->is_text()) {
@@ -1323,7 +1527,23 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
     }
 
     const std::string &tag = node->tag;
-    ComputedStyle cs = compute_style(node, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+    // Fast-skip non-rendered metadata/template tags before CSS cascade
+    if (tag == "head" || tag == "script" || tag == "style" || tag == "meta" ||
+        tag == "link" || tag == "title" || tag == "noscript" || tag == "template" ||
+        tag == "datalist")
+        return;
+
+    ComputedStyle owned_cs;
+    const ComputedStyle &cs = precomputed_cs
+        ? *precomputed_cs
+        : ([&]() -> const ComputedStyle & {
+              if (B.style_calls) ++(*B.style_calls);
+              auto ts0 = B.style_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+              owned_cs = compute_style(node, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+              if (B.style_ms)
+                  *B.style_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+              return owned_cs;
+          })();
     static const bool kDbgDom = (std::getenv("FT_DEBUG_DOM") != nullptr);
     if (kDbgDom && depth <= 20) {
         fprintf(stderr, "%*s<%s class=\"%s\"> disp=%d pos=%d hid=%d(op=%.2f clip=%d off=%d) bg=#%02x%02x%02x/%02x fg=#%02x%02x%02x w=%.0f/%.0f%% maxw=%.0f h=%.0f\n",
@@ -1334,7 +1554,7 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
                 (int)(cs.text.fgColor.r*255), (int)(cs.text.fgColor.g*255), (int)(cs.text.fgColor.b*255),
                 cs.width_px, cs.width_pct, cs.max_width_px, cs.height_px);
     }
-    if (is_visually_hidden(cs)) return;
+    if (is_visually_hidden(cs, node)) return;
 
     // <body>: set page background
     if (tag == "body") {
@@ -1364,6 +1584,104 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         return;
     }
 
+    // Floating overlays (bits-ui dropdowns/popovers, dialogs, expanded mobile drawer, fixed corner controls)
+    bool is_decorative_overlay = (node->get_attr("aria-hidden") == "true" || cs.pointer_events_none);
+    bool is_mobile_drawer = !B.in_overlay && (tag == "aside" && cs.position == Position::Fixed && node->has_class("is-expanded"));
+    bool is_fixed_corner_ctrl = !B.in_overlay && node->get_attr("aria-hidden") != "true" &&
+        cs.position == Position::Fixed && cs.has_z_index && cs.z_index >= 20 &&
+        (cs.has_left || cs.has_right) && (cs.has_top || cs.has_bottom) &&
+        (tag == "button" || tag == "a" ||
+         (!cs.pointer_events_none && (tag == "div" || tag == "span") && has_descendant_tag(node, "button") &&
+          cs.width_px <= 140.f && cs.height_px <= 140.f));
+    bool is_dialog_overlay = !B.in_overlay && cs.position == Position::Fixed &&
+        (node->get_attr("role") == "dialog" || node->get_attr("role") == "alertdialog");
+    bool is_floating_overlay = !B.in_overlay && (
+        is_mobile_drawer ||
+        is_fixed_corner_ctrl ||
+        node->has_attr("data-bits-floating-content-wrapper") ||
+        (cs.position == Position::Fixed && !is_decorative_overlay &&
+         (node->get_attr("role") == "dialog" || node->get_attr("role") == "alertdialog" ||
+          node->get_attr("role") == "menu" || node->get_attr("data-slot") == "dropdown-menu-content" ||
+          node->get_attr("data-slot") == "popover-content" ||
+          (cs.has_translate && cs.has_z_index && cs.z_index >= 20))));
+    if (is_floating_overlay) {
+        bool is_flex = (cs.display == Display::Flex || cs.display == Display::InlineFlex);
+        FlexDirection dir = is_flex ? to_nvg_dir(cs.flex_direction)
+                                    : (tag == "button" ? FlexDirection::Row : FlexDirection::Column);
+        JustifyContent just = is_flex ? to_nvg_justify(cs.justify_content)
+                                      : (tag == "button" ? JustifyContent::Center : JustifyContent::FlexStart);
+        AlignItems al = is_flex ? to_nvg_align(cs.align_items)
+                                : (tag == "button" ? AlignItems::Center : AlignItems::Stretch);
+        int gap = is_flex ? (int)std::lround(cs.gap) : 0;
+
+        PageBlock *ov_blk = make_block(B.view, node, dir, just, al, gap);
+        if (tag == "button") {
+            ov_blk->m_is_button = true;
+            ov_blk->m_cursor_pointer = true;
+        }
+        apply_block_decoration(ov_blk, cs, B);
+        if (is_mobile_drawer) {
+            ov_blk->m_elevated = true;
+            if (ov_blk->m_bg.a < 0.85f)
+                ov_blk->m_bg = B.dark ? nvgRGBA(30, 31, 35, 252) : nvgRGBA(244, 245, 247, 252);
+            if (ov_blk->m_border_r <= 0.f) {
+                ov_blk->m_border_r = 1.f;
+                ov_blk->m_border_color = B.hr_color;
+            }
+        }
+        ++B.widget_count;
+
+        FloatingOverlay ov;
+        ov.widget = ov_blk;
+        ov.dom = node;
+        if (is_mobile_drawer) {
+            ov.z_index = 25;
+            ov.has_x = true;
+            ov.x = 0.0f;
+            ov.has_y = true;
+            ov.y = 0.0f;
+            ov.full_height = true;
+            ov.explicit_w = cs.width_px > 40.f ? cs.width_px : 320.f;
+        } else {
+            ov.z_index = cs.has_z_index ? cs.z_index : 50;
+            if (cs.has_left || cs.has_translate) {
+                ov.has_x = true;
+                ov.x = (is_fixed_corner_ctrl ? B.fixed_offset_x : 0.f) +
+                       (cs.has_left ? cs.left_px : 0.f) +
+                       (cs.has_translate ? cs.translate_x : 0.f);
+            }
+            if (cs.has_top || cs.has_translate) {
+                ov.has_y = true;
+                ov.y = (cs.has_top ? cs.top_px : 0.f) + (cs.has_translate ? cs.translate_y : 0.f);
+            }
+            if (cs.has_right && !ov.has_x) {
+                ov.has_right = true;
+                ov.right = cs.right_px;
+            }
+            if (cs.has_bottom && !ov.has_y) {
+                ov.has_bottom = true;
+                ov.bottom = cs.bottom_px;
+            }
+        }
+        B.view->add_floating_overlay(ov);
+
+        BuildCtx ovB = B;
+        ovB.in_overlay = true;
+        if (is_mobile_drawer)
+            ovB.viewport_w = std::max(160.f, ov.explicit_w - cs.pad_l - cs.pad_r);
+        else if (is_dialog_overlay)
+            ovB.viewport_w = std::min(B.viewport_w - 32.f, 760.f);
+        else
+            ovB.viewport_w = std::min(B.viewport_w - 16.f, 480.f);
+        InlineFlow ov_flow;
+        ov_flow.align = cs.text_align;
+        for (auto &c : node->children)
+            build_node(ov_blk, c.get(), cs, ovB, ov_flow, active_link, 0, 0, depth + 1);
+        flush_flow(ov_blk, ov_flow, ovB);
+        B.widget_count = ovB.widget_count;
+        return;
+    }
+
     if (tag == "br") {
         flow.line_break(cs.text);
         return;
@@ -1383,12 +1701,15 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
 
     // Inline <svg>: rasterize via in-tree pagemade SVG engine
     if (tag == "svg") {
+        auto tsvg0 = B.svg_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::string svg_xml;
         serialize_svg_rec(node, color_to_hex(cs.text.fgColor), svg_xml);
         std::string key = "svg:" + svg_xml;
         ImageInfo info;
         if (B.view->image_resolver)
             info = B.view->image_resolver(key);
+        if (B.svg_ms)
+            *B.svg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tsvg0).count();
 
         float w = cs.width_px;
         float h = cs.height_px;
@@ -1430,30 +1751,51 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         if (placeholder.empty()) placeholder = node->get_attr("placeholder");
         std::string cur_val = node->form_value_dirty ? node->form_value : "";
 
-        auto *tb = new TextBox(container, cur_val, placeholder);
+        auto *tb = new ContentEditableBox(container, cur_val, placeholder);
+        tb->m_dom = node;
         tb->set_editable(true);
         tb->set_alignment(TextBox::Alignment::Left);
         tb->set_font_size(16);
         tb->set_min_size(Vector2i(140, 36));
         tb->set_live(true);
-        // Seamless theme matching the page's foreground color (blends into rich editors like CodeMirror)
+        // Seamless theme matching the page's foreground color (cached on PageView)
         if (Screen *scr = container->screen()) {
-            Theme *nt = new Theme(scr->nvg_context());
-            nt->m_text_box_bg_top = Color(0, 0, 0, 0);
-            nt->m_text_box_bg_bot = Color(0, 0, 0, 0);
-            nt->m_text_box_focused_bg_top = Color(0, 0, 0, 0);
-            nt->m_text_box_focused_bg_bot = Color(0, 0, 0, 0);
-            nt->m_glass_border = Color(0, 0, 0, 0);
-            nt->m_border_dark = Color(0, 0, 0, 0);
-            nt->m_text_color = Color(cs.text.fgColor.r, cs.text.fgColor.g, cs.text.fgColor.b, 1.0f);
-            nt->m_disabled_text_color = Color(cs.text.fgColor.r, cs.text.fgColor.g, cs.text.fgColor.b, 0.45f);
-            tb->set_theme(nt);
+            if (Theme *nt = B.view->get_ce_theme(scr->nvg_context(), cs.text.fgColor))
+                tb->set_theme(nt);
         }
         if (auto *fl = dynamic_cast<FlexLayout *>(container->layout())) {
             if (fl->direction() == FlexDirection::Row)
                 fl->set_flex_item(tb, FlexLayout::FlexItem(1.0f));
         }
         PageView *pv = B.view;
+        tb->on_live_text = [pv, node](const std::string &val) {
+            node->form_value = val;
+            node->form_value_dirty = true;
+            pv->dispatch_dom_event(node, "ce_live_input");
+        };
+        tb->on_sync = [pv, node](const std::string &val) {
+            node->form_value = val;
+            node->form_value_dirty = true;
+            pv->dispatch_dom_event(node, "input");
+        };
+        tb->on_key = [pv, node](const std::string &type, const std::string &key,
+                                bool shift, bool ctrl, bool meta, bool alt) {
+            return pv->dispatch_key_event(node, type, key, shift, ctrl, meta, alt);
+        };
+        tb->on_pointer = [pv, node, tb](const Vector2i &p, bool down, int mods) {
+            Vector2f vp = pv->to_viewport_coords(tb, p);
+            bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+            bool ctrl  = (mods & GLFW_MOD_CONTROL) != 0;
+            bool meta  = (mods & GLFW_MOD_SUPER) != 0;
+            bool alt   = (mods & GLFW_MOD_ALT) != 0;
+            if (down) {
+                pv->dispatch_pointer_event(node, "pointerdown", vp.x(), vp.y(), 0, 1, 1, shift, ctrl, meta, alt);
+                pv->dispatch_pointer_event(node, "mousedown", vp.x(), vp.y(), 0, 1, 1, shift, ctrl, meta, alt);
+            } else {
+                pv->dispatch_pointer_event(node, "pointerup", vp.x(), vp.y(), 0, 0, 1, shift, ctrl, meta, alt);
+                pv->dispatch_pointer_event(node, "mouseup", vp.x(), vp.y(), 0, 0, 1, shift, ctrl, meta, alt);
+            }
+        };
         tb->set_callback([pv, node](const std::string &val) {
             node->form_value = val;
             node->form_value_dirty = true;
@@ -1680,18 +2022,47 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
     }
 
     // Inline elements (when CSS didn't turn them into block/flex)
+    B.sheet->build_index();
     bool has_mask_child = false;
-    for (const auto &c : node->children) {
-        if (c->is_element()) {
+    if (!flow.pre && tag != "code" && tag != "pre" &&
+        (B.sheet->has_mask_image_rules || node->children.size() <= 16)) {
+        thread_local std::string tok;
+        for (const auto &c : node->children) {
+            if (!c->is_element()) continue;
+            bool maybe_mask = false;
+            if (const std::string *st = c->find_attr("style")) {
+                if (st->find("mask") != std::string::npos || st->find("MASK") != std::string::npos)
+                    maybe_mask = true;
+            }
+            if (!maybe_mask && B.sheet->has_mask_image_rules) {
+                if (B.sheet->has_unclassed_mask_rules) {
+                    maybe_mask = true;
+                } else if (const std::string *cl = c->find_attr("class")) {
+                    size_t i = 0, n = cl->size();
+                    while (i < n && !maybe_mask) {
+                        while (i < n && std::isspace((unsigned char)(*cl)[i])) ++i;
+                        size_t j = i;
+                        while (j < n && !std::isspace((unsigned char)(*cl)[j])) ++j;
+                        if (j > i) {
+                            tok.resize(j - i);
+                            for (size_t k = 0; k < j - i; ++k)
+                                tok[k] = (char)std::tolower((unsigned char)(*cl)[i + k]);
+                            if (B.sheet->mask_classes.count(tok)) maybe_mask = true;
+                        }
+                        i = j;
+                    }
+                }
+            }
+            if (!maybe_mask) continue;
             ComputedStyle ccs = compute_style(c.get(), cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
             if (!ccs.mask_image_url.empty()) { has_mask_child = true; break; }
         }
     }
-    bool is_inline = (cs.display == Display::Inline) ||
-                     (cs.display == Display::InlineBlock && !contains_block_or_form(node) &&
-                      !has_mask_child && cs.background_color.a <= 0.f &&
-                      cs.border_t <= 0.f && cs.pad_l <= 0.f);
-    if (is_inline && !contains_block_or_form(node) && !has_mask_child) {
+    bool maybe_inline = !has_mask_child &&
+                        ((cs.display == Display::Inline) ||
+                         (cs.display == Display::InlineBlock && cs.background_color.a <= 0.f &&
+                          cs.border_t <= 0.f && cs.pad_l <= 0.f));
+    if (maybe_inline && !contains_block_or_form(node)) {
         ComputedStyle in_cs = cs;
         if (cs.background_color.a > 0.f) {
             in_cs.text.bgColor = cs.background_color;
@@ -1705,8 +2076,45 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         if (tag == "sup") in_cs.text.superscript = true;
         if (cs.mar_l >= 3.f && flow.cur_has_text)
             flow.emit_text(" ", parent_cs.text, nullptr);
-        for (auto &c : node->children)
-            build_node(container, c.get(), in_cs, B, flow, active_link, list_depth, 0, depth + 1);
+        if (node->children.size() >= 6) {
+            // Spec-exact sibling ComputedStyle cache (huge speedup for syntax-highlighted
+            // <code> blocks with thousands of <span class="hljs-*"> tokens).
+            std::unordered_map<std::string, ComputedStyle> sib_cache;
+            std::string skey;
+            for (auto &c : node->children) {
+                DomNode *ch = c.get();
+                if (ch->is_element() &&
+                    (ch->attrs.empty() || (ch->attrs.size() == 1 && ch->attrs[0].first == "class")) &&
+                    ch->prev_element_sibling() != nullptr && ch->next_element_sibling() != nullptr) {
+                    skey.assign(ch->tag);
+                    skey.push_back('\0');
+                    if (!ch->attrs.empty()) skey.append(ch->attrs[0].second);
+                    auto it = sib_cache.find(skey);
+                    if (it != sib_cache.end()) {
+                        if (B.style_cache_hits) ++(*B.style_cache_hits);
+                        build_node(container, ch, in_cs, B, flow, active_link, list_depth, 0, depth + 1, &it->second);
+                        continue;
+                    }
+                    bool shareable = false;
+                    if (B.style_calls) ++(*B.style_calls);
+                    auto ts0 = B.style_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    ComputedStyle ccs = compute_style(ch, in_cs, *B.sheet, B.viewport_w, B.dark, B.base_url, &shareable);
+                    if (B.style_ms)
+                        *B.style_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                    if (shareable) {
+                        auto [ins, _] = sib_cache.emplace(skey, std::move(ccs));
+                        build_node(container, ch, in_cs, B, flow, active_link, list_depth, 0, depth + 1, &ins->second);
+                    } else {
+                        build_node(container, ch, in_cs, B, flow, active_link, list_depth, 0, depth + 1, &ccs);
+                    }
+                    continue;
+                }
+                build_node(container, ch, in_cs, B, flow, active_link, list_depth, 0, depth + 1);
+            }
+        } else {
+            for (auto &c : node->children)
+                build_node(container, c.get(), in_cs, B, flow, active_link, list_depth, 0, depth + 1);
+        }
         if (cs.mar_r >= 3.f && flow.cur_has_text)
             flow.emit_text(" ", parent_cs.text, nullptr);
         return;
@@ -1780,6 +2188,8 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
     }
 
     BuildCtx childB = B;
+    if (cs.has_translate && cs.translate_x > 0.f && !cs.offscreen_hidden)
+        childB.fixed_offset_x += cs.translate_x;
     float inner_w = B.viewport_w - cs.pad_l - cs.pad_r - cs.border_l - cs.border_r;
     if (cs.width_px > 0.f && cs.width_pct <= 0.f)
         inner_w = std::min(inner_w, cs.width_px - cs.pad_l - cs.pad_r);
@@ -1792,33 +2202,84 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         build_children_flow(blk, node->children, cs, childB, sub_flow, active_link,
                             next_list_depth, tag == "ol", depth + 1);
     } else if (is_flex) {
-        // Flatten `display: contents` wrappers so CSS `order` (e.g. `order-first`) applies to flex items
-        struct FlexChild { DomNode *node; int order; };
-        std::vector<FlexChild> items;
-        bool any_ordered = false;
-        std::function<void(const std::vector<DomNode::Ptr> &, int)> collect_flex =
-            [&](const std::vector<DomNode::Ptr> &kids, int d) {
-                for (const auto &c : kids) {
-                    if (c->is_element() && d < 6) {
-                        ComputedStyle ccs = compute_style(c.get(), cs, *childB.sheet, childB.viewport_w, childB.dark, childB.base_url);
-                        if (ccs.display == Display::Contents) {
-                            collect_flex(c->children, d + 1);
-                            continue;
+        // Flatten `display: contents` wrappers so CSS `order` (e.g. `order-first`) applies to flex items,
+        // and cache each child's ComputedStyle so build_node never recomputes it.
+        bool need_flex_prescan = childB.sheet->has_contents_or_order_rules;
+        if (!need_flex_prescan) {
+            for (const auto &c : node->children) {
+                if (c->is_element()) {
+                    if (const std::string *st = c->find_attr("style")) {
+                        if (st->find("contents") != std::string::npos || st->find("order") != std::string::npos) {
+                            need_flex_prescan = true;
+                            break;
                         }
-                        if (ccs.flex_order != 0) any_ordered = true;
-                        items.push_back(FlexChild{ c.get(), ccs.flex_order });
-                    } else {
-                        items.push_back(FlexChild{ c.get(), 0 });
                     }
                 }
-            };
-        collect_flex(node->children, 0);
-        if (any_ordered) {
-            std::stable_sort(items.begin(), items.end(),
-                             [](const FlexChild &a, const FlexChild &b) { return a.order < b.order; });
+            }
         }
-        for (const auto &it : items) {
-            build_node(blk, it.node, cs, childB, sub_flow, active_link, next_list_depth, 0, depth + 1);
+        if (!need_flex_prescan) {
+            for (auto &c : node->children)
+                build_node(blk, c.get(), cs, childB, sub_flow, active_link, next_list_depth, 0, depth + 1);
+        } else {
+            struct FlexChild { DomNode *node; int order; bool has_cs; ComputedStyle cs; };
+            std::vector<FlexChild> items;
+            items.reserve(node->children.size());
+            bool any_ordered = false;
+            std::function<void(const std::vector<DomNode::Ptr> &, int)> collect_flex =
+                [&](const std::vector<DomNode::Ptr> &kids, int d) {
+                    bool use_fc = (kids.size() >= 6);
+                    std::unordered_map<std::string, ComputedStyle> fcache;
+                    std::string fkey;
+                    for (const auto &c : kids) {
+                        if (c->is_element() && d < 6) {
+                            ComputedStyle ccs;
+                            bool hit = false;
+                            bool middle_key = false;
+                            if (use_fc &&
+                                (c->attrs.empty() || (c->attrs.size() == 1 && c->attrs[0].first == "class")) &&
+                                c->prev_element_sibling() != nullptr && c->next_element_sibling() != nullptr) {
+                                middle_key = true;
+                                fkey.assign(c->tag);
+                                fkey.push_back('\0');
+                                if (!c->attrs.empty()) fkey.append(c->attrs[0].second);
+                                auto it = fcache.find(fkey);
+                                if (it != fcache.end()) {
+                                    if (childB.style_cache_hits) ++(*childB.style_cache_hits);
+                                    ccs = it->second;
+                                    hit = true;
+                                }
+                            }
+                            if (!hit) {
+                                bool shareable = false;
+                                if (childB.style_calls) ++(*childB.style_calls);
+                                auto ts0 = childB.style_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                                ccs = compute_style(c.get(), cs, *childB.sheet, childB.viewport_w, childB.dark, childB.base_url,
+                                                    middle_key ? &shareable : nullptr);
+                                if (childB.style_ms)
+                                    *childB.style_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                                if (middle_key && shareable)
+                                    fcache.emplace(fkey, ccs);
+                            }
+                            if (ccs.display == Display::Contents) {
+                                collect_flex(c->children, d + 1);
+                                continue;
+                            }
+                            if (ccs.flex_order != 0) any_ordered = true;
+                            items.push_back(FlexChild{ c.get(), ccs.flex_order, true, std::move(ccs) });
+                        } else {
+                            items.push_back(FlexChild{ c.get(), 0, false, {} });
+                        }
+                    }
+                };
+            collect_flex(node->children, 0);
+            if (any_ordered) {
+                std::stable_sort(items.begin(), items.end(),
+                                 [](const FlexChild &a, const FlexChild &b) { return a.order < b.order; });
+            }
+            for (const auto &it : items) {
+                build_node(blk, it.node, cs, childB, sub_flow, active_link, next_list_depth, 0, depth + 1,
+                           it.has_cs ? &it.cs : nullptr);
+            }
         }
     } else {
         int child_ol = 0;
@@ -1872,16 +2333,31 @@ static void build_children_flow(Widget *container, const std::vector<DomNode::Pt
                                 InlineFlow &flow, DomNode *active_link,
                                 int list_depth, bool is_ol, int depth) {
     int child_ol = 0;
+    const bool use_sib_cache = (kids.size() >= 6);
+    std::unordered_map<std::string, ComputedStyle> sib_cache;
+    std::string skey;
     for (size_t i = 0; i < kids.size(); ++i) {
         DomNode *ch = kids[i].get();
         if (is_ol && ch->is_element() && ch->tag == "li") ++child_ol;
 
         // Detect floated block (e.g. Wikipedia <figure typeof="mw:File/Thumb"> or infobox)
-        if (ch->is_element() && !is_ol && B.viewport_w >= 460.f) {
-            ComputedStyle fcs = compute_style(ch, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
-            if (!is_visually_hidden(fcs) &&
-                (fcs.float_side == FloatSide::Right || fcs.float_side == FloatSide::Left) &&
-                (ch->tag == "figure" || ch->tag == "table" || ch->tag == "div" || ch->tag == "aside")) {
+        bool has_pre_cs = false;
+        const ComputedStyle *cached_cs = nullptr;
+        ComputedStyle fcs;
+        if (ch->is_element() && !is_ol && B.viewport_w >= 460.f &&
+            (ch->tag == "figure" || ch->tag == "table" || ch->tag == "div" || ch->tag == "aside")) {
+            bool maybe_float = B.sheet->has_float_rules;
+            if (!maybe_float) {
+                if (const std::string *st = ch->find_attr("style"))
+                    maybe_float = (st->find("float") != std::string::npos || st->find("FLOAT") != std::string::npos);
+            }
+            if (maybe_float) {
+                if (B.style_calls) ++(*B.style_calls);
+                fcs = compute_style(ch, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url);
+                has_pre_cs = true;
+            }
+            if (has_pre_cs && !is_visually_hidden(fcs) &&
+                (fcs.float_side == FloatSide::Right || fcs.float_side == FloatSide::Left)) {
                 // Gather subsequent non-floated flow siblings to sit beside the float
                 float fw = 0.f, fh = 0.f;
                 estimate_float_box(ch, fcs, B.viewport_w, fw, fh);
@@ -1970,8 +2446,35 @@ static void build_children_flow(Widget *container, const std::vector<DomNode::Pt
             }
         }
 
+        if (!has_pre_cs && use_sib_cache && ch->is_element() &&
+            (ch->attrs.empty() || (ch->attrs.size() == 1 && ch->attrs[0].first == "class")) &&
+            ch->prev_element_sibling() != nullptr && ch->next_element_sibling() != nullptr) {
+            skey.assign(ch->tag);
+            skey.push_back('\0');
+            if (!ch->attrs.empty()) skey.append(ch->attrs[0].second);
+            auto it = sib_cache.find(skey);
+            if (it != sib_cache.end()) {
+                if (B.style_cache_hits) ++(*B.style_cache_hits);
+                cached_cs = &it->second;
+            } else {
+                bool shareable = false;
+                if (B.style_calls) ++(*B.style_calls);
+                auto ts0 = B.style_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                fcs = compute_style(ch, parent_cs, *B.sheet, B.viewport_w, B.dark, B.base_url, &shareable);
+                if (B.style_ms)
+                    *B.style_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                if (shareable) {
+                    auto [ins, _] = sib_cache.emplace(skey, std::move(fcs));
+                    cached_cs = &ins->second;
+                } else {
+                    has_pre_cs = true;
+                }
+            }
+        }
+
         build_node(container, ch, parent_cs, B, flow, active_link, list_depth,
-                   (is_ol && ch->is_element() && ch->tag == "li") ? child_ol : 0, depth);
+                   (is_ol && ch->is_element() && ch->tag == "li") ? child_ol : 0, depth,
+                   cached_cs ? cached_cs : (has_pre_cs ? &fcs : nullptr));
     }
 }
 
@@ -1979,29 +2482,97 @@ static void build_children_flow(Widget *container, const std::vector<DomNode::Pt
 // PageView implementation
 // ---------------------------------------------------------------------------
 PageView::PageView(Widget *parent) : Widget(parent) {
-    set_layout(new FlexLayout(FlexDirection::Column, JustifyContent::FlexStart,
-                              AlignItems::Stretch, 0, 0));
     set_live(true);
 }
 
 void PageView::clear() {
     while (!m_children.empty())
         remove_child(m_children.back());
+    m_flow_root = nullptr;
+    m_overlays.clear();
     m_doc = nullptr;
     m_page_bg = m_base_bg;
     m_reflow_budget = 6;
     notify_hover("");
 }
 
+void PageView::add_floating_overlay(const FloatingOverlay &ov) {
+    m_overlays.push_back(ov);
+    std::stable_sort(m_overlays.begin(), m_overlays.end(),
+                     [](const FloatingOverlay &a, const FloatingOverlay &b) {
+                         return a.z_index < b.z_index;
+                     });
+}
+
+Vector2f PageView::to_viewport_coords(const Widget *w, const Vector2i &p_in_parent) const {
+    Vector2i pv_pos = p_in_parent;
+    if (w && w != this) {
+        for (const Widget *cur = w->parent(); cur && cur != this; cur = cur->parent())
+            pv_pos += cur->position();
+    }
+    float scroll_x = 0.0f, scroll_y = 0.0f;
+    if (auto *zsp = dynamic_cast<const ZoomScrollPanel *>(parent())) {
+        double z = std::max(zsp->zoom(), 0.1);
+        scroll_x = (float)(-zsp->pan_offset().x() / z);
+        scroll_y = (float)(-zsp->pan_offset().y() / z);
+    }
+    return Vector2f((float)pv_pos.x() - scroll_x, (float)pv_pos.y() - scroll_y);
+}
+
+Theme *PageView::get_ce_theme(NVGcontext *ctx, NVGcolor fg) {
+    if (!ctx) return nullptr;
+    auto same_col = [](NVGcolor a, NVGcolor b) {
+        return std::fabs(a.r - b.r) < 1e-3f && std::fabs(a.g - b.g) < 1e-3f &&
+               std::fabs(a.b - b.b) < 1e-3f;
+    };
+    if (!m_ce_theme || !same_col(m_ce_theme_fg, fg)) {
+        m_ce_theme = new Theme(ctx);
+        m_ce_theme->m_text_box_bg_top = Color(0, 0, 0, 0);
+        m_ce_theme->m_text_box_bg_bot = Color(0, 0, 0, 0);
+        m_ce_theme->m_text_box_focused_bg_top = Color(0, 0, 0, 0);
+        m_ce_theme->m_text_box_focused_bg_bot = Color(0, 0, 0, 0);
+        m_ce_theme->m_glass_border = Color(0, 0, 0, 0);
+        m_ce_theme->m_border_dark = Color(0, 0, 0, 0);
+        m_ce_theme->m_text_color = Color(fg.r, fg.g, fg.b, 1.0f);
+        m_ce_theme->m_disabled_text_color = Color(fg.r, fg.g, fg.b, 0.45f);
+        m_ce_theme_fg = fg;
+    }
+    return m_ce_theme.get();
+}
+
 void PageView::render(DomDocument *doc, const Stylesheet &sheet,
                       float viewport_w, bool dark_mode) {
+    auto tc0 = std::chrono::steady_clock::now();
+    DomNode *refocus_ce = nullptr;
+    if (Screen *scr = screen()) {
+        std::function<void(Widget *)> find_focused_ce = [&](Widget *w) {
+            if (refocus_ce || !w) return;
+            if (auto *ce = dynamic_cast<ContentEditableBox *>(w)) {
+                if (ce->focused() && ce->m_dom) { refocus_ce = ce->m_dom; return; }
+            }
+            for (Widget *c : w->children()) find_focused_ce(c);
+        };
+        find_focused_ce(this);
+        (void)scr;
+    }
     while (!m_children.empty())
         remove_child(m_children.back());
+    m_flow_root = nullptr;
+    m_overlays.clear();
     m_doc = doc;
     m_page_bg = m_base_bg;
     m_reflow_budget = 6;
+    m_last_clear_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+    m_last_style_ms = 0.0;
+    m_last_svg_ms = 0.0;
+    m_last_style_calls = 0;
+    m_last_style_cache_hits = 0;
     if (!doc || !doc->root()) return;
 
+    int style_calls = 0;
+    int style_cache_hits = 0;
+    double style_ms = 0.0;
+    double svg_ms = 0.0;
     BuildCtx B;
     B.view = this;
     B.doc = doc;
@@ -2011,21 +2582,47 @@ void PageView::render(DomDocument *doc, const Stylesheet &sheet,
     B.base_url = doc->base_url();
     B.code_bg = dark_mode ? nvgRGBA(45, 55, 72, 255) : nvgRGBA(241, 245, 249, 255);
     B.hr_color = dark_mode ? nvgRGBA(71, 85, 105, 255) : nvgRGBA(203, 213, 225, 255);
+    B.style_calls = &style_calls;
+    B.style_cache_hits = &style_cache_hits;
+    B.style_ms = &style_ms;
+    B.svg_ms = &svg_ms;
 
     ComputedStyle root_cs;
     root_cs.text.fontSize = kBaseFontPx;
     root_cs.text.fgColor = m_text_color;
     root_cs.text.opacity = 1.0f;
+    root_cs.ancestor_bloom_valid = true;
+    root_cs.ancestor_class_bloom = 0;
 
     PageBlock *root_blk = make_block(this, doc->body(), FlexDirection::Column,
                                      JustifyContent::FlexStart, AlignItems::Stretch, 0);
     root_blk->m_bg = m_base_bg;
+    m_flow_root = root_blk;
 
     InlineFlow flow;
     build_node(root_blk, doc->root().get(), root_cs, B, flow, nullptr, 0, 0, 0);
     flush_flow(root_blk, flow, B);
 
+    m_last_style_calls = style_calls;
+    m_last_style_cache_hits = style_cache_hits;
+    m_last_style_ms = style_ms;
+    m_last_svg_ms = svg_ms;
     m_page_bg = root_blk->m_bg.a > 0.f ? root_blk->m_bg : m_base_bg;
+
+    if (refocus_ce) {
+        if (Screen *scr = screen()) {
+            ContentEditableBox *found = nullptr;
+            std::function<void(Widget *)> find_new_ce = [&](Widget *w) {
+                if (found || !w) return;
+                if (auto *ce = dynamic_cast<ContentEditableBox *>(w)) {
+                    if (ce->m_dom == refocus_ce) { found = ce; return; }
+                }
+                for (Widget *c : w->children()) find_new_ce(c);
+            };
+            find_new_ce(this);
+            if (found) scr->update_focus(found);
+        }
+    }
 }
 
 int PageView::bind_loaded_images() {
@@ -2105,6 +2702,26 @@ bool PageView::dispatch_dom_event(DomNode *node, const std::string &type) {
     return false;
 }
 
+bool PageView::dispatch_pointer_event(DomNode *node, const std::string &type,
+                                      float client_x, float client_y,
+                                      int button, int buttons, int detail,
+                                      bool shift, bool ctrl, bool meta, bool alt) {
+    if (on_pointer_event && node)
+        return on_pointer_event(node, type, client_x, client_y, button, buttons, detail,
+                                shift, ctrl, meta, alt);
+    if (type == "click")
+        return dispatch_dom_event(node, type);
+    return false;
+}
+
+bool PageView::dispatch_key_event(DomNode *node, const std::string &type,
+                                  const std::string &key, bool shift,
+                                  bool ctrl, bool meta, bool alt) {
+    if (on_key_event && node)
+        return on_key_event(node, type, key, shift, ctrl, meta, alt);
+    return false;
+}
+
 void PageView::submit_form(DomNode *form_node) {
     if (!form_node || !m_doc) return;
     if (dispatch_dom_event(form_node, "submit"))
@@ -2163,13 +2780,47 @@ bool PageView::mouse_enter_event(const Vector2i &p, bool enter) {
     return Widget::mouse_enter_event(p, enter);
 }
 
+bool PageView::mouse_motion_event(const Vector2i &p, const Vector2i &rel,
+                                  int button, int modifiers) {
+    Vector2i local = p - m_pos;
+    Vector2i prev_local = local - rel;
+    bool handled = false;
+    bool hit_overlay = false;
+    for (auto it = m_overlays.rbegin(); it != m_overlays.rend(); ++it) {
+        Widget *w = it->widget;
+        if (!w || !w->visible()) continue;
+        bool contained = !hit_overlay && w->contains(local);
+        bool prev_contained = w->contains(prev_local);
+        if (contained != prev_contained)
+            w->mouse_enter_event(local, contained);
+        if (contained || prev_contained)
+            handled |= w->mouse_motion_event(local, rel, button, modifiers);
+        if (contained) hit_overlay = true;
+    }
+    if (m_flow_root && m_flow_root->visible()) {
+        bool contained = !hit_overlay && m_flow_root->contains(local);
+        bool prev_contained = m_flow_root->contains(prev_local);
+        if (contained != prev_contained)
+            m_flow_root->mouse_enter_event(local, contained);
+        if (contained || prev_contained)
+            handled |= m_flow_root->mouse_motion_event(local, rel, button, modifiers);
+    }
+    return handled || hit_overlay;
+}
+
 bool PageView::mouse_button_event(const Vector2i &p, int button, bool down, int mods) {
-    for (auto it = m_children.rbegin(); it != m_children.rend(); ++it) {
-        Widget *child = *it;
-        if (child->visible() && child->contains(p - m_pos)) {
-            if (child->mouse_button_event(p - m_pos, button, down, mods))
-                return true;
+    Vector2i local = p - m_pos;
+    // Hit-test floating overlays first (topmost z-index first)
+    for (auto it = m_overlays.rbegin(); it != m_overlays.rend(); ++it) {
+        Widget *ov = it->widget;
+        if (ov && ov->visible() && ov->contains(local)) {
+            ov->mouse_button_event(local, button, down, mods);
+            return true;
         }
+    }
+    if (m_flow_root && m_flow_root->visible() && m_flow_root->contains(local)) {
+        if (m_flow_root->mouse_button_event(local, button, down, mods))
+            return true;
     }
     if (down && button == GLFW_MOUSE_BUTTON_RIGHT) {
         ContextHit hit;
@@ -2180,9 +2831,136 @@ bool PageView::mouse_button_event(const Vector2i &p, int button, bool down, int 
     }
     if (down && button == GLFW_MOUSE_BUTTON_LEFT) {
         if (Screen *s = screen()) s->update_focus(nullptr);
+        if (m_doc && m_doc->body()) {
+            Vector2f vp = to_viewport_coords(this, local);
+            bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+            bool ctrl  = (mods & GLFW_MOD_CONTROL) != 0;
+            bool meta  = (mods & GLFW_MOD_SUPER) != 0;
+            bool alt   = (mods & GLFW_MOD_ALT) != 0;
+            dispatch_pointer_event(m_doc->body(), "pointerdown", vp.x(), vp.y(),
+                                   0, 1, 1, shift, ctrl, meta, alt);
+            dispatch_pointer_event(m_doc->body(), "mousedown", vp.x(), vp.y(),
+                                   0, 1, 1, shift, ctrl, meta, alt);
+        }
         return true; // consume so ancestor tab container doesn't grab focus ring
     }
     return false;
+}
+
+void PageView::position_overlays(NVGcontext *ctx) {
+    if (m_overlays.empty()) return;
+    float scroll_x = 0.0f, scroll_y = 0.0f;
+    float view_w = (float)std::max(m_size.x(), 320);
+    float view_h = (float)std::max(m_size.y(), 240);
+    if (auto *zsp = dynamic_cast<const ZoomScrollPanel *>(parent())) {
+        double z = std::max(zsp->zoom(), 0.1);
+        scroll_x = (float)(-zsp->pan_offset().x() / z);
+        scroll_y = (float)(-zsp->pan_offset().y() / z);
+        view_w = (float)(zsp->width() / z);
+        view_h = (float)(zsp->height() / z);
+    }
+    int max_ow = std::max(160, (int)std::floor(view_w) - 16);
+    int max_oh = std::max(60, (int)std::floor(view_h) - 16);
+
+    for (auto &ov : m_overlays) {
+        if (!ov.widget) continue;
+        if (ctx) {
+            if (ov.full_height) {
+                int max_dw = std::max(160, (int)std::floor(view_w) - 48);
+                int ow = ov.explicit_w > 40.f
+                    ? std::clamp((int)std::lround(ov.explicit_w), 160, max_dw)
+                    : std::clamp(ov.widget->preferred_size_for_width(ctx, max_dw).x(), 160, max_dw);
+                int oh = std::max(120, (int)std::floor(view_h));
+                ov.widget->set_size(Vector2i(ow, oh));
+                ov.widget->perform_layout(ctx);
+            } else {
+                Vector2i pref = ov.widget->preferred_size_for_width(ctx, max_ow);
+                int ow = std::clamp(pref.x(), 32, max_ow);
+                int oh = std::clamp(pref.y(), 20, max_oh);
+                ov.widget->set_size(Vector2i(ow, oh));
+                ov.widget->perform_layout(ctx);
+                Vector2i pref2 = ov.widget->preferred_size_for_width(ctx, ow);
+                if (pref2.y() > oh && pref2.y() <= max_oh) {
+                    oh = pref2.y();
+                    ov.widget->set_size(Vector2i(ow, oh));
+                    ov.widget->perform_layout(ctx);
+                }
+            }
+        }
+        float ow = (float)std::max(ov.widget->size().x(), 32);
+        float oh = (float)std::max(ov.widget->size().y(), 20);
+        float fx = 0.0f, fy = 0.0f;
+        if (ov.has_x) fx = ov.x;
+        else if (ov.has_right) fx = view_w - ov.right - ow;
+        else fx = (view_w - ow) * 0.5f;
+
+        if (ov.has_y) fy = ov.y;
+        else if (ov.has_bottom) fy = view_h - ov.bottom - oh;
+        else fy = (view_h - oh) * 0.5f;
+
+        if (!ov.full_height) {
+            fx = std::clamp(fx, 6.0f, std::max(6.0f, view_w - ow - 6.0f));
+            fy = std::clamp(fy, 6.0f, std::max(6.0f, view_h - oh - 6.0f));
+        }
+
+        ov.widget->set_position(Vector2i((int)std::lround(scroll_x + fx),
+                                         (int)std::lround(scroll_y + fy)));
+    }
+}
+
+void PageView::sync_layout_rects() {
+    if (!m_doc || !m_doc->root()) return;
+    float scroll_x = 0.0f, scroll_y = 0.0f;
+    if (auto *zsp = dynamic_cast<const ZoomScrollPanel *>(parent())) {
+        double z = std::max(zsp->zoom(), 0.1);
+        scroll_x = (float)(-zsp->pan_offset().x() / z);
+        scroll_y = (float)(-zsp->pan_offset().y() / z);
+    }
+
+    // Track whether any rendered node's size changed (triggers deferred ResizeObserver)
+    bool any_size_changed = false;
+    std::function<void(Widget *, int, int)> walk = [&](Widget *w, int ox, int oy) {
+        if (!w || !w->visible()) return;
+        int wx = ox + w->position().x();
+        int wy = oy + w->position().y();
+        DomNode *dom = nullptr;
+        if (auto *pb = dynamic_cast<PageBlock *>(w)) dom = pb->m_dom;
+        else if (auto *ce = dynamic_cast<ContentEditableBox *>(w)) dom = ce->m_dom;
+        if (dom) {
+            float nx = (float)wx - scroll_x;
+            float ny = (float)wy - scroll_y;
+            float nw = (float)w->size().x();
+            float nh = (float)w->size().y();
+            if (!dom->has_layout_rect) {
+                if (nw > 0.f && nh > 0.f) any_size_changed = true;
+            } else if (std::fabs(dom->layout_w - nw) > 0.5f || std::fabs(dom->layout_h - nh) > 0.5f) {
+                any_size_changed = true;
+            }
+            dom->layout_x = nx;
+            dom->layout_y = ny;
+            dom->layout_w = nw;
+            dom->layout_h = nh;
+            dom->has_layout_rect = true;
+        }
+        for (Widget *c : w->children())
+            walk(c, wx, wy);
+    };
+    if (m_flow_root) walk(m_flow_root, 0, 0);
+    for (const auto &ov : m_overlays)
+        if (ov.widget) walk(ov.widget, 0, 0);
+
+    if (any_size_changed && on_layout_rects_updated)
+        on_layout_rects_updated();
+}
+
+void PageView::perform_layout(NVGcontext *ctx) {
+    if (m_flow_root) {
+        m_flow_root->set_position(Vector2i(0, 0));
+        m_flow_root->set_size(m_size);
+        m_flow_root->perform_layout(ctx);
+    }
+    position_overlays(ctx);
+    sync_layout_rects();
 }
 
 Vector2i PageView::preferred_size(NVGcontext *ctx) const {
@@ -2190,9 +2968,10 @@ Vector2i PageView::preferred_size(NVGcontext *ctx) const {
 }
 
 Vector2i PageView::preferred_size_for_width(NVGcontext *ctx, int avail_w) const {
+    if (!m_flow_root) return Vector2i(0, 0);
     Vector2i p = (avail_w > 0)
-        ? Widget::preferred_size_for_width(ctx, avail_w)
-        : Widget::preferred_size(ctx);
+        ? m_flow_root->preferred_size_for_width(ctx, avail_w)
+        : m_flow_root->preferred_size(ctx);
     p.x() = 0; // width comes from viewport
     return p;
 }
@@ -2202,6 +2981,9 @@ void PageView::draw(NVGcontext *ctx) {
         m_reflow_pending = false;
         if (Screen *s = screen()) s->perform_layout();
     }
+    if (!m_overlays.empty())
+        position_overlays(nullptr); // keep fixed overlays pinned to current scroll offset
+
     if (m_page_bg.a > 0.f) {
         nvgBeginPath(ctx);
         nvgRect(ctx, (float)m_pos.x(), (float)m_pos.y(),
@@ -2223,12 +3005,16 @@ void PageView::draw(NVGcontext *ctx) {
 
     nvgSave(ctx);
     nvgTranslate(ctx, (float)m_pos.x(), (float)m_pos.y());
-    for (Widget *child : m_children) {
-        if (!child->visible()) continue;
-        if (auto *pb = dynamic_cast<PageBlock *>(child))
+    if (m_flow_root && m_flow_root->visible()) {
+        if (auto *pb = dynamic_cast<PageBlock *>(m_flow_root))
             pb->draw_culled(ctx, vis_y0, vis_y1, cull);
         else
-            child->draw(ctx);
+            m_flow_root->draw(ctx);
+    }
+    // Paint floating overlays on top in ascending z-index order
+    for (const auto &ov : m_overlays) {
+        if (!ov.widget || !ov.widget->visible()) continue;
+        ov.widget->draw(ctx);
     }
     nvgRestore(ctx);
 }

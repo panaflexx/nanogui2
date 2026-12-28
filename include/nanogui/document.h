@@ -169,6 +169,8 @@ public:
     /// widgets (e.g. HtmlDocument's height-for-width probes) set this
     /// around their probe draw and read last_drawn_height.
     bool  layout_only      = false;
+    float clip_y_min       = -1e9f;  ///< Optional vertical viewport cull lower bound (draw-space)
+    float clip_y_max       =  1e9f;  ///< Optional vertical viewport cull upper bound (draw-space)
     mutable float last_drawn_height = 0.0f; ///< Set by draw(); total content height in pixels.
 
     Paragraph* addParagraph();

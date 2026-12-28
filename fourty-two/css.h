@@ -9,8 +9,10 @@
 #include <nanovg.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ft {
@@ -58,6 +60,19 @@ struct ComputedStyle {
     bool      height_zero = false;
     bool      has_z_index = false;
     int       z_index = 0;
+    bool      has_left = false;
+    float     left_px = 0.0f;
+    bool      has_top = false;
+    float     top_px = 0.0f;
+    bool      has_right = false;
+    float     right_px = 0.0f;
+    bool      has_bottom = false;
+    float     bottom_px = 0.0f;
+    bool      has_translate = false;
+    float     translate_x = 0.0f;
+    float     translate_y = 0.0f;
+    bool      cursor_pointer = false;
+    bool      pointer_events_none = false;
     int       grid_cols = 0;
     NVGcolor  background_color = NVGcolor{{{0, 0, 0, 0}}};
     bool      bg_current_color = false;
@@ -97,14 +112,60 @@ struct ComputedStyle {
     int         flex_order = 0;
     bool        flex_wrap = false;
 
-    // Inherited CSS custom properties (--name -> raw value)
-    std::unordered_map<std::string, std::string> vars;
+    // Inherited CSS custom properties (--name -> raw value), copy-on-write parent chain
+    struct VarScope {
+        std::shared_ptr<const VarScope> parent;
+        std::unordered_map<std::string, std::string> local;
+        uint64_t const_var_rules_mask = 0; // bitmask of universal constant --* rules active & unmodified
+        const std::string *find(const std::string &name) const {
+            for (const VarScope *s = this; s; s = s->parent.get()) {
+                auto it = s->local.find(name);
+                if (it != s->local.end()) return &it->second;
+            }
+            return nullptr;
+        }
+    };
+    std::shared_ptr<const VarScope> vars;
+    uint64_t ancestor_class_bloom = 0; // 64-bit bloom filter of lowercased class names on this element & ancestors
+    bool     ancestor_bloom_valid = false; // set true when computed top-down from document root
+
+    std::string get_var(const std::string &name) const {
+        if (!vars) return {};
+        const std::string *v = vars->find(name);
+        return v ? *v : std::string{};
+    }
+};
+
+enum class CssPropId : uint8_t {
+    Unknown = 0,
+    Color, BackgroundColor, BackgroundImage, MaskImage, Background,
+    Position, ZIndex, Left, Top, Right, Bottom, Cursor, PointerEvents, Float, Clear,
+    Clip, ClipPath, Transform, BoxShadow, Display, Visibility, Opacity,
+    FontSize, FontWeight, FontStyle, FontFamily, TextDecoration, TextTransform,
+    TextAlign, WhiteSpace, LineHeight, LetterSpacing,
+    Width, MinWidth, MaxWidth, Height, MinHeight, MaxHeight,
+    Padding, PaddingTop, PaddingRight, PaddingBottom, PaddingLeft,
+    PaddingInline, PaddingInlineStart, PaddingInlineEnd,
+    PaddingBlock, PaddingBlockStart, PaddingBlockEnd,
+    Margin, MarginTop, MarginRight, MarginBottom, MarginLeft,
+    MarginInline, MarginInlineStart, MarginInlineEnd,
+    MarginBlock, MarginBlockStart, MarginBlockEnd,
+    GridTemplateColumns,
+    Border, BorderTop, BorderRight, BorderBottom, BorderLeft,
+    BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth,
+    BorderWidth, BorderColor, BorderRadius, BoxSizing, Overflow,
+    FlexDirection, FlexFlow, JustifyContent, AlignItems, Gap,
+    FlexGrow, Flex, FlexWrap, Order, ListStyle
 };
 
 struct CssDecl {
     std::string prop;       // lowercase property name (or --custom-prop)
     std::string val;        // trimmed value (!important stripped)
+    std::string val_lower;  // pre-lowercased val (when !has_var)
+    CssPropId   prop_id = CssPropId::Unknown;
     bool        important = false;
+    bool        is_custom_prop = false;
+    bool        has_var = false;
 };
 
 enum class AttrOp : uint8_t { Exists, Equals, Word, Prefix, Suffix, Substr };
@@ -116,6 +177,8 @@ struct AttrCheck {
 
 enum class PseudoKind : uint8_t { None, FirstChild, LastChild, Root, NthChild, Link };
 
+struct Selector;
+
 struct SimpleSelector {
     bool        universal = false;
     std::string tag;
@@ -124,8 +187,9 @@ struct SimpleSelector {
     std::vector<AttrCheck>   attrs;
     PseudoKind  pseudo = PseudoKind::None;
     int         nth_a = 0, nth_b = 0; // an+b
-    std::vector<std::string> negations; // raw :not(...) inner simple selectors
-    std::vector<std::vector<std::string>> any_of_groups; // each :where(...) / :is(...) group (AND across groups, OR within)
+    bool        neg_checked = false;  // :not(:checked)
+    std::vector<SimpleSelector> negations; // pre-parsed :not(...) inner simple selectors
+    std::vector<std::vector<std::shared_ptr<Selector>>> any_of_groups; // pre-parsed :where(...) / :is(...)
     char        combinator = 0; // ' ', '>', '+', '~' (link to right-hand part)
 };
 
@@ -133,6 +197,7 @@ struct Selector {
     SimpleSelector              target;    // rightmost
     std::vector<SimpleSelector> chain;     // right-to-left preceding parts
     int                         spec = 0;  // id*100 + class/attr/pseudo*10 + tag
+    uint64_t                    required_ancestor_bloom = 0; // bloom bits required in parent's ancestor_class_bloom
 };
 
 struct CssRule {
@@ -140,6 +205,12 @@ struct CssRule {
     std::vector<CssDecl> decls;
     int                  order = 0;
     int                  origin = 1; // 0 = UA, 1 = author
+    bool                 has_custom_prop = false;
+    bool                 has_important = false;
+    mutable bool         has_known_prop = false;
+    mutable bool         has_first_or_last_child = false;
+    mutable bool         has_nth_or_sibling = false;
+    mutable uint64_t     const_var_rule_bit = 0;
 };
 
 struct Stylesheet {
@@ -147,7 +218,13 @@ struct Stylesheet {
     mutable std::unordered_map<std::string, std::vector<const CssRule *>> by_id;
     mutable std::unordered_map<std::string, std::vector<const CssRule *>> by_class;
     mutable std::unordered_map<std::string, std::vector<const CssRule *>> by_tag;
+    mutable std::unordered_map<std::string, std::vector<const CssRule *>> by_attr;
     mutable std::vector<const CssRule *> universal_rules;
+    mutable bool has_mask_image_rules = false;
+    mutable bool has_unclassed_mask_rules = false;
+    mutable std::unordered_set<std::string> mask_classes;
+    mutable bool has_float_rules = false;
+    mutable bool has_contents_or_order_rules = false;
     mutable bool indexed = false;
 
     void build_index() const;
@@ -169,7 +246,8 @@ void add_user_agent_styles(Stylesheet &sheet, bool dark_mode);
 /* Compute the full style for an element given its parent's ComputedStyle. */
 ComputedStyle compute_style(const DomNode *el, const ComputedStyle &parent_style,
                             const Stylesheet &sheet, float viewport_w,
-                            bool dark_mode, const std::string &base_url);
+                            bool dark_mode, const std::string &base_url,
+                            bool *out_sibling_shareable = nullptr);
 
 /* Used by DomNode::query_selector / query_selector_all. */
 DomNode *css_query_selector(DomNode *root, const std::string &selector_list);

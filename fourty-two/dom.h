@@ -44,7 +44,15 @@ public:
     bool        form_checked_dirty = false;
     int         form_selected_index = -1;
 
+    // Last rendered viewport-relative layout rect (synced from PageView -> JS getBoundingClientRect)
+    float       layout_x = 0.0f;
+    float       layout_y = 0.0f;
+    float       layout_w = 0.0f;
+    float       layout_h = 0.0f;
+    bool        has_layout_rect = false;
+
     DomNode    *parent = nullptr;
+    size_t      child_idx = 0; // index in parent->children for O(1) sibling traversal
     DomDocument *owner_doc = nullptr;
     std::vector<Ptr> children;
 
@@ -122,6 +130,7 @@ public:
 private:
     void notify_mutated();
     void attach_doc_recursive(DomDocument *doc);
+    void reindex_children(size_t start = 0);
 };
 
 struct ScriptSpec {
@@ -176,6 +185,12 @@ public:
     bool dirty() const { return m_dirty; }
     void mark_dirty();
     void clear_dirty() { m_dirty = false; }
+    bool styles_dirty() const { return m_styles_dirty; }
+    void mark_styles_dirty() { m_styles_dirty = true; }
+    void clear_styles_dirty() { m_styles_dirty = false; }
+    bool scripts_dirty() const { return m_scripts_dirty; }
+    void mark_scripts_dirty() { m_scripts_dirty = true; }
+    void clear_scripts_dirty() { m_scripts_dirty = false; }
     uint64_t mutation_version() const { return m_version; }
     std::function<void()> on_mutate;
 
@@ -185,6 +200,8 @@ private:
     DomNode::Ptr m_root;
     uint64_t     m_next_uid = 0;
     bool         m_dirty = false;
+    bool         m_styles_dirty = true;
+    bool         m_scripts_dirty = true;
     uint64_t     m_version = 0;
     std::string  m_title_override;
 };

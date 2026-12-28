@@ -13,10 +13,14 @@
 #include <nanogui/zoomscrollpanel.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +39,32 @@ struct NetLogEntry {
     size_t      bytes = 0;
     double      ms = 0.0;
     bool        ok = false;
+};
+
+struct PerfCounters {
+    bool   enabled = false;
+    int    renders = 0;
+    int    chunks = 0;
+    int    ticks = 0;
+    int    draws = 0;
+    int    completions_finished = 0;
+    double css_parse_ms = 0.0, css_parse_max_ms = 0.0;
+    double page_render_ms = 0.0, page_render_max_ms = 0.0;
+    double layout_ms = 0.0, layout_max_ms = 0.0;
+    double js_chunk_ms = 0.0, js_chunk_max_ms = 0.0;
+    double js_tick_ms = 0.0, js_tick_max_ms = 0.0;
+    double draw_ms = 0.0, draw_max_ms = 0.0;
+    double max_frame_gap_ms = 0.0;
+    int    gaps_over_50 = 0;
+    int    gaps_over_100 = 0;
+    int    gaps_over_200 = 0;
+    size_t peak_dom_nodes = 0;
+    size_t peak_widgets = 0;
+    int    total_style_calls = 0;
+    int    total_style_cache_hits = 0;
+    double render_clear_ms = 0.0;
+    double render_style_ms = 0.0;
+    double render_svg_ms = 0.0;
 };
 
 class BrowserTab {
@@ -67,6 +97,7 @@ public:
     const std::string        &status_text() const { return m_status; }
     bool                      loading() const { return m_loading; }
     bool                      has_pending_work() const;
+    void                      set_foreground(bool foreground);
 
     // Theme & zoom
     void set_dark_mode(bool dark);
@@ -85,7 +116,24 @@ public:
 
     // Per-frame / timer pump (called on GUI thread)
     void tick();
+    bool consume_async_tick_flag() {
+        bool v = m_ticked_in_async;
+        m_ticked_in_async = false;
+        return v;
+    }
     int  next_timer_ms() const;
+    bool has_floating_overlays() const { return m_view && m_view->has_floating_overlays(); }
+    bool dispatch_key_event(const std::string &type, const std::string &key,
+                            bool shift = false, bool ctrl = false,
+                            bool meta = false, bool alt = false);
+    bool click_selector(const std::string &css_selector);
+    bool submit_chat_prompt(const std::string &prompt);
+    bool has_selector(const std::string &css_selector) const;
+    PerfCounters &perf() { return m_perf; }
+    const PerfCounters &perf() const { return m_perf; }
+    void set_perf_enabled(bool en);
+    JsPerfStats js_perf_stats() const { return m_js ? m_js->perf_stats() : JsPerfStats{}; }
+    const Stylesheet &stylesheet() const { return m_sheet; }
 
     // Callbacks to BrowserApp
     std::function<void()>                            on_state_changed;
@@ -110,7 +158,14 @@ private:
     void handle_form_submit(const FormSubmission &sub);
     void add_console(ConsoleLevel lvl, const std::string &msg);
     void add_net_log(const std::string &kind, const std::string &url, const NetResponse &r);
+    void abort_all_fetches();
+    void request_deferred_render(bool immediate = false);
+    void flush_render_if_dirty(bool force = false);
+    void request_tick();
+    bool defer_background_tick();
+    void arm_wakeup_at(std::chrono::steady_clock::time_point target);
     void schedule_timer_wakeup();
+    void stop_wakeup_thread();
 
     NetClient                *m_net = nullptr;
     NVGcontext               *m_nvg = nullptr;
@@ -124,7 +179,45 @@ private:
     bool     m_dark = false;
     bool     m_loading = false;
     bool     m_render_dirty = false;
-    bool     m_timer_wakeup_armed = false;
+    bool     m_force_next_render = false;
+    bool     m_ticked_in_async = false;
+    bool     m_ro_notify_armed = false;
+    bool     m_in_modal_dialog = false;
+    std::atomic<bool> m_tick_queued{false};
+    std::atomic<bool> m_foreground{true};
+    std::atomic<int64_t> m_background_tick_after_ms{0};
+    std::atomic<int>  m_stream_coalesce_ms{33};
+    std::chrono::steady_clock::time_point m_last_render_time{};
+    double   m_last_render_dur_ms = 0.0;
+    double   m_last_chunk_dur_ms = 0.0;
+
+    // Stylesheet parse cache (avoids re-parsing Tailwind/external CSS on every DOM frame)
+    bool        m_sheet_valid = false;
+    int         m_sheet_vw = 0;
+    bool        m_sheet_dark = false;
+    std::string m_sheet_inline_css;
+
+    // Preemptible timer wakeup thread (lazy-started on first >0ms timer, joined in ~BrowserTab)
+    std::mutex                            m_wakeup_mtx;
+    std::condition_variable               m_wakeup_cv;
+    std::thread                           m_wakeup_thread;
+    bool                                  m_wakeup_stop = false;
+    bool                                  m_wakeup_has_target = false;
+    std::chrono::steady_clock::time_point m_wakeup_target{};
+
+    struct StreamChunkBuf {
+        std::mutex  mtx;
+        std::string pending;
+        uint64_t    gen = 0;
+        uint64_t    fid = 0;
+        bool        headers_delivered = false;
+        bool        scheduled = false;
+        std::chrono::steady_clock::time_point last_deliver{};
+    };
+    void drain_stream_chunks(bool allow_render = false);
+
+    std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> m_fetch_aborts;
+    std::unordered_map<uint64_t, std::shared_ptr<StreamChunkBuf>>    m_stream_bufs;
 
     std::string m_url;
     std::string m_title = "New Tab";
@@ -160,9 +253,11 @@ private:
     int m_pending_js = 0;
     int m_pending_fetch = 0;
     int m_last_render_w = 0;
+    int m_last_render_h = 0;
 
     std::vector<ConsoleEntry> m_console;
     std::vector<NetLogEntry>  m_net_log;
+    PerfCounters              m_perf;
 };
 
 } // namespace ft

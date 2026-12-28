@@ -113,8 +113,17 @@ NetClient::NetClient(int worker_threads, std::string cookie_path)
 NetClient::~NetClient() {
     m_stop.store(true);
     m_q_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(m_stream_mtx);
+        for (auto &flag : m_stream_aborts)
+            if (flag) flag->store(true);
+    }
     for (auto &t : m_workers)
         if (t.joinable()) t.join();
+    {
+        std::unique_lock<std::mutex> lk(m_stream_mtx);
+        m_stream_cv.wait(lk, [this]() { return m_active_streams == 0; });
+    }
     // Flush shared cookies to disk on clean shutdown
     if (!m_cookie_path.empty() && m_share) {
         CURL *flusher = curl_easy_init();
@@ -147,6 +156,36 @@ void NetClient::worker_loop() {
 }
 
 void NetClient::fetch_async(NetRequest req, std::function<void(NetResponse)> cb) {
+    if (req.on_chunk) {
+        if (!req.abort_flag)
+            req.abort_flag = std::make_shared<std::atomic<bool>>(false);
+        auto flag = req.abort_flag;
+        {
+            std::lock_guard<std::mutex> lk(m_stream_mtx);
+            if (m_stop.load()) {
+                flag->store(true);
+                NetResponse aborted;
+                aborted.ok = false;
+                aborted.error = "AbortError";
+                if (cb) cb(std::move(aborted));
+                return;
+            }
+            ++m_active_streams;
+            m_stream_aborts.push_back(flag);
+        }
+        std::thread([this, flag, req = std::move(req), cb = std::move(cb)]() mutable {
+            NetResponse resp = fetch_sync(req);
+            if (cb) cb(std::move(resp));
+            {
+                std::lock_guard<std::mutex> lk(m_stream_mtx);
+                auto it = std::find(m_stream_aborts.begin(), m_stream_aborts.end(), flag);
+                if (it != m_stream_aborts.end()) m_stream_aborts.erase(it);
+                --m_active_streams;
+            }
+            m_stream_cv.notify_all();
+        }).detach();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(m_q_mtx);
         m_queue.push_back(Job{ std::move(req), std::move(cb) });
@@ -544,6 +583,8 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     // Streaming requests (e.g. LLM SSE) must not time out after 20s
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, req.on_chunk ? 0L : (long)req.timeout_sec);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    if (req.on_chunk)
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""); // gzip, deflate, br, zstd
     curl_easy_setopt(curl, CURLOPT_USERAGENT,
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) FourtyTwo/0.1 Chrome/128.0.0.0 Safari/537.36");
@@ -600,6 +641,7 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     resp.status = (int)code;
     if (eff) resp.final_url = eff;
     if (ct)  resp.content_type = ct;
+    resp.received_bytes = req.on_chunk ? wctx.received_bytes : resp.body.size();
 
     if (hdr_list) curl_slist_free_all(hdr_list);
     curl_easy_cleanup(curl);

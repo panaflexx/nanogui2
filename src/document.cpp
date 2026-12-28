@@ -526,6 +526,8 @@ void Document::draw(NVGcontext* ctx, float originX, float originY) {
     // ---- Fast path: content/width unchanged (selection drag, hover, move).
     // Replay from the layout cache — no nvgTextBounds reflow.
     for (const RichLine& rl : m_rich_layout) {
+        if (rl.y_bottom < clip_y_min || rl.y_top > clip_y_max)
+            continue;
         if (rl.block_image && !rl.words.empty()) {
             const WordLayout& iw = rl.words[0];
             draw_image_block(ctx, iw.image, iw.x, rl.baseline,

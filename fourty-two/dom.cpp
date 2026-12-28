@@ -53,20 +53,48 @@ bool html_is_parseable_safe(const std::string &html) {
 // DomNode methods
 // ---------------------------------------------------------------------------
 void DomNode::notify_mutated() {
-    if (owner_doc) owner_doc->mark_dirty();
+    if (owner_doc) {
+        if (tag == "style" || (parent && parent->tag == "style"))
+            owner_doc->mark_styles_dirty();
+        if (tag == "script" || (parent && parent->tag == "script"))
+            owner_doc->mark_scripts_dirty();
+        owner_doc->mark_dirty();
+    }
 }
 
 void DomNode::attach_doc_recursive(DomDocument *doc) {
     owner_doc = doc;
-    if (doc && uid == 0) uid = doc->alloc_uid();
-    for (auto &c : children)
-        c->attach_doc_recursive(doc);
+    if (doc) {
+        if (uid == 0) uid = doc->alloc_uid();
+        if (is_element()) {
+            if (tag == "style") doc->mark_styles_dirty();
+            else if (tag == "script") doc->mark_scripts_dirty();
+        }
+    }
+    for (size_t i = 0; i < children.size(); ++i) {
+        children[i]->child_idx = i;
+        children[i]->attach_doc_recursive(doc);
+    }
+}
+
+void DomNode::reindex_children(size_t start) {
+    for (size_t i = start; i < children.size(); ++i)
+        children[i]->child_idx = i;
+}
+
+static inline char ascii_lower_ch(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
 const std::string *DomNode::find_attr(std::string_view name) const {
-    std::string low = to_lower_str(name);
+    const size_t n = name.size();
     for (const auto &kv : attrs) {
-        if (kv.first == low) return &kv.second;
+        if (kv.first.size() != n) continue;
+        bool eq = true;
+        for (size_t i = 0; i < n; ++i) {
+            if (kv.first[i] != ascii_lower_ch(name[i])) { eq = false; break; }
+        }
+        if (eq) return &kv.second;
     }
     return nullptr;
 }
@@ -290,6 +318,7 @@ DomNode::Ptr DomNode::get_template_content() {
         if (!children.empty()) {
             for (auto &c : children) {
                 c->parent = template_content.get();
+                c->child_idx = template_content->children.size();
                 template_content->children.push_back(std::move(c));
             }
             children.clear();
@@ -316,6 +345,7 @@ DomNode::Ptr DomNode::clone_node(bool deep) const {
         for (const auto &c : children) {
             auto cc = c->clone_node(true);
             cc->parent = copy.get();
+            cc->child_idx = copy->children.size();
             copy->children.push_back(std::move(cc));
         }
         if (template_content) {
@@ -332,6 +362,7 @@ DomNode::Ptr DomNode::append_child(const Ptr &child) {
         child->children.clear();
         for (auto &c : moved) {
             c->parent = this;
+            c->child_idx = children.size();
             if (owner_doc) c->attach_doc_recursive(owner_doc);
             children.push_back(std::move(c));
         }
@@ -339,10 +370,23 @@ DomNode::Ptr DomNode::append_child(const Ptr &child) {
         return child;
     }
     if (child->parent) {
-        auto &sibs = child->parent->children;
-        sibs.erase(std::remove(sibs.begin(), sibs.end(), child), sibs.end());
+        DomNode *old_p = child->parent;
+        auto &sibs = old_p->children;
+        size_t start = 0;
+        if (child->child_idx < sibs.size() && sibs[child->child_idx].get() == child.get()) {
+            start = child->child_idx;
+            sibs.erase(sibs.begin() + (ptrdiff_t)start);
+        } else {
+            auto it = std::find(sibs.begin(), sibs.end(), child);
+            if (it != sibs.end()) {
+                start = (size_t)(it - sibs.begin());
+                sibs.erase(it);
+            }
+        }
+        old_p->reindex_children(start);
     }
     child->parent = this;
+    child->child_idx = children.size();
     if (owner_doc) child->attach_doc_recursive(owner_doc);
     children.push_back(child);
     notify_mutated();
@@ -355,66 +399,107 @@ DomNode::Ptr DomNode::insert_before(const Ptr &child, const Ptr &ref) {
     if (child->is_fragment()) {
         auto moved = std::move(child->children);
         child->children.clear();
-        auto it = std::find(children.begin(), children.end(), ref);
+        size_t pos = children.size();
+        if (ref->parent == this && ref->child_idx < children.size() && children[ref->child_idx].get() == ref.get())
+            pos = ref->child_idx;
+        else {
+            auto it = std::find(children.begin(), children.end(), ref);
+            if (it != children.end()) pos = (size_t)(it - children.begin());
+        }
+        auto it = children.begin() + (ptrdiff_t)pos;
         for (auto &c : moved) {
             c->parent = this;
             if (owner_doc) c->attach_doc_recursive(owner_doc);
             it = children.insert(it, std::move(c));
             ++it;
         }
+        reindex_children(pos);
         notify_mutated();
         return child;
     }
     if (child->parent) {
-        auto &sibs = child->parent->children;
-        sibs.erase(std::remove(sibs.begin(), sibs.end(), child), sibs.end());
+        DomNode *old_p = child->parent;
+        auto &sibs = old_p->children;
+        size_t start = 0;
+        if (child->child_idx < sibs.size() && sibs[child->child_idx].get() == child.get()) {
+            start = child->child_idx;
+            sibs.erase(sibs.begin() + (ptrdiff_t)start);
+        } else {
+            auto it = std::find(sibs.begin(), sibs.end(), child);
+            if (it != sibs.end()) {
+                start = (size_t)(it - sibs.begin());
+                sibs.erase(it);
+            }
+        }
+        old_p->reindex_children(start);
     }
-    auto it = std::find(children.begin(), children.end(), ref);
+    size_t pos = children.size();
+    if (ref->parent == this && ref->child_idx < children.size() && children[ref->child_idx].get() == ref.get())
+        pos = ref->child_idx;
+    else {
+        auto it = std::find(children.begin(), children.end(), ref);
+        if (it != children.end()) pos = (size_t)(it - children.begin());
+    }
     child->parent = this;
     if (owner_doc) child->attach_doc_recursive(owner_doc);
-    if (it == children.end())
+    if (pos >= children.size()) {
+        child->child_idx = children.size();
         children.push_back(child);
-    else
-        children.insert(it, child);
+    } else {
+        children.insert(children.begin() + (ptrdiff_t)pos, child);
+        reindex_children(pos);
+    }
     notify_mutated();
     return child;
 }
 
 DomNode::Ptr DomNode::remove_child(const Ptr &child) {
-    auto it = std::find(children.begin(), children.end(), child);
-    if (it == children.end()) return nullptr;
-    Ptr out = *it;
-    children.erase(it);
+    if (!child) return nullptr;
+    size_t idx = children.size();
+    if (child->child_idx < children.size() && children[child->child_idx].get() == child.get()) {
+        idx = child->child_idx;
+    } else {
+        auto it = std::find(children.begin(), children.end(), child);
+        if (it == children.end()) return nullptr;
+        idx = (size_t)(it - children.begin());
+    }
+    Ptr out = children[idx];
+    children.erase(children.begin() + (ptrdiff_t)idx);
+    reindex_children(idx);
     out->parent = nullptr;
+    out->child_idx = 0;
+    if (owner_doc && out->is_element() && out->tag == "style")
+        owner_doc->mark_styles_dirty();
     notify_mutated();
     return out;
 }
 
 void DomNode::clear_children() {
     if (children.empty()) return;
-    for (auto &c : children) c->parent = nullptr;
+    for (auto &c : children) { c->parent = nullptr; c->child_idx = 0; }
     children.clear();
     notify_mutated();
 }
 
+static size_t resolve_child_index(const DomNode *node) {
+    const auto &sibs = node->parent->children;
+    if (node->child_idx < sibs.size() && sibs[node->child_idx].get() == node)
+        return node->child_idx;
+    for (size_t i = 0; i < sibs.size(); ++i)
+        if (sibs[i].get() == node) return i;
+    return sibs.size();
+}
+
 DomNode *DomNode::prev_sibling() const {
     if (!parent) return nullptr;
-    const auto &sibs = parent->children;
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        if (sibs[i].get() == this)
-            return i > 0 ? sibs[i - 1].get() : nullptr;
-    }
-    return nullptr;
+    size_t i = resolve_child_index(this);
+    return (i > 0 && i < parent->children.size()) ? parent->children[i - 1].get() : nullptr;
 }
 
 DomNode *DomNode::next_sibling() const {
     if (!parent) return nullptr;
-    const auto &sibs = parent->children;
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        if (sibs[i].get() == this)
-            return (i + 1 < sibs.size()) ? sibs[i + 1].get() : nullptr;
-    }
-    return nullptr;
+    size_t i = resolve_child_index(this);
+    return (i + 1 < parent->children.size()) ? parent->children[i + 1].get() : nullptr;
 }
 
 bool DomNode::contains_node(const DomNode *other) const {
@@ -438,26 +523,20 @@ DomNode *DomNode::last_element_child() const {
 DomNode *DomNode::prev_element_sibling() const {
     if (!parent) return nullptr;
     const auto &sibs = parent->children;
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        if (sibs[i].get() == this) {
-            for (size_t j = i; j > 0; --j)
-                if (sibs[j - 1]->is_element()) return sibs[j - 1].get();
-            return nullptr;
-        }
-    }
+    size_t i = resolve_child_index(this);
+    if (i >= sibs.size()) return nullptr;
+    for (size_t j = i; j > 0; --j)
+        if (sibs[j - 1]->is_element()) return sibs[j - 1].get();
     return nullptr;
 }
 
 DomNode *DomNode::next_element_sibling() const {
     if (!parent) return nullptr;
     const auto &sibs = parent->children;
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        if (sibs[i].get() == this) {
-            for (size_t j = i + 1; j < sibs.size(); ++j)
-                if (sibs[j]->is_element()) return sibs[j].get();
-            return nullptr;
-        }
-    }
+    size_t i = resolve_child_index(this);
+    if (i >= sibs.size()) return nullptr;
+    for (size_t j = i + 1; j < sibs.size(); ++j)
+        if (sibs[j]->is_element()) return sibs[j].get();
     return nullptr;
 }
 
@@ -504,7 +583,20 @@ void DomNode::set_text_content(const std::string &s) {
         }
         return;
     }
-    for (auto &c : children) c->parent = nullptr;
+    if (children.size() == 1 && children[0]->is_text()) {
+        if (s.empty()) {
+            children[0]->parent = nullptr;
+            children[0]->child_idx = 0;
+            children.clear();
+            notify_mutated();
+        } else if (children[0]->text != s) {
+            children[0]->text = s;
+            notify_mutated();
+        }
+        return;
+    }
+    if (children.empty() && s.empty()) return;
+    for (auto &c : children) { c->parent = nullptr; c->child_idx = 0; }
     children.clear();
     if (!s.empty()) {
         auto tn = owner_doc ? owner_doc->create_text_node(s) : std::make_shared<DomNode>();
@@ -512,6 +604,7 @@ void DomNode::set_text_content(const std::string &s) {
         tn->tag = "#text";
         tn->text = s;
         tn->parent = this;
+        tn->child_idx = 0;
         children.push_back(std::move(tn));
     }
     notify_mutated();
@@ -575,12 +668,15 @@ void DomNode::set_inner_html(const std::string &html) {
         notify_mutated();
         return;
     }
-    for (auto &c : children) c->parent = nullptr;
+    if (children.empty() && html.empty()) return;
+    for (auto &c : children) { c->parent = nullptr; c->child_idx = 0; }
     children.clear();
     if (owner_doc && !html.empty()) {
         auto frag = owner_doc->parse_fragment(html);
+        children.reserve(frag.size());
         for (auto &node : frag) {
             node->parent = this;
+            node->child_idx = children.size();
             node->attach_doc_recursive(owner_doc);
             children.push_back(std::move(node));
         }
@@ -649,7 +745,7 @@ static DomNode::Ptr convert_gumbo(GumboNode *gn, DomDocument *doc, int depth) {
             n->owner_doc = doc;
             for (unsigned i = 0; i < gn->v.document.children.length; ++i) {
                 auto c = convert_gumbo((GumboNode *)gn->v.document.children.data[i], doc, depth + 1);
-                if (c) { c->parent = n.get(); n->children.push_back(std::move(c)); }
+                if (c) { c->parent = n.get(); c->child_idx = n->children.size(); n->children.push_back(std::move(c)); }
             }
             return n;
         }
@@ -680,7 +776,7 @@ static DomNode::Ptr convert_gumbo(GumboNode *gn, DomDocument *doc, int depth) {
             n->children.reserve(el->children.length);
             for (unsigned i = 0; i < el->children.length; ++i) {
                 auto c = convert_gumbo((GumboNode *)el->children.data[i], doc, depth + 1);
-                if (c) { c->parent = n.get(); n->children.push_back(std::move(c)); }
+                if (c) { c->parent = n.get(); c->child_idx = n->children.size(); n->children.push_back(std::move(c)); }
             }
             return n;
         }
@@ -737,6 +833,8 @@ bool DomDocument::parse_html(const std::string &html) {
         m_root->owner_doc = this;
     }
     m_dirty = false;
+    m_styles_dirty = true;
+    m_scripts_dirty = true;
     ++m_version;
     return true;
 }

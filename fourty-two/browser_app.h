@@ -24,7 +24,8 @@ namespace ft {
 
 class BrowserApp : public nanogui::Screen {
 public:
-    explicit BrowserApp(const std::string &initial_url = "about:home");
+    explicit BrowserApp(const std::string &initial_url = "about:home",
+                        int init_w = 1240, int init_h = 860, bool resizable = true);
     ~BrowserApp() override;
 
     int open_tab(const std::string &url, bool activate = true);
@@ -32,6 +33,8 @@ public:
     BrowserTab *active_tab() const;
 
     void set_screenshot_path(const std::string &path);
+    void set_screenshot_click(const std::string &selector) { m_screenshot_click = selector; }
+    void set_perf_prompt(const std::string &prompt);
 
     bool keyboard_event(int key, int scancode, int action, int modifiers) override;
     void draw(NVGcontext *ctx) override;
@@ -46,6 +49,7 @@ private:
     void save_image_dialog(const std::string &img_url);
     bool save_screenshot(const std::string &path);
     void maybe_finish_screenshot();
+    void step_perf_benchmark();
 
     NetClient m_net;
     bool      m_dark = false;
@@ -70,9 +74,22 @@ private:
 
     // CLI --screenshot support
     std::string m_screenshot_path;
+    std::string m_screenshot_click;
+    bool        m_screenshot_clicked = false;
     bool        m_screenshot_done = false;
     double      m_screenshot_deadline = 0.0;
     double      m_screenshot_grace = -1.0;
+
+    // CLI --perf-prompt support
+    std::string m_perf_prompt;
+    bool        m_perf_submitted = false;
+    bool        m_perf_done = false;
+    double      m_perf_start_time = 0.0;
+    double      m_perf_ready_at = -1.0;
+    double      m_perf_last_frame = 0.0;
+    double      m_perf_last_log = 0.0;
+    double      m_perf_deadline = 0.0;
+    double      m_perf_finish_grace = -1.0;
 };
 
 } // namespace ft

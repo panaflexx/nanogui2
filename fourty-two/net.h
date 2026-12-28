@@ -40,6 +40,7 @@ struct NetResponse {
     std::string final_url;
     std::string content_type;
     std::string body;
+    size_t      received_bytes = 0;
     std::string error;
     double      elapsed_ms = 0.0;
     std::vector<std::pair<std::string, std::string>> headers;
@@ -87,6 +88,13 @@ private:
     std::deque<Job> m_queue;
     std::atomic<bool> m_stop{false};
     std::vector<std::thread> m_workers;
+
+    // Dedicated tracking for streaming (e.g. SSE) requests so long-lived
+    // streams never starve the finite worker pool and shut down cleanly.
+    std::mutex m_stream_mtx;
+    std::condition_variable m_stream_cv;
+    int m_active_streams = 0;
+    std::vector<std::shared_ptr<std::atomic<bool>>> m_stream_aborts;
 };
 
 } // namespace ft

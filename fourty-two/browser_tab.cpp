@@ -56,10 +56,9 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
         if (u.rfind("javascript:", 0) == 0) {
             if (m_js) {
                 m_js->eval(url_decode(u.substr(11)), "<javascript-url>");
-                if (m_doc.dirty()) {
-                    m_doc.clear_dirty();
-                    rebuild_stylesheet_and_render(false);
-                }
+                if (m_doc.dirty() || m_render_dirty)
+                    request_deferred_render(/*immediate=*/true);
+                schedule_timer_wakeup();
             }
             return;
         }
@@ -70,19 +69,60 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
     };
     m_view->on_dom_event = [this](DomNode *node, const std::string &type) -> bool {
         if (!m_js) return false;
+        if (type == "ce_live_input" && node->get_attr("contenteditable") == "true") {
+            m_js->sync_contenteditable(node, node->form_value);
+            // Keep CodeMirror & Svelte button.disabled live-synced on every keystroke
+            // without tearing down the focused ContentEditableBox mid-typing.
+            m_doc.clear_dirty();
+            m_render_dirty = false;
+            schedule_timer_wakeup();
+            return false;
+        }
         bool prevented = false;
         if (type == "input" && node->get_attr("contenteditable") == "true")
             m_js->sync_contenteditable(node, node->form_value);
         else
             prevented = m_js->dispatch_event(node, type);
-        if (m_doc.dirty()) {
-            m_doc.clear_dirty();
-            std::string new_title = m_doc.title();
-            if (!new_title.empty()) m_title = new_title;
-            rebuild_stylesheet_and_render(false);
-            if (on_state_changed) on_state_changed();
-        }
+        if (m_doc.dirty() || m_render_dirty)
+            request_deferred_render(/*immediate=*/true);
+        schedule_timer_wakeup();
         return prevented;
+    };
+    m_view->on_pointer_event = [this](DomNode *node, const std::string &type,
+                                      float cx, float cy, int button, int buttons, int detail,
+                                      bool shift, bool ctrl, bool meta, bool alt) -> bool {
+        if (!m_js) return false;
+        bool prevented = m_js->dispatch_pointer_event(node, type, cx, cy, button, buttons, detail,
+                                                      shift, ctrl, meta, alt);
+        if (m_doc.dirty() || m_render_dirty)
+            request_deferred_render(/*immediate=*/true);
+        schedule_timer_wakeup();
+        return prevented;
+    };
+    m_view->on_key_event = [this](DomNode *node, const std::string &type,
+                                  const std::string &key, bool shift,
+                                  bool ctrl, bool meta, bool alt) -> bool {
+        if (!m_js || !node) return false;
+        bool prevented = m_js->dispatch_key_event(node, type, key, shift, ctrl, meta, alt);
+        if (m_doc.dirty() || m_render_dirty)
+            request_deferred_render(/*immediate=*/true);
+        schedule_timer_wakeup();
+        return prevented;
+    };
+    m_view->on_layout_rects_updated = [this]() {
+        if (m_ro_notify_armed || !m_js) return;
+        m_ro_notify_armed = true;
+        auto alive = m_alive;
+        nanogui::async([this, alive]() {
+            if (!alive || !alive->load()) return;
+            m_ro_notify_armed = false;
+            if (!m_js) return;
+            m_js->notify_resize_observers();
+            if (m_doc.dirty() || m_render_dirty)
+                flush_render_if_dirty(/*force=*/false);
+            schedule_timer_wakeup();
+        });
+        glfwPostEmptyEvent();
     };
     m_view->on_form_submit = [this](const FormSubmission &sub) {
         handle_form_submit(sub);
@@ -119,24 +159,107 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
         uint64_t gen = m_gen;
         auto alive = m_alive;
         std::string url_copy = req.url;
+        std::shared_ptr<std::atomic<bool>> abort_flag(new std::atomic<bool>(false));
+        std::shared_ptr<std::atomic<bool>> streamed_headers(new std::atomic<bool>(false));
+        m_fetch_aborts[fid] = abort_flag;
+        req.abort_flag = abort_flag;
         ++m_pending_fetch;
-        m_net->fetch_async(std::move(req), [this, alive, gen, fid, url_copy](NetResponse resp) mutable {
-            nanogui::async([this, alive, gen, fid, url_copy, resp = std::move(resp)]() mutable {
+
+        auto chunk_buf = std::make_shared<StreamChunkBuf>();
+        chunk_buf->gen = gen;
+        chunk_buf->fid = fid;
+        m_stream_bufs[fid] = chunk_buf;
+
+        req.on_headers = [this, alive, gen, fid, streamed_headers, chunk_buf](
+                int status, const std::string &final_url,
+                const std::vector<std::pair<std::string, std::string>> &headers) {
+            streamed_headers->store(true);
+            auto hdrs_copy = headers;
+            std::string url_final = final_url;
+            nanogui::async([this, alive, gen, fid, chunk_buf, status, url_final = std::move(url_final),
+                            hdrs_copy = std::move(hdrs_copy)]() mutable {
                 if (!alive || !alive->load() || gen != m_gen) return;
+                if (m_js) m_js->deliver_fetch_headers(fid, status, url_final, hdrs_copy);
+                {
+                    std::lock_guard<std::mutex> lk(chunk_buf->mtx);
+                    chunk_buf->headers_delivered = true;
+                }
+                drain_stream_chunks(/*allow_render=*/false);
+                if (m_doc.dirty() || m_render_dirty)
+                    flush_render_if_dirty(/*force=*/false);
+                schedule_timer_wakeup();
+            });
+            glfwPostEmptyEvent();
+        };
+
+        req.on_chunk = [this, alive, gen, fid, chunk_buf](const char *data, size_t len) {
+            if (!data || len == 0) return;
+            auto now = std::chrono::steady_clock::now();
+            bool need_immediate = false;
+            std::chrono::steady_clock::time_point wake_at{};
+            bool need_delayed = false;
+            auto coalesce = std::chrono::milliseconds(m_stream_coalesce_ms.load(std::memory_order_relaxed));
+            {
+                std::lock_guard<std::mutex> lk(chunk_buf->mtx);
+                chunk_buf->pending.append(data, len);
+                if (chunk_buf->headers_delivered && !chunk_buf->scheduled) {
+                    chunk_buf->scheduled = true;
+                    // Coalesce high-frequency SSE tokens adaptively while keeping
+                    // the first token immediate (0ms latency).
+                    if (chunk_buf->last_deliver.time_since_epoch().count() == 0 ||
+                        (now - chunk_buf->last_deliver) >= coalesce) {
+                        need_immediate = true;
+                    } else {
+                        wake_at = chunk_buf->last_deliver + coalesce;
+                        need_delayed = true;
+                    }
+                }
+            }
+            if (need_immediate) {
+                request_tick();
+            } else if (need_delayed) {
+                arm_wakeup_at(wake_at);
+            }
+        };
+
+        m_net->fetch_async(std::move(req), [this, alive, gen, fid, url_copy, streamed_headers, chunk_buf](NetResponse resp) mutable {
+            nanogui::async([this, alive, gen, fid, url_copy, streamed_headers, chunk_buf, resp = std::move(resp)]() mutable {
+                if (!alive || !alive->load() || gen != m_gen) return;
+                m_fetch_aborts.erase(fid);
+                m_stream_bufs.erase(fid);
                 if (m_pending_fetch > 0) --m_pending_fetch;
                 add_net_log("FETCH", url_copy, resp);
-                if (m_js) m_js->deliver_fetch(fid, resp);
-                if (m_doc.dirty() || m_render_dirty) {
-                    m_doc.clear_dirty();
-                    std::string t = m_doc.title();
-                    if (!t.empty()) m_title = t;
-                    rebuild_stylesheet_and_render(false);
-                    if (on_state_changed) on_state_changed();
+                if (url_copy.find("/v1/chat/completions") != std::string::npos)
+                    ++m_perf.completions_finished;
+                if (m_js) {
+                    if (streamed_headers->load()) {
+                        // Drain any remaining coalesced bytes before closing the stream
+                        std::string tail;
+                        {
+                            std::lock_guard<std::mutex> lk(chunk_buf->mtx);
+                            tail.swap(chunk_buf->pending);
+                            chunk_buf->scheduled = false;
+                        }
+                        if (!tail.empty())
+                            m_js->deliver_fetch_chunk(fid, tail.data(), tail.size());
+                        m_js->deliver_fetch_end(fid, resp.ok, resp.error);
+                    } else {
+                        m_js->deliver_fetch(fid, resp);
+                    }
                 }
+                if (m_doc.dirty() || m_render_dirty)
+                    flush_render_if_dirty(/*force=*/true);
                 schedule_timer_wakeup();
             });
             glfwPostEmptyEvent();
         });
+    };
+    jcb.on_fetch_abort = [this](uint64_t fid) {
+        auto it = m_fetch_aborts.find(fid);
+        if (it != m_fetch_aborts.end()) {
+            if (it->second) it->second->store(true);
+            m_fetch_aborts.erase(it);
+        }
     };
     jcb.on_fetch_module = [this](const std::string &mod_url, std::string &code_out) -> bool {
         auto it = m_module_cache.find(mod_url);
@@ -179,6 +302,46 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
     jcb.on_timer_armed = [this]() { schedule_timer_wakeup(); };
     jcb.viewport_width = [this]() { return m_scroll && m_scroll->width() > 0 ? m_scroll->width() : 1100; };
     jcb.viewport_height = [this]() { return m_scroll && m_scroll->height() > 0 ? m_scroll->height() : 760; };
+    jcb.is_dark_mode = [this]() { return m_dark; };
+    jcb.on_file_dialog = [this](bool multiple, const std::string &accept) -> std::vector<std::string> {
+        std::vector<std::pair<std::string, std::string>> filters;
+        if (!accept.empty() && accept.find("*/*") == std::string::npos) {
+            bool all_known = true;
+            size_t pos = 0;
+            while (pos < accept.size()) {
+                size_t comma = accept.find(',', pos);
+                std::string tok = (comma == std::string::npos)
+                    ? accept.substr(pos) : accept.substr(pos, comma - pos);
+                size_t a = 0; while (a < tok.size() && std::isspace((unsigned char)tok[a])) ++a;
+                size_t b = tok.size(); while (b > a && std::isspace((unsigned char)tok[b - 1])) --b;
+                tok = tok.substr(a, b - a);
+                if (tok.size() >= 2 && tok[0] == '.') {
+                    std::string ext = tok.substr(1);
+                    filters.emplace_back(ext, "." + ext + " files");
+                } else if (tok == "image/*") {
+                    for (const char *e : {"png", "jpg", "jpeg", "gif", "webp", "svg"})
+                        filters.emplace_back(e, std::string(e) + " image");
+                } else if (tok == "audio/*") {
+                    for (const char *e : {"mp3", "wav", "ogg", "m4a"})
+                        filters.emplace_back(e, std::string(e) + " audio");
+                } else if (tok == "video/*") {
+                    for (const char *e : {"mp4", "webm", "mov"})
+                        filters.emplace_back(e, std::string(e) + " video");
+                } else if (!tok.empty()) {
+                    all_known = false;
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (!all_known) filters.clear();
+        }
+        // Guard against re-entrant JS timer ticks / widget rebuilds while
+        // nanogui::file_dialog pumps draw_all() during the modal OS picker.
+        m_in_modal_dialog = true;
+        auto chosen = nanogui::file_dialog(filters, /*save=*/false, multiple, "");
+        m_in_modal_dialog = false;
+        return chosen;
+    };
     m_js->set_callbacks(std::move(jcb));
 #ifdef FT_DEBUG_EVENTS
     JsEvalResult native = m_js->eval("('' + Promise.resolve().then).indexOf('[native code]')", "<debug>");
@@ -191,6 +354,8 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
 
 BrowserTab::~BrowserTab() {
     m_alive->store(false);
+    abort_all_fetches();
+    stop_wakeup_thread();
     m_subframes.clear();
     m_js.reset();
     clear_textures();
@@ -214,8 +379,10 @@ void BrowserTab::set_dark_mode(bool dark) {
         dark ? nvgRGB(148, 163, 184) : nvgRGB(100, 116, 139),
         dark ? nvgRGB(24, 26, 33)    : nvgRGB(255, 255, 255));
     for (auto &sf : m_subframes) sf->set_dark_mode(dark);
-    if (!m_url.empty())
+    if (!m_url.empty()) {
+        if (m_js) m_js->notify_viewport_changed();
         rebuild_stylesheet_and_render(false);
+    }
 }
 
 void BrowserTab::zoom_by(double factor) {
@@ -240,6 +407,7 @@ void BrowserTab::navigate(const std::string &raw_url, bool push_history) {
 
 void BrowserTab::load_html_string(const std::string &html, const std::string &base_url) {
     uint64_t gen = ++m_gen;
+    abort_all_fetches();
     m_loading = false;
     m_url = base_url.empty() ? "about:srcdoc" : base_url;
     m_pending_css = 0;
@@ -277,6 +445,7 @@ void BrowserTab::reload() {
 
 void BrowserTab::stop() {
     ++m_gen;
+    abort_all_fetches();
     m_loading = false;
     m_pending_css = 0;
     m_pending_js = 0;
@@ -300,6 +469,7 @@ void BrowserTab::go_forward() {
 
 void BrowserTab::start_request(NetRequest req, bool push_history) {
     uint64_t gen = ++m_gen;
+    abort_all_fetches();
     m_loading = true;
     m_url = req.url;
     m_status = "Loading " + req.url + "...";
@@ -384,6 +554,8 @@ void BrowserTab::on_document_loaded(uint64_t gen, NetResponse resp, bool push_hi
 
     m_doc.url = m_url;
     m_doc.parse_html(html);
+    m_sheet_valid = false;
+    m_sheet_inline_css.clear();
 
     std::string t = m_doc.title();
     if (!t.empty()) {
@@ -410,37 +582,111 @@ void BrowserTab::on_document_loaded(uint64_t gen, NetResponse resp, bool push_hi
 }
 
 void BrowserTab::rebuild_stylesheet_and_render(bool reset_scroll) {
-    for (DomNode *node : m_doc.query_selector_all("[contenteditable='true']")) {
-        std::string value = node->text_content();
-        std::string placeholder;
-        if (DomNode *ph = node->query_selector(".cm-placeholder"))
-            placeholder = ph->text_content();
-        if (placeholder.empty()) placeholder = node->get_attr("aria-placeholder");
-        if (placeholder.empty()) placeholder = node->get_attr("placeholder");
-        if (!placeholder.empty() && value == placeholder) value.clear();
-        if (node->form_value != value || !node->form_value_dirty) {
-            node->form_value = value;
-            node->form_value_dirty = true;
+    // Sync contenteditable DOM text without CSS selector parsing overhead
+    std::function<void(DomNode *)> sync_ce = [&](DomNode *n) {
+        if (!n) return;
+        if (n->is_element()) {
+            const std::string *ce = n->find_attr("contenteditable");
+            if (ce && *ce == "true") {
+                std::string value = n->text_content();
+                std::string placeholder;
+                if (DomNode *ph = n->query_selector(".cm-placeholder"))
+                    placeholder = ph->text_content();
+                if (placeholder.empty()) placeholder = n->get_attr("aria-placeholder");
+                if (placeholder.empty()) placeholder = n->get_attr("placeholder");
+                if (!placeholder.empty() && value == placeholder) value.clear();
+                if (n->form_value != value || !n->form_value_dirty) {
+                    n->form_value = value;
+                    n->form_value_dirty = true;
+                }
+                return;
+            }
         }
-    }
+        for (auto &c : n->children) sync_ce(c.get());
+    };
+    sync_ce(m_doc.body());
+
+    auto t_css0 = std::chrono::steady_clock::now();
     float vw = (m_scroll && m_scroll->width() > 64) ? (float)m_scroll->width() : 1080.0f;
     m_last_render_w = (int)vw;
-    m_sheet.clear();
-    add_user_agent_styles(m_sheet, m_dark);
-    for (const std::string &ext_css : m_external_css)
-        parse_stylesheet(ext_css, m_sheet, vw, m_dark, 1);
-    std::string inline_css = m_doc.collect_inline_styles();
-    if (!inline_css.empty())
-        parse_stylesheet(inline_css, m_sheet, vw, m_dark, 1);
+    if (m_scroll && m_scroll->height() > 64) m_last_render_h = m_scroll->height();
+    bool need_sheet = !m_sheet_valid || m_sheet_dark != m_dark || std::abs((int)vw - m_sheet_vw) > 12;
+    if (!need_sheet && m_doc.styles_dirty()) {
+        std::string cur_inline = m_doc.collect_inline_styles();
+        m_doc.clear_styles_dirty();
+        if (cur_inline != m_sheet_inline_css) {
+            m_sheet_inline_css = std::move(cur_inline);
+            need_sheet = true;
+        }
+    }
+    if (need_sheet) {
+        if (m_doc.styles_dirty()) {
+            m_sheet_inline_css = m_doc.collect_inline_styles();
+            m_doc.clear_styles_dirty();
+        }
+        m_sheet.clear();
+        add_user_agent_styles(m_sheet, m_dark);
+        for (const std::string &ext_css : m_external_css)
+            parse_stylesheet(ext_css, m_sheet, vw, m_dark, 1);
+        if (!m_sheet_inline_css.empty())
+            parse_stylesheet(m_sheet_inline_css, m_sheet, vw, m_dark, 1);
+        m_sheet.build_index();
+        m_sheet_valid = true;
+        m_sheet_vw = (int)vw;
+        m_sheet_dark = m_dark;
+    }
+    auto t_css1 = std::chrono::steady_clock::now();
 
     // Tear down old subframe controllers before PageView destroys their container widgets
     m_subframes.clear();
     m_view->render(&m_doc, m_sheet, vw, m_dark);
+    auto t_ren1 = std::chrono::steady_clock::now();
     if (reset_scroll && m_scroll)
         m_scroll->set_scroll(0.0f);
     m_render_dirty = false;
     m_doc.clear_dirty();
     if (on_request_layout) on_request_layout();
+    auto t_lay1 = std::chrono::steady_clock::now();
+    m_last_render_dur_ms = std::chrono::duration<double, std::milli>(t_lay1 - t_css0).count();
+
+    if (m_perf.enabled) {
+        double css_ms = std::chrono::duration<double, std::milli>(t_css1 - t_css0).count();
+        double ren_ms = std::chrono::duration<double, std::milli>(t_ren1 - t_css1).count();
+        double lay_ms = std::chrono::duration<double, std::milli>(t_lay1 - t_ren1).count();
+        ++m_perf.renders;
+        m_perf.css_parse_ms += css_ms;
+        m_perf.page_render_ms += ren_ms;
+        m_perf.layout_ms += lay_ms;
+        if (css_ms > m_perf.css_parse_max_ms) m_perf.css_parse_max_ms = css_ms;
+        if (ren_ms > m_perf.page_render_max_ms) m_perf.page_render_max_ms = ren_ms;
+        if (lay_ms > m_perf.layout_max_ms) m_perf.layout_max_ms = lay_ms;
+        m_perf.total_style_calls += m_view->last_style_calls();
+        m_perf.total_style_cache_hits += m_view->last_style_cache_hits();
+        m_perf.render_clear_ms += m_view->last_clear_ms();
+        m_perf.render_style_ms += m_view->last_style_ms();
+        m_perf.render_svg_ms += m_view->last_svg_ms();
+        size_t dom_n = 0;
+        std::function<void(const DomNode *)> cdom = [&](const DomNode *n) {
+            if (!n) return;
+            ++dom_n;
+            for (const auto &c : n->children) cdom(c.get());
+        };
+        cdom(m_doc.root().get());
+        if (dom_n > m_perf.peak_dom_nodes) m_perf.peak_dom_nodes = dom_n;
+        size_t wid_n = 0;
+        std::function<void(const Widget *)> cwid = [&](const Widget *w) {
+            if (!w) return;
+            ++wid_n;
+            for (const Widget *c : w->children()) cwid(c);
+        };
+        cwid(m_view);
+        if (wid_n > m_perf.peak_widgets) m_perf.peak_widgets = wid_n;
+        double tot = css_ms + ren_ms + lay_ms;
+        if (tot > 80.0) {
+            fprintf(stderr, "[PERF] render #%d: total=%.1fms (css=%.1fms render=%.1fms layout=%.1fms) dom=%zu widgets=%zu\n",
+                    m_perf.renders, tot, css_ms, ren_ms, lay_ms, dom_n, wid_n);
+        }
+    }
 }
 
 Widget *BrowserTab::create_iframe(Widget *parent, const IframeSpec &spec) {
@@ -450,6 +696,7 @@ Widget *BrowserTab::create_iframe(Widget *parent, const IframeSpec &spec) {
 
     auto sub = std::make_unique<BrowserTab>(parent, m_net, m_nvg, m_dark, m_frame_depth + 1);
     BrowserTab *raw = sub.get();
+    raw->set_foreground(m_foreground.load(std::memory_order_relaxed));
     raw->m_root->set_min_size(Vector2i(spec.full_width ? 0 : spec.width, spec.height));
     raw->m_root->set_height_flex(SizeMode::Expanding);
 
@@ -504,6 +751,7 @@ void BrowserTab::load_external_stylesheets(uint64_t gen) {
                 add_net_log("CSS", ucopy, r);
                 if (r.ok && r.status >= 200 && r.status < 300 && idx < m_external_css.size()) {
                     m_external_css[idx] = std::move(r.body);
+                    m_sheet_valid = false;
                     rebuild_stylesheet_and_render(false);
                 }
                 if (on_state_changed) on_state_changed();
@@ -599,6 +847,8 @@ void BrowserTab::finish_scripts_if_ready(uint64_t gen) {
 
 void BrowserTab::run_dynamic_scripts(uint64_t gen) {
     if (gen != m_gen || !m_js) return;
+    if (!m_doc.scripts_dirty()) return;
+    m_doc.clear_scripts_dirty();
     auto specs = m_doc.collect_scripts();
     auto alive = m_alive;
     for (auto &s : specs) {
@@ -699,10 +949,12 @@ ImageInfo BrowserTab::resolve_image(const std::string &raw_key) {
 
     auto it = m_img_tex.find(raw_key);
     if (it != m_img_tex.end()) return make_info(it->second);
+    if (m_img_failed.count(raw_key)) return ImageInfo{};
 
     if (raw_key.rfind("svg:", 0) == 0) {
         int id = decode_image_texture(raw_key, raw_key.substr(4));
         if (id > 0) m_img_tex[raw_key] = id;
+        else m_img_failed.insert(raw_key);
         return make_info(id);
     }
 
@@ -790,9 +1042,114 @@ void BrowserTab::add_console(ConsoleLevel lvl, const std::string &msg) {
 }
 
 void BrowserTab::add_net_log(const std::string &kind, const std::string &url, const NetResponse &r) {
-    m_net_log.push_back(NetLogEntry{ kind, url, r.status, r.body.size(), r.elapsed_ms, r.ok });
+    size_t sz = r.received_bytes > 0 ? r.received_bytes : r.body.size();
+    m_net_log.push_back(NetLogEntry{ kind, url, r.status, sz, r.elapsed_ms, r.ok });
     if (m_net_log.size() > 200)
         m_net_log.erase(m_net_log.begin());
+}
+
+void BrowserTab::abort_all_fetches() {
+    for (auto &kv : m_fetch_aborts)
+        if (kv.second) kv.second->store(true);
+    m_fetch_aborts.clear();
+    m_stream_bufs.clear();
+}
+
+void BrowserTab::drain_stream_chunks(bool allow_render) {
+    if (m_in_modal_dialog || !m_js || m_stream_bufs.empty()) return;
+    auto now = std::chrono::steady_clock::now();
+    auto coalesce = std::chrono::milliseconds(m_stream_coalesce_ms.load(std::memory_order_relaxed));
+    struct ReadyChunk {
+        uint64_t fid;
+        std::shared_ptr<StreamChunkBuf> buf;
+        std::string data;
+    };
+    std::vector<ReadyChunk> ready;
+    for (auto &kv : m_stream_bufs) {
+        auto &buf = kv.second;
+        if (!buf) continue;
+        std::lock_guard<std::mutex> lk(buf->mtx);
+        if (!buf->headers_delivered) continue;
+        if (buf->pending.empty()) { buf->scheduled = false; continue; }
+        if (buf->gen != m_gen) { buf->pending.clear(); buf->scheduled = false; continue; }
+        if (buf->last_deliver.time_since_epoch().count() == 0 ||
+            (now - buf->last_deliver) >= coalesce) {
+            std::string batch;
+            batch.swap(buf->pending);
+            buf->scheduled = false;
+            ready.push_back(ReadyChunk{ buf->fid, buf, std::move(batch) });
+        } else {
+            arm_wakeup_at(buf->last_deliver + coalesce);
+        }
+    }
+    if (ready.empty()) return;
+    for (auto &item : ready) {
+        auto t0 = std::chrono::steady_clock::now();
+        m_js->deliver_fetch_chunk(item.fid, item.data.data(), item.data.size());
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        m_last_chunk_dur_ms = ms;
+        int next_win = std::clamp((int)std::lround(std::max(33.0, ms * 0.9)), 33, 120);
+        m_stream_coalesce_ms.store(next_win, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(item.buf->mtx);
+            item.buf->last_deliver = t1;
+        }
+        if (m_perf.enabled) {
+            ++m_perf.chunks;
+            m_perf.js_chunk_ms += ms;
+            if (ms > m_perf.js_chunk_max_ms) m_perf.js_chunk_max_ms = ms;
+        }
+    }
+    if (allow_render && (m_doc.dirty() || m_render_dirty))
+        flush_render_if_dirty(/*force=*/false);
+    if (allow_render)
+        schedule_timer_wakeup();
+}
+
+void BrowserTab::request_deferred_render(bool immediate) {
+    m_render_dirty = true;
+    if (immediate) m_force_next_render = true;
+    request_tick();
+}
+
+void BrowserTab::flush_render_if_dirty(bool force) {
+    if (m_in_modal_dialog) return;
+    if (!m_doc.dirty() && !m_render_dirty) return;
+    auto now = std::chrono::steady_clock::now();
+
+    // Avoid rebuilding the NanoGUI widget tree mid-click while the primary mouse
+    // button is pressed (e.g. clicking Send while blurring the composer, or clicking
+    // Stop during rapid SSE token streaming). Capped so scrollbar drags still paint.
+    if (Screen *scr = m_root ? m_root->screen() : nullptr) {
+        if (GLFWwindow *gw = scr->glfw_window()) {
+            bool lmb_down = glfwGetMouseButton(gw, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+            if (lmb_down) {
+                auto elapsed = (m_last_render_time.time_since_epoch().count() != 0)
+                    ? std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_render_time).count()
+                    : 0;
+                if (elapsed < 400) {
+                    arm_wakeup_at(now + std::chrono::milliseconds(16));
+                    return;
+                }
+            }
+        }
+    }
+
+    if (!force && m_last_render_time.time_since_epoch().count() != 0) {
+        int min_gap_ms = std::clamp((int)std::lround(std::max(33.0, m_last_render_dur_ms * 1.5)), 33, 200);
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_render_time).count();
+        if (elapsed < min_gap_ms) {
+            arm_wakeup_at(m_last_render_time + std::chrono::milliseconds(min_gap_ms));
+            return;
+        }
+    }
+    run_dynamic_scripts(m_gen);
+    std::string t = m_doc.title();
+    if (!t.empty()) m_title = t;
+    rebuild_stylesheet_and_render(false);
+    m_last_render_time = std::chrono::steady_clock::now();
+    if (on_state_changed) on_state_changed();
 }
 
 void BrowserTab::eval_console(const std::string &code) {
@@ -865,25 +1222,129 @@ void BrowserTab::save_image_to_file(const std::string &img_url, const std::strin
     });
 }
 
-void BrowserTab::tick() {
-    // Re-evaluate @media queries and percentage table widths if viewport width changed
-    if (m_scroll && m_scroll->width() > 64 && !m_url.empty() &&
-        m_last_render_w > 0 && std::abs(m_scroll->width() - m_last_render_w) > 12) {
-        rebuild_stylesheet_and_render(false);
-    }
+void BrowserTab::set_perf_enabled(bool en) {
+    m_perf.enabled = en;
     if (m_js) {
-        bool fired = m_js->tick_timers();
-        m_js->pump_microtasks();
-        if (fired || m_doc.dirty() || m_render_dirty) {
+        m_js->set_perf_enabled(en);
+        if (en) m_js->reset_perf_stats();
+    }
+}
+
+void BrowserTab::set_foreground(bool foreground) {
+    if (m_foreground.exchange(foreground, std::memory_order_relaxed) == foreground)
+        return;
+    for (auto &sf : m_subframes)
+        sf->set_foreground(foreground);
+}
+
+bool BrowserTab::defer_background_tick() {
+    if (m_foreground.load(std::memory_order_relaxed)) return false;
+    auto now = std::chrono::steady_clock::now();
+    int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count();
+    int64_t next_ms = m_background_tick_after_ms.load(std::memory_order_relaxed);
+    if (next_ms <= now_ms) return false;
+    arm_wakeup_at(std::chrono::steady_clock::time_point(std::chrono::milliseconds(next_ms)));
+    return true;
+}
+
+void BrowserTab::request_tick() {
+    if (defer_background_tick()) return;
+    if (!m_tick_queued.exchange(true)) {
+        auto alive = m_alive;
+        nanogui::async([this, alive]() {
+            if (!alive || !alive->load()) return;
+            m_ticked_in_async = true;
+            tick();
+        });
+        glfwPostEmptyEvent();
+    }
+}
+
+void BrowserTab::tick() {
+    if (m_in_modal_dialog) return;
+    if (defer_background_tick()) {
+        m_tick_queued.store(false);
+        return;
+    }
+    auto tick_start = std::chrono::steady_clock::now();
+    int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        tick_start.time_since_epoch()).count();
+    m_background_tick_after_ms.store(now_ms + 1000, std::memory_order_relaxed);
+    auto elapsed_ms = [&]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tick_start).count();
+    };
+
+    // Phase 1: deliver at most one coalesced stream chunk batch per active stream
+    drain_stream_chunks(/*allow_render=*/false);
+    // Re-evaluate JS matchMedia/resize + CSS @media queries if viewport size changed
+    if (m_scroll && m_scroll->width() > 64 && !m_url.empty() &&
+        m_last_render_w > 0 &&
+        (std::abs(m_scroll->width() - m_last_render_w) > 12 ||
+         (m_last_render_h > 0 && std::abs(m_scroll->height() - m_last_render_h) > 12))) {
+        if (m_js) m_js->notify_viewport_changed();
+        rebuild_stylesheet_and_render(false);
+        m_last_render_time = std::chrono::steady_clock::now();
+    }
+
+    // Frame-budgeted phase splitting: if Phase 1 already took >= 16ms, yield to
+    // draw_all() + glfwPollEvents() before running Phase 2 (timers/rAF) and Phase 3
+    // (PageView::render) so heavy JS chunks, rAF callbacks, and DOM renders never
+    // stack into a single >200ms UI stall.
+    bool yielded = false;
+    if (m_js) {
+        if (elapsed_ms() >= 16.0 && !m_force_next_render) {
+            yielded = true;
+        } else {
+            auto t0 = std::chrono::steady_clock::now();
+            m_js->tick_timers();
+            m_js->pump_microtasks();
+            if (m_perf.enabled) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                ++m_perf.ticks;
+                m_perf.js_tick_ms += ms;
+                if (ms > m_perf.js_tick_max_ms) m_perf.js_tick_max_ms = ms;
+                if (ms > 80.0)
+                    fprintf(stderr, "[PERF] js tick #%d: %.1fms\n", m_perf.ticks, ms);
+            }
             if (m_doc.dirty() || m_render_dirty) {
-                run_dynamic_scripts(m_gen);
-                std::string t = m_doc.title();
-                if (!t.empty()) m_title = t;
-                rebuild_stylesheet_and_render(false);
-                if (on_state_changed) on_state_changed();
+                if (!m_force_next_render && elapsed_ms() >= 20.0) {
+                    yielded = true;
+                } else {
+                    bool force = m_force_next_render;
+                    m_force_next_render = false;
+                    flush_render_if_dirty(force);
+                }
             }
         }
-        schedule_timer_wakeup();
+    }
+    // Release single-flight gate AFTER this frame's work completes so background threads
+    // never flood nanogui::m_async_functions with stacked ticks in a single mainloop pass.
+    m_tick_queued.store(false);
+    if (m_js) {
+        if (yielded) {
+            request_tick();
+        } else {
+            schedule_timer_wakeup();
+            if (!m_stream_bufs.empty()) {
+                auto now = std::chrono::steady_clock::now();
+                auto coalesce = std::chrono::milliseconds(m_stream_coalesce_ms.load(std::memory_order_relaxed));
+                bool need_now = false;
+                for (auto &kv : m_stream_bufs) {
+                    auto &buf = kv.second;
+                    if (!buf) continue;
+                    std::lock_guard<std::mutex> lk(buf->mtx);
+                    if (!buf->headers_delivered || buf->pending.empty()) continue;
+                    if (buf->last_deliver.time_since_epoch().count() == 0 ||
+                        (now - buf->last_deliver) >= coalesce) {
+                        need_now = true;
+                    } else {
+                        arm_wakeup_at(buf->last_deliver + coalesce);
+                    }
+                }
+                if (need_now) request_tick();
+            }
+        }
     }
     for (auto &sf : m_subframes)
         sf->tick();
@@ -891,6 +1352,51 @@ void BrowserTab::tick() {
 
 int BrowserTab::next_timer_ms() const {
     return m_js ? m_js->next_timer_ms() : -1;
+}
+
+bool BrowserTab::dispatch_key_event(const std::string &type, const std::string &key,
+                                    bool shift, bool ctrl, bool meta, bool alt) {
+    if (!m_js) return false;
+    bool prevented = m_js->dispatch_key_event(nullptr, type, key, shift, ctrl, meta, alt);
+    if (m_doc.dirty() || m_render_dirty)
+        request_deferred_render(/*immediate=*/true);
+    schedule_timer_wakeup();
+    return prevented;
+}
+
+bool BrowserTab::click_selector(const std::string &css_selector) {
+    if (!m_js || css_selector.empty()) return false;
+    DomNode *el = m_doc.query_selector(css_selector);
+    if (!el) return false;
+    float cx = el->has_layout_rect ? (el->layout_x + el->layout_w * 0.5f) : 100.0f;
+    float cy = el->has_layout_rect ? (el->layout_y + el->layout_h * 0.5f) : 100.0f;
+    m_js->dispatch_pointer_event(el, "pointerdown", cx, cy, 0, 1, 1);
+    m_js->dispatch_pointer_event(el, "mousedown",   cx, cy, 0, 1, 1);
+    m_js->dispatch_pointer_event(el, "pointerup",   cx, cy, 0, 0, 1);
+    m_js->dispatch_pointer_event(el, "mouseup",     cx, cy, 0, 0, 1);
+    m_js->dispatch_pointer_event(el, "click",       cx, cy, 0, 0, 1);
+    if (m_doc.dirty() || m_render_dirty)
+        request_deferred_render(/*immediate=*/true);
+    schedule_timer_wakeup();
+    return true;
+}
+
+bool BrowserTab::has_selector(const std::string &css_selector) const {
+    return m_doc.query_selector(css_selector) != nullptr;
+}
+
+bool BrowserTab::submit_chat_prompt(const std::string &prompt) {
+    if (!m_js) return false;
+    DomNode *ce = m_doc.query_selector("[contenteditable='true']");
+    if (!ce) return false;
+    m_js->sync_contenteditable(ce, prompt);
+    // On narrow (<768px) viewports Llama Chat defaults sendOnEnter=false (Ctrl+Enter or click Send)
+    bool use_ctrl = (m_scroll && m_scroll->width() > 64 && m_scroll->width() < 768);
+    m_js->dispatch_key_event(ce, "keydown", "Enter", false, use_ctrl, false, false);
+    if (m_doc.dirty() || m_render_dirty)
+        request_deferred_render(/*immediate=*/true);
+    schedule_timer_wakeup();
+    return true;
 }
 
 bool BrowserTab::has_pending_work() const {
@@ -906,21 +1412,59 @@ bool BrowserTab::has_pending_work() const {
     return false;
 }
 
+void BrowserTab::stop_wakeup_thread() {
+    {
+        std::lock_guard<std::mutex> lk(m_wakeup_mtx);
+        m_wakeup_stop = true;
+        m_wakeup_has_target = false;
+    }
+    m_wakeup_cv.notify_all();
+    if (m_wakeup_thread.joinable())
+        m_wakeup_thread.join();
+}
+
+void BrowserTab::arm_wakeup_at(std::chrono::steady_clock::time_point target) {
+    std::lock_guard<std::mutex> lk(m_wakeup_mtx);
+    if (!m_wakeup_thread.joinable()) {
+        m_wakeup_stop = false;
+        m_wakeup_thread = std::thread([this]() {
+            std::unique_lock<std::mutex> ulk(m_wakeup_mtx);
+            while (!m_wakeup_stop) {
+                if (!m_wakeup_has_target) {
+                    m_wakeup_cv.wait(ulk, [this]() { return m_wakeup_stop || m_wakeup_has_target; });
+                    continue;
+                }
+                auto tgt = m_wakeup_target;
+                if (m_wakeup_cv.wait_until(ulk, tgt, [this, tgt]() {
+                        return m_wakeup_stop || !m_wakeup_has_target || m_wakeup_target < tgt;
+                    })) {
+                    continue;
+                }
+                m_wakeup_has_target = false;
+                ulk.unlock();
+                if (m_alive && m_alive->load())
+                    request_tick();
+                ulk.lock();
+            }
+        });
+    }
+    if (!m_wakeup_has_target || target < m_wakeup_target) {
+        m_wakeup_target = target;
+        m_wakeup_has_target = true;
+        m_wakeup_cv.notify_one();
+    }
+}
+
 void BrowserTab::schedule_timer_wakeup() {
     int ms = next_timer_ms();
-    if (ms < 0 || m_timer_wakeup_armed) return;
-    m_timer_wakeup_armed = true;
-    int wait_ms = std::clamp(ms, 16, 1000);
-    auto alive = m_alive;
-    std::thread([this, alive, wait_ms]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
-        nanogui::async([this, alive]() {
-            if (!alive || !alive->load()) return;
-            m_timer_wakeup_armed = false;
-            tick();
-        });
-        glfwPostEmptyEvent();
-    }).detach();
+    if (ms < 0) return;
+    if (ms == 0) {
+        request_tick();
+        return;
+    }
+
+    int wait_ms = std::clamp(ms, 1, 1000);
+    arm_wakeup_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms));
 }
 
 } // namespace ft
