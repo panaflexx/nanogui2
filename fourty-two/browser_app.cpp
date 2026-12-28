@@ -708,6 +708,8 @@ void BrowserApp::step_perf_benchmark() {
 
 bool BrowserApp::save_screenshot(const std::string &path) {
     for (int k = 0; k < 2; ++k) perform_layout();
+    // Draw twice so both front and back buffers hold the finalized frame before glReadPixels(GL_BACK)
+    draw_all();
     draw_all();
     int W = framebuffer_size().x(), H = framebuffer_size().y();
     std::vector<unsigned char> buf((size_t)W * (size_t)H * 4);
@@ -740,9 +742,13 @@ void BrowserApp::maybe_finish_screenshot() {
             }
         }
         m_screenshot_done = true;
-        bool ok = save_screenshot(m_screenshot_path);
-        printf("screenshot %s %s\n", ok ? "saved" : "FAILED", m_screenshot_path.c_str());
-        nanogui::async([]() { nanogui::leave(); glfwPostEmptyEvent(); });
+        std::string out_path = m_screenshot_path;
+        nanogui::async([this, out_path]() {
+            bool ok = save_screenshot(out_path);
+            printf("screenshot %s %s\n", ok ? "saved" : "FAILED", out_path.c_str());
+            nanogui::leave();
+            glfwPostEmptyEvent();
+        });
         glfwPostEmptyEvent();
     } else {
         redraw();

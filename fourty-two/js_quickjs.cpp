@@ -3685,9 +3685,11 @@ private:
         expose_dom_ctor("CharacterData");
         expose_dom_ctor("DocumentFragment");
         expose_dom_ctor("EventTarget");
-        // Distinct sub-prototypes so `el instanceof HTMLInputElement` / `HTMLButtonElement` /
-        // `HTMLStyleElement` / `HTMLMediaElement` etc. match browser WebIDL inheritance, AND
-        // `Object.getOwnPropertyDescriptor(el.constructor.prototype, 'value')` works for React 19.
+        // Distinct sub-prototypes inheriting directly from base_proto (HTMLElement.prototype)
+        // matching two-level browser WebIDL inheritance:
+        //   el -> HTMLButtonElement.prototype (own IDL setters like disabled/value/sheet)
+        //      -> HTMLElement.prototype (Node/Element/HTMLElement core methods & getters)
+        // so both Svelte 5 get_setters() and React 19 valueTracker (el.constructor.prototype) work.
         auto def_proto_gs = [&](JSValue target, const char *name,
                                 JSValue (*get)(JSContext *, JSValueConst),
                                 JSValue (*set)(JSContext *, JSValueConst, JSValueConst) = nullptr) {
@@ -3700,9 +3702,34 @@ private:
             JS_DefinePropertyGetSet(m_ctx, target, atom, gf, sf, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
             JS_FreeAtom(m_ctx, atom);
         };
+        auto attach_el_idl_props = [&](JSValue target) {
+            def_proto_gs(target, "value", el_get_value, el_set_value);
+            def_proto_gs(target, "checked", el_get_checked, el_set_checked);
+            def_proto_gs(target, "href", el_get_href, el_set_href);
+            def_proto_gs(target, "src", el_get_src, el_set_src);
+            def_proto_gs(target, "srcdoc", el_get_srcdoc, el_set_srcdoc);
+            def_proto_gs(target, "rel", el_get_rel, el_set_rel);
+            def_proto_gs(target, "type", el_get_type, el_set_type);
+            def_proto_gs(target, "name", el_get_name, el_set_name);
+            def_proto_gs(target, "target", el_get_target, el_set_target);
+            def_proto_gs(target, "disabled", el_get_disabled, el_set_disabled);
+            def_proto_gs(target, "hidden", el_get_hidden, el_set_hidden);
+            def_proto_gs(target, "inert", el_get_inert, el_set_inert);
+            def_proto_gs(target, "open", el_get_open, el_set_open);
+            def_proto_gs(target, "readOnly", el_get_readOnly, el_set_readOnly);
+            def_proto_gs(target, "required", el_get_required, el_set_required);
+            def_proto_gs(target, "selected", el_get_selected, el_set_selected);
+            def_proto_gs(target, "placeholder", el_get_placeholder, el_set_placeholder);
+            def_proto_gs(target, "multiple", el_get_multiple, el_set_multiple);
+            def_proto_gs(target, "accept", el_get_accept, el_set_accept);
+            def_proto_gs(target, "files", el_get_files, el_set_files);
+            def_proto_gs(target, "content", el_get_content, el_set_content);
+            def_proto_gs(target, "sheet", el_get_sheet);
+        };
         std::unordered_map<std::string, JSValue> ctor_protos;
-        auto expose_sub_ctor = [&](const char *cname, JSValue parent_proto) {
+        auto expose_sub_ctor = [&](const char *cname, JSValue parent_proto, bool with_idl) {
             JSValue sub_proto = JS_NewObjectProto(m_ctx, parent_proto);
+            if (with_idl) attach_el_idl_props(sub_proto);
             JSValue ctor = JS_NewCFunction2(m_ctx, el_noop, cname, 0, JS_CFUNC_constructor, 0);
             JS_DefinePropertyValueStr(m_ctx, sub_proto, "constructor",
                                       JS_DupValue(m_ctx, ctor), JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
@@ -3710,9 +3737,9 @@ private:
             JS_SetPropertyStr(m_ctx, g, cname, ctor);
             ctor_protos[cname] = sub_proto; // owned until freed below
         };
-        expose_sub_ctor("HTMLMediaElement", dom_proto);
-        expose_sub_ctor("HTMLVideoElement", ctor_protos["HTMLMediaElement"]);
-        expose_sub_ctor("HTMLAudioElement", ctor_protos["HTMLMediaElement"]);
+        expose_sub_ctor("HTMLMediaElement", base_proto, true);
+        expose_sub_ctor("HTMLVideoElement", ctor_protos["HTMLMediaElement"], false);
+        expose_sub_ctor("HTMLAudioElement", ctor_protos["HTMLMediaElement"], false);
         const char *sub_ctors[] = {
             "HTMLInputElement", "HTMLTextAreaElement", "HTMLButtonElement",
             "HTMLSelectElement", "HTMLOptionElement", "HTMLAnchorElement",
@@ -3724,16 +3751,7 @@ private:
             "SVGAElement", "SVGSVGElement", "SVGPathElement", "SVGGElement",
             "ShadowRoot", "Document", "Window"
         };
-        for (const char *sc : sub_ctors) expose_sub_ctor(sc, dom_proto);
-
-        // Own IDL value/checked/sheet descriptors on element prototypes (used by React value tracker)
-        def_proto_gs(ctor_protos["HTMLInputElement"], "value", el_get_value, el_set_value);
-        def_proto_gs(ctor_protos["HTMLInputElement"], "checked", el_get_checked, el_set_checked);
-        def_proto_gs(ctor_protos["HTMLTextAreaElement"], "value", el_get_value, el_set_value);
-        def_proto_gs(ctor_protos["HTMLSelectElement"], "value", el_get_value, el_set_value);
-        def_proto_gs(ctor_protos["HTMLOptionElement"], "value", el_get_value, el_set_value);
-        def_proto_gs(ctor_protos["HTMLStyleElement"], "sheet", el_get_sheet);
-        def_proto_gs(ctor_protos["HTMLLinkElement"], "sheet", el_get_sheet);
+        for (const char *sc : sub_ctors) expose_sub_ctor(sc, base_proto, true);
 
         auto bind_tag_proto = [&](const char *tag, const char *cname) {
             auto it = ctor_protos.find(cname);
@@ -3804,6 +3822,54 @@ private:
         const char *shims = R"JS(
             globalThis.alert = function(m) { console.warn('[alert]', m); };
             globalThis.confirm = function(m) { console.warn('[confirm]', m); return true; };
+            Object.defineProperty(globalThis, 'isSecureContext', {
+                get() {
+                    const p = globalThis.location && globalThis.location.protocol;
+                    const h = (globalThis.location && globalThis.location.hostname || '').toLowerCase();
+                    return p === 'https:' || h === 'localhost' || h === '127.0.0.1' ||
+                           h === '[::1]' || h.endsWith('.localhost');
+                },
+                configurable: true
+            });
+            (function() {
+                const queues = new Map();
+                navigator.locks = {
+                    request(name, optsOrCb, maybeCb) {
+                        name = String(name);
+                        const opts = typeof optsOrCb === 'function' ? {} : (optsOrCb || {});
+                        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+                        if (typeof cb !== 'function')
+                            return Promise.reject(new TypeError('navigator.locks.request requires a callback'));
+                        const mode = opts.mode === 'shared' ? 'shared' : 'exclusive';
+                        const signal = opts.signal;
+                        if (signal && signal.aborted)
+                            return Promise.reject(signal.reason || new DOMException('The lock request is aborted.', 'AbortError'));
+                        if (opts.ifAvailable && queues.has(name))
+                            return Promise.resolve().then(() => cb(null));
+                        const prev = queues.get(name) || Promise.resolve();
+                        let release;
+                        const gate = new Promise(r => { release = r; });
+                        const nextTail = prev.catch(() => {}).then(() => gate);
+                        queues.set(name, nextTail);
+                        const cleanup = () => {
+                            release();
+                            if (queues.get(name) === nextTail) queues.delete(name);
+                        };
+                        return prev.catch(() => {}).then(() => {
+                            if (signal && signal.aborted) {
+                                cleanup();
+                                throw signal.reason || new DOMException('The lock request is aborted.', 'AbortError');
+                            }
+                            return Promise.resolve().then(() => cb({ name, mode })).finally(cleanup);
+                        });
+                    },
+                    query() {
+                        const held = [];
+                        for (const name of queues.keys()) held.push({ name, mode: 'exclusive' });
+                        return Promise.resolve({ held, pending: [] });
+                    }
+                };
+            })();
             if (typeof Error.isError !== 'function') {
                 Error.isError = function(x) {
                     return typeof x === 'object' && x !== null &&
@@ -3915,6 +3981,16 @@ private:
                 }
             }
             globalThis.CSSStyleSheet = CSSStyleSheet;
+            if (typeof HTMLDialogElement !== 'undefined' && HTMLDialogElement.prototype) {
+                HTMLDialogElement.prototype.returnValue = '';
+                HTMLDialogElement.prototype.show = function() { this.setAttribute('open', ''); };
+                HTMLDialogElement.prototype.showModal = function() { this.setAttribute('open', ''); };
+                HTMLDialogElement.prototype.close = function(val) {
+                    if (val !== undefined) this.returnValue = String(val);
+                    this.removeAttribute('open');
+                    this.dispatchEvent(new Event('close'));
+                };
+            }
             Object.defineProperty(document, 'styleSheets', {
                 get() {
                     const out = [];
@@ -5700,7 +5776,8 @@ private:
                 const definitions = new Map();
                 const pending = new Map();
                 const nativeCreate = document.createElement.bind(document);
-                const proto = Object.getPrototypeOf(nativeCreate('div'));
+                const proto = HTMLElement.prototype;
+                const genericElProto = Object.getPrototypeOf(nativeCreate('ft-proto-probe'));
                 const nativeAppendChild = proto.appendChild;
                 const nativeInsertBefore = proto.insertBefore;
                 const nativeReplaceChild = proto.replaceChild;
@@ -5862,7 +5939,7 @@ private:
                         if (definitions.has(name))
                             throw new DOMException('Custom element already defined', 'NotSupportedError');
                         if (Object.getPrototypeOf(ctor.prototype) === HTMLElement.prototype)
-                            Object.setPrototypeOf(ctor.prototype, proto);
+                            Object.setPrototypeOf(ctor.prototype, genericElProto);
                         Object.defineProperty(ctor, '__ftCustomTag', { value: name });
                         definitions.set(name, { ctor });
                         const waiters = pending.get(name) || [];
@@ -5893,7 +5970,6 @@ private:
                 constructor(msg = '', name = 'Error') { super(msg); this.name = name; }
             }
             globalThis.DOMException = DOMException;
-            globalThis.CSS = { supports: function() { return false; }, escape: function(s) { return String(s); } };
             globalThis.structuredClone = function(v) {
                 const seen = new WeakMap();
                 function clone(x) {

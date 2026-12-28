@@ -1004,6 +1004,13 @@ static CssPropId classify_css_prop(const std::string &p) {
         {"top", CssPropId::Top},
         {"right", CssPropId::Right},
         {"bottom", CssPropId::Bottom},
+        {"inset", CssPropId::Inset},
+        {"inset-inline", CssPropId::InsetInline},
+        {"inset-inline-start", CssPropId::InsetInlineStart},
+        {"inset-inline-end", CssPropId::InsetInlineEnd},
+        {"inset-block", CssPropId::InsetBlock},
+        {"inset-block-start", CssPropId::InsetBlockStart},
+        {"inset-block-end", CssPropId::InsetBlockEnd},
         {"cursor", CssPropId::Cursor},
         {"pointer-events", CssPropId::PointerEvents},
         {"float", CssPropId::Float},
@@ -1452,7 +1459,8 @@ void add_user_agent_styles(Stylesheet &sheet, bool dark_mode) {
     const char *quote_bd = dark_mode ? "#475569" : "#cbd5e1";
     std::string ua = R"CSS(
 head, title, meta, link, style, script, noscript, template, datalist { display: none; }
-html, div, section, article, main, header, footer, nav, aside, figure, figcaption, details, summary, address, form, fieldset { display: block; }
+dialog:not([open]) { display: none; }
+html, div, section, article, main, header, footer, nav, aside, figure, figcaption, details, summary, address, form, fieldset, dialog { display: block; }
 body { display: block; margin: 8px; }
 span, a, strong, b, em, i, u, s, strike, del, ins, code, kbd, samp, small, sub, sup, mark, abbr, cite, q, time, label { display: inline; }
 h1 { display: block; font-size: 32px; font-weight: bold; margin-top: 16px; margin-bottom: 10px; }
@@ -1722,16 +1730,49 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
         case CssPropId::Top:
         case CssPropId::Right:
         case CssPropId::Bottom:
+        case CssPropId::InsetInlineStart:
+        case CssPropId::InsetInlineEnd:
+        case CssPropId::InsetBlockStart:
+        case CssPropId::InsetBlockEnd:
             if (low != "auto") {
                 float px = 0.f, pct = 0.f;
                 if (parse_css_length(low, parent_font_css_px, viewport_w, px, pct)) {
-                    if (d.prop_id == CssPropId::Left)        { cs.has_left = true;   cs.left_px = px; }
-                    else if (d.prop_id == CssPropId::Top)    { cs.has_top = true;    cs.top_px = px; }
-                    else if (d.prop_id == CssPropId::Right)  { cs.has_right = true;  cs.right_px = px; }
-                    else                                     { cs.has_bottom = true; cs.bottom_px = px; }
+                    if (d.prop_id == CssPropId::Left || d.prop_id == CssPropId::InsetInlineStart)        { cs.has_left = true;   cs.left_px = px; }
+                    else if (d.prop_id == CssPropId::Top || d.prop_id == CssPropId::InsetBlockStart)     { cs.has_top = true;    cs.top_px = px; }
+                    else if (d.prop_id == CssPropId::Right || d.prop_id == CssPropId::InsetInlineEnd)    { cs.has_right = true;  cs.right_px = px; }
+                    else                                                                                 { cs.has_bottom = true; cs.bottom_px = px; }
                 }
             }
             break;
+        case CssPropId::Inset:
+        case CssPropId::InsetInline:
+        case CssPropId::InsetBlock: {
+            auto toks = split_ws_tokens(low);
+            auto parse_side = [&](const std::string &tok, bool &has, float &out) {
+                if (tok == "auto") return;
+                float px = 0.f, pct = 0.f;
+                if (parse_css_length(tok, parent_font_css_px, viewport_w, px, pct)) {
+                    has = true; out = px;
+                }
+            };
+            if (d.prop_id == CssPropId::Inset && !toks.empty()) {
+                const std::string &t = toks[0];
+                const std::string &r = toks.size() >= 2 ? toks[1] : t;
+                const std::string &b = toks.size() >= 3 ? toks[2] : t;
+                const std::string &l = toks.size() >= 4 ? toks[3] : r;
+                parse_side(t, cs.has_top, cs.top_px);
+                parse_side(r, cs.has_right, cs.right_px);
+                parse_side(b, cs.has_bottom, cs.bottom_px);
+                parse_side(l, cs.has_left, cs.left_px);
+            } else if (d.prop_id == CssPropId::InsetInline && !toks.empty()) {
+                parse_side(toks[0], cs.has_left, cs.left_px);
+                parse_side(toks.size() >= 2 ? toks[1] : toks[0], cs.has_right, cs.right_px);
+            } else if (d.prop_id == CssPropId::InsetBlock && !toks.empty()) {
+                parse_side(toks[0], cs.has_top, cs.top_px);
+                parse_side(toks.size() >= 2 ? toks[1] : toks[0], cs.has_bottom, cs.bottom_px);
+            }
+            break;
+        }
         case CssPropId::Cursor:
             cs.cursor_pointer = (low == "pointer");
             break;

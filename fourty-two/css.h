@@ -156,7 +156,10 @@ struct ComputedStyle {
 enum class CssPropId : uint8_t {
     Unknown = 0,
     Color, BackgroundColor, BackgroundImage, BackgroundSize, BackgroundPosition, MaskImage, Background, Fill,
-    Position, ZIndex, Left, Top, Right, Bottom, Cursor, PointerEvents, Float, Clear,
+    Position, ZIndex, Left, Top, Right, Bottom,
+    Inset, InsetInline, InsetInlineStart, InsetInlineEnd,
+    InsetBlock, InsetBlockStart, InsetBlockEnd,
+    Cursor, PointerEvents, Float, Clear,
     Clip, ClipPath, Transform, BoxShadow, Display, Visibility, Opacity,
     FontSize, FontWeight, FontStyle, FontFamily, TextDecoration, TextTransform,
     TextAlign, WhiteSpace, LineHeight, LetterSpacing,

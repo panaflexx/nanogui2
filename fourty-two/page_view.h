@@ -57,6 +57,8 @@ struct FloatingOverlay {
     bool             has_bottom = false;
     float            bottom = 0.0f;
     bool             full_height = false;
+    bool             full_viewport = false;
+    bool             fixed_width = false;
     float            explicit_w = 0.0f;
 };
 

@@ -785,6 +785,7 @@ void BrowserTab::run_scripts(uint64_t gen) {
     m_scripts.clear();
     m_scripts.reserve(specs.size());
     for (auto &s : specs) {
+        if (s.node) m_ran_script_uids.insert(s.node->uid);
         PendingScript ps;
         ps.spec = std::move(s);
         ps.ready = ps.spec.src.empty();

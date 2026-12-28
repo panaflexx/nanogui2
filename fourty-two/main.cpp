@@ -879,6 +879,127 @@ int run_headless_self_test() {
               "CSS fill and fill:currentColor resolve for SVG elements");
     }
 
+    // 22. <noscript> skipping, CSS inherit/inset/dialog, CSSOM insertRule, Intl, WebCrypto,
+    //     User Timing, React 19 DOM APIs, readyState, cookies, and Web Locks
+    {
+        ft::DomDocument xdoc;
+        xdoc.url = "https://x.com/";
+        xdoc.parse_html(
+            "<!doctype html><html><head>"
+            "<noscript><style>body{display:none!important}</style><link rel='stylesheet' href='/no.css'></noscript>"
+            "<template><style>body{color:red}</style><script>window.__bad=1</script></template>"
+            "<style>"
+            "a{color:inherit;text-decoration:inherit;}"
+            ".wrap{color:#112233;}"
+            ".backdrop{position:fixed;inset:0;z-index:50;}"
+            "</style></head><body>"
+            "<div class='wrap'><a id='lnk' href='/login'>Sign in</a></div>"
+            "<div id='bd' class='backdrop'></div>"
+            "<dialog id='dlg'>Modal</dialog>"
+            "</body></html>");
+        check(xdoc.collect_inline_styles().find("display:none") == std::string::npos &&
+              xdoc.collect_stylesheet_urls().empty() &&
+              xdoc.collect_scripts().empty(),
+              "<noscript> and <template> styles, links, and scripts are skipped");
+
+        ft::Stylesheet xsheet;
+        ft::add_user_agent_styles(xsheet, false);
+        ft::parse_stylesheet(xdoc.collect_inline_styles(), xsheet, 1280.f, false, 1);
+        ft::ComputedStyle rcs;
+        rcs.text.fontSize = ft::kBaseFontPx;
+        ft::ComputedStyle bcs = ft::compute_style(xdoc.body(), rcs, xsheet, 1280.f, false, xdoc.url);
+        ft::ComputedStyle wcs = ft::compute_style(xdoc.query_selector(".wrap"), bcs, xsheet, 1280.f, false, xdoc.url);
+        ft::ComputedStyle lcs = ft::compute_style(xdoc.get_element_by_id("lnk"), wcs, xsheet, 1280.f, false, xdoc.url);
+        ft::ComputedStyle bdcs = ft::compute_style(xdoc.get_element_by_id("bd"), bcs, xsheet, 1280.f, false, xdoc.url);
+        ft::ComputedStyle dlgcs = ft::compute_style(xdoc.get_element_by_id("dlg"), bcs, xsheet, 1280.f, false, xdoc.url);
+        check(lcs.text.fgColor.r < 0.1f && lcs.text.fgColor.b > 0.15f && !lcs.text.underline &&
+              bdcs.has_top && bdcs.has_right && bdcs.has_bottom && bdcs.has_left &&
+              bdcs.top_px == 0.f && bdcs.left_px == 0.f &&
+              dlgcs.display == ft::Display::None,
+              "CSS inherit on links, inset:0 shorthand, and closed <dialog> hidden");
+
+        auto xjs = ft::create_quickjs_engine();
+        xjs->reset(&xdoc);
+        auto dom_api = xjs->eval(R"JS((() => {
+            const st = document.createElement('style');
+            document.head.appendChild(st);
+            st.sheet.insertRule('.dyn { color: rgb(255, 0, 0); }', 0);
+            st.sheet.insertRule('.dyn2 { display: flex; }', st.sheet.cssRules.length);
+            const ruleCount1 = st.sheet.cssRules.length;
+            const rule0 = st.sheet.cssRules[0].cssText;
+            st.sheet.deleteRule(0);
+            const ruleCount2 = st.sheet.cssRules.length;
+
+            // Live NamedNodeMap + React HostSingleton removal loop + iterable classList
+            const d = document.createElement('div');
+            d.setAttribute('a', '1');
+            d.setAttribute('b', '2');
+            for (const attrs = d.attributes; attrs.length;) d.removeAttributeNode(attrs[0]);
+            const clearedAttrs = d.attributes.length === 0;
+            d.classList.add('alpha', 'beta');
+            const cls = [...d.classList].join(',');
+
+            // React 19 input tracker + GlobalEventHandlers + element prototypes + dialog
+            const inp = document.createElement('input');
+            const valDesc = Object.getOwnPropertyDescriptor(inp.constructor.prototype, 'value');
+            const dlg = document.getElementById('dlg');
+            dlg.showModal();
+            const dlgOpen = dlg.hasAttribute('open');
+            dlg.close('ok');
+            const dlgClosed = !dlg.hasAttribute('open') && dlg.returnValue === 'ok';
+
+            // User Timing + Intl
+            performance.mark('m1');
+            performance.measure('ms1', 'm1');
+            const navs = performance.getEntriesByType('navigation').length;
+            const segs = Array.from(new Intl.Segmenter('en', { granularity: 'word' }).segment('Hi there'))
+                .filter(s => s.isWordLike).map(s => s.segment).join('+');
+            const dtOk = typeof Intl.DateTimeFormat('en-US').format(new Date(0)) === 'string';
+            const colOk = Intl.Collator('en').compare('a', 'b') < 0;
+
+            // Cookie + secure context
+            document.cookie = 'ft_test=hello; path=/';
+            const hasCookie = document.cookie.includes('ft_test=hello');
+
+            return [
+                ruleCount1 === 2 && rule0.includes('.dyn') && ruleCount2 === 1,
+                clearedAttrs && cls === 'alpha,beta',
+                ('oninput' in document) && (inp instanceof HTMLInputElement) && !!(valDesc && valDesc.get && valDesc.set),
+                dlgOpen && dlgClosed,
+                navs === 1 && performance.getEntriesByName('ms1').length === 1,
+                segs === 'Hi+there' && dtOk && colOk,
+                hasCookie && isSecureContext === true
+            ].join(',');
+        })())JS", "<x-dom-test>");
+        if (!dom_api.ok) fprintf(stderr, "x.com DOM API test error: %s\n", dom_api.error.c_str());
+        else if (dom_api.value != "true,true,true,true,true,true,true")
+            fprintf(stderr, "x.com DOM API test got: %s\n", dom_api.value.c_str());
+        check(dom_api.ok && dom_api.value == "true,true,true,true,true,true,true" &&
+              xdoc.collect_inline_styles().find(".dyn2 { display: flex; }") != std::string::npos,
+              "CSSOM insertRule, React 19 input/attributes/classList, dialog, User Timing, Intl, cookies");
+
+        // Async WebCrypto SHA-256 + navigator.locks + document.readyState transitions
+        auto rs0 = xjs->eval("document.readyState", "<rs0>");
+        xjs->dispatch_lifecycle("DOMContentLoaded");
+        auto rs1 = xjs->eval("document.readyState", "<rs1>");
+        xjs->dispatch_lifecycle("load");
+        auto rs2 = xjs->eval("document.readyState", "<rs2>");
+        xjs->eval(R"JS(
+            globalThis.__asyncOut = '';
+            Promise.all([
+                crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then(buf =>
+                    Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')),
+                navigator.locks.request('l1', async lock => lock.name + ':' + lock.mode)
+            ]).then(([hash, lk]) => { globalThis.__asyncOut = hash + '|' + lk; });
+        )JS", "<crypto-locks-test>");
+        xjs->pump_microtasks();
+        auto async_res = xjs->eval("globalThis.__asyncOut", "<crypto-locks-check>");
+        check(rs0.value == "loading" && rs1.value == "interactive" && rs2.value == "complete" &&
+              async_res.ok &&
+              async_res.value == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|l1:exclusive",
+              "readyState lifecycle, WebCrypto SHA-256 digest, and navigator.locks");
+    }
+
     printf("\nHeadless self-test complete: %d failure(s).\n", fails);
     return fails == 0 ? 0 : 1;
 }

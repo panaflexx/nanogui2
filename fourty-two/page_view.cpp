@@ -831,6 +831,7 @@ struct BuildCtx {
     float              fixed_offset_x = 0.0f;
     bool               dark = false;
     bool               in_overlay = false;
+    bool               in_fixed_modal = false;
     std::string        base_url;
     NVGcolor           code_bg;
     NVGcolor           hr_color;
@@ -1746,8 +1747,8 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
           })();
     static const bool kDbgDom = (std::getenv("FT_DEBUG_DOM") != nullptr);
     if (kDbgDom && depth <= 20) {
-        fprintf(stderr, "%*s<%s class=\"%s\"> disp=%d pos=%d hid=%d(op=%.2f clip=%d off=%d) bg=#%02x%02x%02x/%02x fg=#%02x%02x%02x w=%.0f/%.0f%% maxw=%.0f h=%.0f\n",
-                depth * 2, "", tag.c_str(), node->get_attr("class").c_str(),
+        fprintf(stderr, "%*s<%s role=\"%s\" slot=\"%s\" class=\"%s\"> disp=%d pos=%d hid=%d(op=%.2f clip=%d off=%d) bg=#%02x%02x%02x/%02x fg=#%02x%02x%02x w=%.0f/%.0f%% maxw=%.0f h=%.0f\n",
+                depth * 2, "", tag.c_str(), node->get_attr("role").c_str(), node->get_attr("data-slot").c_str(), node->get_attr("class").c_str(),
                 (int)cs.display, (int)cs.position, is_visually_hidden(cs) ? 1 : 0,
                 cs.text.opacity, cs.clip_sr_only ? 1 : 0, cs.offscreen_hidden ? 1 : 0,
                 (int)(cs.background_color.r*255), (int)(cs.background_color.g*255), (int)(cs.background_color.b*255), (int)(cs.background_color.a*255),
@@ -1784,8 +1785,41 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         return;
     }
 
-    // Floating overlays (bits-ui dropdowns/popovers, dialogs, expanded mobile drawer, fixed corner controls)
+    // Floating overlays (bits-ui/base-ui dropdowns/popovers, dialogs, backdrops, mobile drawer, fixed corner controls)
+    auto has_descendant_dialog = [](const DomNode *root) {
+        std::function<bool(const DomNode *, int)> walk = [&](const DomNode *n, int d) -> bool {
+            if (!n || d > 4) return false;
+            for (const auto &c : n->children) {
+                if (!c->is_element()) continue;
+                std::string r = c->get_attr("role");
+                if (r == "dialog" || r == "alertdialog" || (c->tag == "dialog" && c->has_attr("open")))
+                    return true;
+                if (walk(c.get(), d + 1)) return true;
+            }
+            return false;
+        };
+        return walk(root, 0);
+    };
+    if (!B.in_overlay && cs.position == Position::Fixed && cs.pointer_events_none &&
+        has_descendant_dialog(node)) {
+        BuildCtx modalB = B;
+        modalB.in_fixed_modal = true;
+        for (auto &c : node->children)
+            build_node(container, c.get(), cs, modalB, flow, active_link, list_depth, 0, depth + 1);
+        B.widget_count = modalB.widget_count;
+        return;
+    }
+
+    auto has_element_child = [](const DomNode *n) {
+        for (const auto &c : n->children)
+            if (c->is_element()) return true;
+        return false;
+    };
     bool is_decorative_overlay = (node->get_attr("aria-hidden") == "true" || cs.pointer_events_none);
+    bool is_modal_backdrop = !B.in_overlay && cs.position == Position::Fixed &&
+        cs.background_color.a > 0.05f && !has_element_child(node) &&
+        cs.has_z_index && cs.z_index >= 20 &&
+        (cs.has_top || cs.has_bottom || cs.has_left || cs.has_right);
     bool is_mobile_drawer = !B.in_overlay && (tag == "aside" && cs.position == Position::Fixed && node->has_class("is-expanded"));
     bool is_fixed_corner_ctrl = !B.in_overlay && node->get_attr("aria-hidden") != "true" &&
         cs.position == Position::Fixed && cs.has_z_index && cs.z_index >= 20 &&
@@ -1793,15 +1827,20 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         (tag == "button" || tag == "a" ||
          (!cs.pointer_events_none && (tag == "div" || tag == "span") && has_descendant_tag(node, "button") &&
           cs.width_px <= 140.f && cs.height_px <= 140.f));
-    bool is_dialog_overlay = !B.in_overlay && cs.position == Position::Fixed &&
-        (node->get_attr("role") == "dialog" || node->get_attr("role") == "alertdialog");
+    bool is_dialog_role = (node->get_attr("role") == "dialog" ||
+                           node->get_attr("role") == "alertdialog" ||
+                           (tag == "dialog" && node->has_attr("open")));
+    bool is_dialog_overlay = !B.in_overlay && is_dialog_role &&
+        (cs.position == Position::Fixed || parent_cs.position == Position::Fixed ||
+         B.in_fixed_modal || (tag == "dialog" && node->has_attr("open")));
     bool is_floating_overlay = !B.in_overlay && (
+        is_modal_backdrop ||
         is_mobile_drawer ||
         is_fixed_corner_ctrl ||
+        is_dialog_overlay ||
         node->has_attr("data-bits-floating-content-wrapper") ||
         (cs.position == Position::Fixed && !is_decorative_overlay &&
-         (node->get_attr("role") == "dialog" || node->get_attr("role") == "alertdialog" ||
-          node->get_attr("role") == "menu" || node->get_attr("data-slot") == "dropdown-menu-content" ||
+         (node->get_attr("role") == "menu" || node->get_attr("data-slot") == "dropdown-menu-content" ||
           node->get_attr("data-slot") == "popover-content" ||
           (cs.has_translate && cs.has_z_index && cs.z_index >= 20))));
     if (is_floating_overlay) {
@@ -1828,13 +1867,20 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
                 ov_blk->m_border_r = 1.f;
                 ov_blk->m_border_color = B.hr_color;
             }
+        } else if (is_dialog_overlay) {
+            if (!ov_blk->m_has_shadow) ov_blk->m_elevated = true;
+            if (ov_blk->m_bg.a < 0.05f)
+                ov_blk->m_bg = B.dark ? nvgRGB(24, 26, 33) : nvgRGB(255, 255, 255);
         }
         ++B.widget_count;
 
         FloatingOverlay ov;
         ov.widget = ov_blk;
         ov.dom = node;
-        if (is_mobile_drawer) {
+        if (is_modal_backdrop) {
+            ov.z_index = cs.has_z_index ? cs.z_index : 45;
+            ov.full_viewport = true;
+        } else if (is_mobile_drawer) {
             ov.z_index = 25;
             ov.has_x = true;
             ov.x = 0.0f;
@@ -1843,7 +1889,16 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
             ov.full_height = true;
             ov.explicit_w = cs.width_px > 40.f ? cs.width_px : 320.f;
         } else {
-            ov.z_index = cs.has_z_index ? cs.z_index : 50;
+            ov.z_index = cs.has_z_index ? cs.z_index
+                         : (is_dialog_overlay ? (parent_cs.has_z_index ? parent_cs.z_index + 1 : 55) : 50);
+            if (is_dialog_overlay) {
+                float dw = cs.width_px > 40.f ? cs.width_px : cs.max_width_px;
+                if (dw > 40.f) {
+                    ov.explicit_w = dw;
+                    if (cs.width_pct >= 90.f || cs.width_px > 40.f)
+                        ov.fixed_width = true;
+                }
+            }
             if (cs.has_left || cs.has_translate) {
                 ov.has_x = true;
                 ov.x = (is_fixed_corner_ctrl ? B.fixed_offset_x : 0.f) +
@@ -1869,9 +1924,11 @@ static void build_node(Widget *container, DomNode *node, const ComputedStyle &pa
         ovB.in_overlay = true;
         if (is_mobile_drawer)
             ovB.viewport_w = std::max(160.f, ov.explicit_w - cs.pad_l - cs.pad_r);
-        else if (is_dialog_overlay)
-            ovB.viewport_w = std::min(B.viewport_w - 32.f, 760.f);
-        else
+        else if (is_dialog_overlay) {
+            float dw = ov.explicit_w > 40.f ? std::min(B.viewport_w - 32.f, ov.explicit_w)
+                                            : std::min(B.viewport_w - 32.f, 760.f);
+            ovB.viewport_w = std::max(240.f, dw - cs.pad_l - cs.pad_r);
+        } else
             ovB.viewport_w = std::min(B.viewport_w - 16.f, 480.f);
         InlineFlow ov_flow;
         ov_flow.align = cs.text_align;
@@ -3166,6 +3223,14 @@ void PageView::position_overlays(NVGcontext *ctx) {
 
     for (auto &ov : m_overlays) {
         if (!ov.widget) continue;
+        if (ov.full_viewport) {
+            ov.widget->set_size(Vector2i(std::max(32, (int)std::ceil(view_w)),
+                                         std::max(20, (int)std::ceil(view_h))));
+            if (ctx) ov.widget->perform_layout(ctx);
+            ov.widget->set_position(Vector2i((int)std::lround(scroll_x),
+                                             (int)std::lround(scroll_y)));
+            continue;
+        }
         if (ctx) {
             if (ov.full_height) {
                 int max_dw = std::max(160, (int)std::floor(view_w) - 48);
@@ -3176,8 +3241,11 @@ void PageView::position_overlays(NVGcontext *ctx) {
                 ov.widget->set_size(Vector2i(ow, oh));
                 ov.widget->perform_layout(ctx);
             } else {
-                Vector2i pref = ov.widget->preferred_size_for_width(ctx, max_ow);
-                int ow = std::clamp(pref.x(), 32, max_ow);
+                int target_max_w = (ov.explicit_w > 40.f)
+                    ? std::min(max_ow, (int)std::lround(ov.explicit_w))
+                    : max_ow;
+                Vector2i pref = ov.widget->preferred_size_for_width(ctx, target_max_w);
+                int ow = ov.fixed_width ? target_max_w : std::clamp(pref.x(), 32, target_max_w);
                 int oh = std::clamp(pref.y(), 20, max_oh);
                 ov.widget->set_size(Vector2i(ow, oh));
                 ov.widget->perform_layout(ctx);
