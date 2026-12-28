@@ -241,9 +241,10 @@ void TextBox::draw(NVGcontext* ctx) {
     }
 
     nvgFontSize(ctx, font_size());
-    nvgFillColor(ctx, m_enabled && (!m_committed || !m_value.empty()) ?
+    Color text_color = m_enabled && (!m_committed || !m_value.empty()) ?
         m_theme->m_text_color :
-        m_theme->m_disabled_text_color);
+        m_theme->m_disabled_text_color;
+    nvgFillColor(ctx, text_color);
 
     // clip visible text area
     float clip_x = m_pos.x() + x_spacing + spin_arrows_width - 1.0f;
@@ -286,8 +287,6 @@ void TextBox::draw(NVGcontext* ctx) {
 
         draw_pos.x() = old_draw_pos.x() + m_text_offset;
 
-        // draw text with offset
-        nvgText(ctx, draw_pos.x(), draw_pos.y(), m_value_temp.c_str(), nullptr);
         nvgTextBounds(ctx, draw_pos.x(), draw_pos.y(), m_value_temp.c_str(),
                       nullptr, text_bound);
 
@@ -295,32 +294,38 @@ void TextBox::draw(NVGcontext* ctx) {
         nglyphs = nvgTextGlyphPositions(ctx, draw_pos.x(), draw_pos.y(),
                 m_value_temp.c_str(), nullptr, glyphs, max_glyphs);
 
+        // draw selection behind text so selected characters remain crisp
+        if (m_cursor_pos > kNoCursor && m_selection_pos > kNoCursor) {
+            float caretx = cursor_index_to_position(m_cursor_pos, text_bound[2],
+                                                glyphs, nglyphs);
+            float selx = cursor_index_to_position(m_selection_pos, text_bound[2],
+                                              glyphs, nglyphs);
+
+            if (caretx > selx)
+                std::swap(caretx, selx);
+
+            nvgBeginPath(ctx);
+            nvgFillColor(ctx, m_theme ? m_theme->m_text_selection_color
+                                      : Color(0, 122, 255, 90));
+            nvgRoundedRect(ctx, caretx, draw_pos.y() - lineh * 0.5f, selx - caretx,
+                           lineh, 2.0f);
+            nvgFill(ctx);
+        }
+
+        // draw text with offset
+        nvgFillColor(ctx, text_color);
+        nvgText(ctx, draw_pos.x(), draw_pos.y(), m_value_temp.c_str(), nullptr);
+
         if (m_cursor_pos > kNoCursor) {
-            if (m_selection_pos > kNoCursor) {
-                float caretx = cursor_index_to_position(m_cursor_pos, text_bound[2],
-                                                    glyphs, nglyphs);
-                float selx = cursor_index_to_position(m_selection_pos, text_bound[2],
-                                                  glyphs, nglyphs);
-
-                if (caretx > selx)
-                    std::swap(caretx, selx);
-
-                // draw selection
-                nvgBeginPath(ctx);
-                nvgFillColor(ctx, nvgRGBA(255, 255, 255, 80));
-                nvgRect(ctx, caretx, draw_pos.y() - lineh * 0.5f, selx - caretx,
-                        lineh);
-                nvgFill(ctx);
-            }
-
             float caretx = cursor_index_to_position(m_cursor_pos, text_bound[2], glyphs, nglyphs);
 
             // draw cursor
             nvgBeginPath(ctx);
             nvgMoveTo(ctx, caretx, draw_pos.y() - lineh * 0.5f);
             nvgLineTo(ctx, caretx, draw_pos.y() + lineh * 0.5f);
-            nvgStrokeColor(ctx, nvgRGBA(255, 192, 0, 255));
-            nvgStrokeWidth(ctx, 1.0f);
+            nvgStrokeColor(ctx, m_theme ? m_theme->m_text_caret_color
+                                        : Color(0, 122, 255, 255));
+            nvgStrokeWidth(ctx, 1.5f);
             nvgStroke(ctx);
         }
     }

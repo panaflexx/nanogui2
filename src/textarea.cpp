@@ -19,7 +19,7 @@ NAMESPACE_BEGIN(nanogui)
 
 TextArea::TextArea(Widget* parent) : WidgetCRTP<TextArea>(parent),
 m_foreground_color(Color(0, 0)), m_background_color(Color(0, 0)),
-m_selection_color(.5f, 1.f), m_font("sans"), m_offset(0),
+m_selection_color(Color(0, 0)), m_font("sans"), m_offset(0),
 m_max_size(0), m_padding(0), m_selectable(true),
 m_selection_start(-1), m_selection_end(-1) {
     DebugName = m_parent->DebugName + ",TxtArea";
@@ -153,14 +153,19 @@ void TextArea::draw(NVGcontext* ctx) {
         nvgFill(ctx);
     }
 
+    Color sel_color = m_selection_color.w() != 0.f
+        ? m_selection_color
+        : (m_theme ? m_theme->m_text_selection_color : Color(0, 122, 255, 90));
+    Color caret_color = m_theme ? m_theme->m_text_caret_color : Color(0, 122, 255, 255);
+
     Vector2i selection_end = block_to_position(m_selection_end);
     selection_end += m_pos + m_padding;
     if (m_selection_end != Vector2i(-1)) {
         nvgBeginPath(ctx);
         nvgMoveTo(ctx, selection_end.x(), selection_end.y());
         nvgLineTo(ctx, selection_end.x(), selection_end.y() + font_size());
-        nvgStrokeColor(ctx, nvgRGBA(255, 192, 0, 255));
-        nvgStrokeWidth(ctx, 1.0f);
+        nvgStrokeColor(ctx, caret_color);
+        nvgStrokeWidth(ctx, 1.5f);
         nvgStroke(ctx);
     }
 
@@ -172,9 +177,9 @@ void TextArea::draw(NVGcontext* ctx) {
         std::swap(selection_start, selection_end);
         flip = true;
     }
-    if (m_selection_end != Vector2i(-1) && m_selection_end != Vector2i(-1)) {
+    if (m_selection_start != Vector2i(-1) && m_selection_end != Vector2i(-1)) {
         nvgBeginPath(ctx);
-        nvgFillColor(ctx, m_selection_color);
+        nvgFillColor(ctx, sel_color);
         if (selection_end.y() == selection_start.y()) {
             nvgRect(ctx, selection_start.x(), selection_start.y(),
                 selection_end.x() - selection_start.x(),
@@ -203,9 +208,9 @@ void TextArea::draw(NVGcontext* ctx) {
 
         Vector2i offset = block.offset + m_pos + m_padding;
 
-        if (m_selection_end != Vector2i(-1) && m_selection_end != Vector2i(-1) &&
+        if (m_selection_start != Vector2i(-1) && m_selection_end != Vector2i(-1) &&
             offset.y() > selection_start.y() && offset.y() < selection_end.y()) {
-            nvgFillColor(ctx, m_selection_color);
+            nvgFillColor(ctx, sel_color);
             nvgBeginPath(ctx);
             nvgRect(ctx, offset.x(), offset.y(), block.width, font_size());
             nvgFill(ctx);

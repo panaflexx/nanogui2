@@ -160,6 +160,8 @@ void Theme::apply_dark_palette() {
     m_text_box_bg_bot               = Color(0, 0, 0, 55);
     m_text_box_focused_bg_top       = Color(0, 0, 0, 90);
     m_text_box_focused_bg_bot       = Color(10, 40, 70, 70);
+    m_text_selection_color          = Color(10, 132, 255, 115);
+    m_text_caret_color              = Color(10, 132, 255, 255);
 }
 
 void Theme::apply_light_palette() {
@@ -234,6 +236,8 @@ void Theme::apply_light_palette() {
     m_text_box_bg_bot               = Color(245, 247, 250, 180);
     m_text_box_focused_bg_top       = Color(255, 255, 255, 245);
     m_text_box_focused_bg_bot       = Color(240, 246, 255, 230);
+    m_text_selection_color          = Color(0, 122, 255, 90);
+    m_text_caret_color              = Color(0, 122, 255, 255);
 }
 
 void Theme::configure_as_menubar() {

@@ -120,7 +120,7 @@ void Label::apply_style_from_theme() {
 void Label::set_theme(Theme *theme) {
     Widget::set_theme(theme);
     apply_style_from_theme();
-    m_selection_color = DEFAULT_SELECTION_COLOR;
+    m_selection_color = theme ? theme->m_text_selection_color : DEFAULT_SELECTION_COLOR;
     m_cache_valid = false;
     m_selection_start = m_selection_end = -1;
 }
@@ -231,6 +231,7 @@ void Label::draw(NVGcontext *ctx) {
             nvgRect(ctx, bounds[i * 4], bounds[i * 4 + 1], bounds[i * 4 + 2] - bounds[i * 4], bounds[i * 4 + 3] - bounds[i * 4 + 1]);
             nvgFill(ctx);
         }
+        nvgFillColor(ctx, m_color);
     }
 
     // Draw text

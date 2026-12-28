@@ -287,6 +287,10 @@ public:
     /// TextBox focused background.
     Color m_text_box_focused_bg_top;
     Color m_text_box_focused_bg_bot;
+    /// Text selection highlight fill (drawn behind selected text).
+    Color m_text_selection_color;
+    /// Text insertion caret color.
+    Color m_text_caret_color;
 
     /* ---- Icons ------------------------------------------------------------ */
     int m_check_box_icon;
