@@ -952,8 +952,8 @@ void FeedGridWidget::draw_tile(NVGcontext *ctx, const TileRect &t,
     const float pad = 9.0f;
     const float hud_fs = std::clamp(t.h * 0.058f, 11.5f, 14.5f);
     std::string room_tag = r.unit.empty()
-        ? ("Rm " + r.room_number)
-        : (r.unit + "  ·  Rm " + r.room_number);
+        ? format_room_label(r.room_number, true)
+        : (r.unit + "  ·  " + format_room_label(r.room_number, true));
 
     // Reserve only what the signal/status badge actually needs so the room pill
     // uses all available horizontal space before truncating.

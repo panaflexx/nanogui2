@@ -31,8 +31,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -145,10 +147,50 @@ private:
 
 } // namespace
 
+std::string trim_copy(const std::string &s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
+        ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
+        --e;
+    return s.substr(b, e - b);
+}
+
+bool load_rtsp_list_file(const std::string &path,
+                         std::vector<std::pair<std::string, std::string>> &out_urls,
+                         std::string &err_out) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        err_out = "Failed to open RTSP list file: " + path;
+        return false;
+    }
+    out_urls.clear();
+    std::string line;
+    while (std::getline(ifs, line)) {
+        std::string trimmed = trim_copy(line);
+        if (trimmed.empty() || trimmed[0] == '#')
+            continue;
+        std::istringstream iss(trimmed);
+        std::string main_url, sub_url;
+        iss >> main_url;
+        if (main_url.empty())
+            continue;
+        iss >> sub_url; // optional second whitespace-separated substream URL
+        out_urls.emplace_back(std::move(main_url), std::move(sub_url));
+    }
+    if (out_urls.empty()) {
+        err_out = "No RTSP URLs found in file: " + path;
+        return false;
+    }
+    return true;
+}
+
 class SafeWatchApp : public Screen {
 public:
     SafeWatchApp(const std::string &override_url, const std::string &all_rooms_url,
-                 const std::string &substream_url, int requested_rooms)
+                 const std::string &substream_url, int requested_rooms,
+                 const std::vector<std::pair<std::string, std::string>> &test_rtsp_urls)
         : Screen(Vector2i(1380, 860), "SafeWatch — Patient Room Monitoring") {
         inc_ref();
 
@@ -156,37 +198,57 @@ public:
         set_theme_mode(ThemeMode::Dark);
         m_theme->m_split_divider_width = 2;
 
-        m_rooms = make_sample_rooms();
-        if (requested_rooms > static_cast<int>(m_rooms.size())) {
-            int next_no = 420;
-            int next_id = static_cast<int>(m_rooms.size()) + 1;
-            while (static_cast<int>(m_rooms.size()) < requested_rooms) {
+        if (!test_rtsp_urls.empty()) {
+            const int total = std::max(requested_rooms, static_cast<int>(test_rtsp_urls.size()));
+            m_rooms.reserve(static_cast<size_t>(total));
+            for (int idx = 1; idx <= total; ++idx) {
+                const auto &pair = test_rtsp_urls[(idx - 1) % test_rtsp_urls.size()];
                 RoomInfo r;
-                r.id = next_id++;
-                r.patient_name = "Patient " + std::to_string(r.id);
-                r.unit = (r.id % 3 == 0) ? "ICU-North" : ((r.id % 3 == 1) ? "Med-Surg 4B" : "Neuro Step-Down");
-                r.room_number = std::to_string(next_no++);
-                r.notes = "Continuous video monitoring.";
+                r.id = idx;
+                r.patient_name = "Cam " + std::to_string(idx);
+                r.unit = "";
+                r.room_number = "Room " + std::to_string(idx);
+                r.notes = "";
                 r.status = RoomStatus::Monitoring;
                 r.audio_muted = true;
-                r.feed_variant = r.id;
+                r.feed_variant = idx;
+                r.stream_url = pair.first;
+                r.substream_url = !pair.second.empty() ? pair.second : substream_url;
                 m_rooms.push_back(std::move(r));
             }
-        }
-        if (!all_rooms_url.empty()) {
-            for (RoomInfo &r : m_rooms) {
-                if (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert) {
-                    r.stream_url = all_rooms_url;
-                    if (!substream_url.empty())
-                        r.substream_url = substream_url;
+        } else {
+            m_rooms = make_sample_rooms();
+            if (requested_rooms > static_cast<int>(m_rooms.size())) {
+                int next_no = 420;
+                int next_id = static_cast<int>(m_rooms.size()) + 1;
+                while (static_cast<int>(m_rooms.size()) < requested_rooms) {
+                    RoomInfo r;
+                    r.id = next_id++;
+                    r.patient_name = "Patient " + std::to_string(r.id);
+                    r.unit = (r.id % 3 == 0) ? "ICU-North" : ((r.id % 3 == 1) ? "Med-Surg 4B" : "Neuro Step-Down");
+                    r.room_number = std::to_string(next_no++);
+                    r.notes = "Continuous video monitoring.";
+                    r.status = RoomStatus::Monitoring;
+                    r.audio_muted = true;
+                    r.feed_variant = r.id;
+                    m_rooms.push_back(std::move(r));
                 }
             }
-        } else if (!override_url.empty() && !m_rooms.empty()) {
-            m_rooms.front().stream_url = override_url;
-            if (!substream_url.empty())
+            if (!all_rooms_url.empty()) {
+                for (RoomInfo &r : m_rooms) {
+                    if (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert) {
+                        r.stream_url = all_rooms_url;
+                        if (!substream_url.empty())
+                            r.substream_url = substream_url;
+                    }
+                }
+            } else if (!override_url.empty() && !m_rooms.empty()) {
+                m_rooms.front().stream_url = override_url;
+                if (!substream_url.empty())
+                    m_rooms.front().substream_url = substream_url;
+            } else if (!substream_url.empty() && !m_rooms.empty()) {
                 m_rooms.front().substream_url = substream_url;
-        } else if (!substream_url.empty() && !m_rooms.empty()) {
-            m_rooms.front().substream_url = substream_url;
+            }
         }
         for (const RoomInfo &r : m_rooms)
             m_next_id = std::max(m_next_id, r.id + 1);
@@ -679,7 +741,7 @@ private:
         for (const auto &[unit_name, list] : by_unit) {
             TreeItem *sec = m_room_tree->add_section(unit_name);
             for (const RoomInfo *r : list) {
-                std::string title = "Rm " + r->room_number + "  —  " +
+                std::string title = format_room_label(r->room_number, true) + "  —  " +
                     (r->patient_name.empty() ? "Unassigned" : r->patient_name);
                 TreeItem *it = m_room_tree->add_item(sec, title, FA_VIDEO);
                 it->id = r->id;
@@ -713,7 +775,7 @@ private:
         const RoomInfo *r = find_room(m_selected_id);
         if (!r) return;
         if (TreeItem *it = m_room_tree->find_item(r->id)) {
-            it->text = "Rm " + r->room_number + "  —  " +
+            it->text = format_room_label(r->room_number, true) + "  —  " +
                 (r->patient_name.empty() ? "Unassigned" : r->patient_name);
             it->detail = r->notes;
             it->badge = status_label(r->status);
@@ -770,7 +832,7 @@ private:
         m_talk_btn->set_enabled(has);
 
         if (r) {
-            m_detail_title->set_caption("Room " + r->room_number + " Details");
+            m_detail_title->set_caption(format_room_label(r->room_number, false) + " Details");
             m_detail_status_lbl->set_caption(status_label(r->status));
             m_detail_status_lbl->set_color(status_color(r->status));
             m_name_box->set_value(r->patient_name);
@@ -1006,6 +1068,7 @@ int main(int argc, char **argv) {
     std::string override_url;
     std::string all_rooms_url;
     std::string substream_url;
+    std::string test_rtsp_list_path;
     int requested_rooms = 0;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -1017,6 +1080,27 @@ int main(int argc, char **argv) {
             substream_url = argv[++i];
         } else if (arg == "--rooms" && i + 1 < argc) {
             requested_rooms = std::atoi(argv[++i]);
+        } else if (arg == "--test-rtsp-list" && i + 1 < argc) {
+            test_rtsp_list_path = argv[++i];
+        } else if (arg.rfind("--test-rtsp-list=", 0) == 0) {
+            test_rtsp_list_path = arg.substr(std::string("--test-rtsp-list=").size());
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: safewatch [options]\n"
+                      << "  --url, -u <rtsp_url>          Override stream URL for the first room\n"
+                      << "  --all <rtsp_url>              Apply stream URL to all active rooms\n"
+                      << "  --substream <rtsp_url>        Optional low-res grid substream URL\n"
+                      << "  --rooms <N>                   Minimum number of rooms to populate\n"
+                      << "  --test-rtsp-list <file>       Load RTSP URLs (one per line) as Cam X / Room X\n";
+            return 0;
+        }
+    }
+
+    std::vector<std::pair<std::string, std::string>> test_rtsp_urls;
+    if (!test_rtsp_list_path.empty()) {
+        std::string err;
+        if (!load_rtsp_list_file(test_rtsp_list_path, test_rtsp_urls, err)) {
+            std::cerr << "SafeWatch error: " << err << std::endl;
+            return 1;
         }
     }
 
@@ -1025,7 +1109,8 @@ int main(int argc, char **argv) {
         nanogui::init();
         {
             ref<SafeWatchApp> app = new SafeWatchApp(override_url, all_rooms_url,
-                                                     substream_url, requested_rooms);
+                                                     substream_url, requested_rooms,
+                                                     test_rtsp_urls);
             app->dec_ref();
             app->set_visible(true);
             app->draw_all();

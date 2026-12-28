@@ -62,6 +62,12 @@ inline nanogui::Color status_color(RoomStatus s) {
     return nanogui::Color(52, 199, 89, 255);
 }
 
+inline std::string format_room_label(const std::string &room_number, bool short_prefix = true) {
+    if (room_number.rfind("Room ", 0) == 0 || room_number.rfind("Rm ", 0) == 0)
+        return room_number;
+    return (short_prefix ? "Rm " : "Room ") + room_number;
+}
+
 inline std::vector<RoomInfo> make_sample_rooms() {
     return {
         {1, "Eleanor Vance", "ICU-North", "401",
