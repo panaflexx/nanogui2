@@ -225,10 +225,11 @@ private:
     std::vector<std::string> m_history;
     int m_hist_idx = -1;
 
-    DomDocument               m_doc;
-    Stylesheet                m_sheet;
-    std::vector<std::string>  m_external_css;
-    std::unique_ptr<JsEngine> m_js;
+    DomDocument                  m_doc;
+    Stylesheet                   m_sheet;
+    std::vector<std::string>     m_external_css;
+    std::unordered_set<std::string> m_fetched_css_urls;
+    std::unique_ptr<JsEngine>    m_js;
 
     // Script execution queue (ordered)
     struct PendingScript {

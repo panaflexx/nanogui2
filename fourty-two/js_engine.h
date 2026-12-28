@@ -37,6 +37,8 @@ struct JsHostCallbacks {
     std::function<int()>                                   viewport_height;
     std::function<bool()>                                  is_dark_mode;
     std::function<std::vector<std::string>(bool multiple, const std::string &accept)> on_file_dialog;
+    std::function<std::string(const std::string &url)>     on_get_cookies;
+    std::function<void(const std::string &url, const std::string &raw_cookie)> on_set_cookie;
 };
 
 struct JsPerfStats {

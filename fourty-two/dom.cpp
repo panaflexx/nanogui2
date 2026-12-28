@@ -54,7 +54,7 @@ bool html_is_parseable_safe(const std::string &html) {
 // ---------------------------------------------------------------------------
 void DomNode::notify_mutated() {
     if (owner_doc) {
-        if (tag == "style" || (parent && parent->tag == "style"))
+        if (tag == "style" || tag == "link" || (parent && parent->tag == "style"))
             owner_doc->mark_styles_dirty();
         if (tag == "script" || (parent && parent->tag == "script"))
             owner_doc->mark_scripts_dirty();
@@ -67,7 +67,7 @@ void DomNode::attach_doc_recursive(DomDocument *doc) {
     if (doc) {
         if (uid == 0) uid = doc->alloc_uid();
         if (is_element()) {
-            if (tag == "style") doc->mark_styles_dirty();
+            if (tag == "style" || tag == "link") doc->mark_styles_dirty();
             else if (tag == "script") doc->mark_scripts_dirty();
         }
     }
@@ -264,6 +264,25 @@ void DomNode::set_inline_style(const std::string &prop, const std::string &val) 
     set_attr("style", rebuilt);
 }
 
+size_t DomNode::cssom_insert_rule(const std::string &rule, size_t index) {
+    if (index > cssom_rules.size()) index = cssom_rules.size();
+    cssom_rules.insert(cssom_rules.begin() + (ptrdiff_t)index, rule);
+    notify_mutated();
+    return index;
+}
+
+bool DomNode::cssom_delete_rule(size_t index) {
+    if (index >= cssom_rules.size()) return false;
+    cssom_rules.erase(cssom_rules.begin() + (ptrdiff_t)index);
+    notify_mutated();
+    return true;
+}
+
+void DomNode::cssom_replace_rules(std::vector<std::string> rules) {
+    cssom_rules = std::move(rules);
+    notify_mutated();
+}
+
 std::string DomNode::current_value() const {
     if (form_value_dirty) return form_value;
     if (tag == "textarea") return text_content();
@@ -334,6 +353,7 @@ DomNode::Ptr DomNode::clone_node(bool deep) const {
     copy->tag = tag;
     copy->text = text;
     copy->attrs = attrs;
+    copy->cssom_rules = cssom_rules;
     copy->form_value = form_value;
     copy->form_value_dirty = form_value_dirty;
     copy->form_checked = form_checked;
@@ -468,7 +488,7 @@ DomNode::Ptr DomNode::remove_child(const Ptr &child) {
     reindex_children(idx);
     out->parent = nullptr;
     out->child_idx = 0;
-    if (owner_doc && out->is_element() && out->tag == "style")
+    if (owner_doc && out->is_element() && (out->tag == "style" || out->tag == "link"))
         owner_doc->mark_styles_dirty();
     notify_mutated();
     return out;
@@ -654,6 +674,10 @@ std::string DomNode::outer_html() const {
 }
 
 void DomNode::set_inner_html(const std::string &html) {
+    if (tag == "style" || tag == "script") {
+        set_text_content(html);
+        return;
+    }
     if (tag == "template") {
         auto frag = get_template_content();
         frag->clear_children();
@@ -989,6 +1013,7 @@ void DomDocument::mark_dirty() {
 static void collect_links_rec(const DomNode *n, const std::string &base,
                               std::vector<std::string> &out) {
     if (!n) return;
+    if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
     if (n->is_element() && n->tag == "link") {
         std::string rel = to_lower_str(n->get_attr("rel"));
         std::string href = trim_str(n->get_attr("href"));
@@ -1010,11 +1035,19 @@ std::vector<std::string> DomDocument::collect_stylesheet_urls() const {
 
 static void collect_styles_rec(const DomNode *n, std::string &out) {
     if (!n) return;
+    if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
     if (n->is_element() && n->tag == "style") {
         std::string media = to_lower_str(n->get_attr("media"));
         if (media.empty() || media == "all" || media.find("screen") != std::string::npos) {
-            out += n->text_content();
-            out += '\n';
+            std::string txt = n->text_content();
+            if (!txt.empty()) {
+                out += txt;
+                out += '\n';
+            }
+            for (const std::string &r : n->cssom_rules) {
+                out += r;
+                out += '\n';
+            }
         }
         return;
     }
@@ -1031,6 +1064,7 @@ std::string DomDocument::collect_inline_styles() const {
 static void collect_scripts_rec(DomNode *n, const std::string &base,
                                 std::vector<ScriptSpec> &out) {
     if (!n) return;
+    if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
     if (n->is_element() && n->tag == "script") {
         std::string type = to_lower_str(trim_str(n->get_attr("type")));
         bool ok_type = type.empty() || type == "text/javascript" ||

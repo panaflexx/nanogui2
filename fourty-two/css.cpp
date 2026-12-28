@@ -992,9 +992,12 @@ static CssPropId classify_css_prop(const std::string &p) {
         {"color", CssPropId::Color},
         {"background-color", CssPropId::BackgroundColor},
         {"background-image", CssPropId::BackgroundImage},
+        {"background-size", CssPropId::BackgroundSize},
+        {"background-position", CssPropId::BackgroundPosition},
         {"mask-image", CssPropId::MaskImage},
         {"-webkit-mask-image", CssPropId::MaskImage},
         {"background", CssPropId::Background},
+        {"fill", CssPropId::Fill},
         {"position", CssPropId::Position},
         {"z-index", CssPropId::ZIndex},
         {"left", CssPropId::Left},
@@ -1077,6 +1080,7 @@ static CssPropId classify_css_prop(const std::string &p) {
         {"column-gap", CssPropId::Gap},
         {"row-gap", CssPropId::Gap},
         {"flex-grow", CssPropId::FlexGrow},
+        {"flex-basis", CssPropId::FlexBasis},
         {"flex", CssPropId::Flex},
         {"flex-wrap", CssPropId::FlexWrap},
         {"order", CssPropId::Order},
@@ -1302,6 +1306,7 @@ void Stylesheet::clear() {
     mask_classes.clear();
     has_float_rules = false;
     has_contents_or_order_rules = false;
+    has_fill_rules = false;
     indexed = false;
 }
 
@@ -1318,6 +1323,7 @@ void Stylesheet::build_index() const {
     mask_classes.clear();
     has_float_rules = false;
     has_contents_or_order_rules = false;
+    has_fill_rules = false;
 
     auto index_by_simple = [&](const SimpleSelector &t, const CssRule *r) -> bool {
         if (!t.id.empty()) {
@@ -1391,6 +1397,8 @@ void Stylesheet::build_index() const {
                 has_contents_or_order_rules = true;
             } else if (d.prop_id == CssPropId::Display && d.val_lower == "contents") {
                 has_contents_or_order_rules = true;
+            } else if (d.prop_id == CssPropId::Fill) {
+                has_fill_rules = true;
             }
         }
 
@@ -1579,16 +1587,30 @@ static void parse_4_sides(const std::string &val, float em_px, float vw,
 static std::string extract_css_url(const std::string &val) {
     size_t u = to_lower(val).find("url(");
     if (u == std::string::npos) return {};
-    size_t close = val.find(')', u + 4);
+    size_t i = u + 4;
+    while (i < val.size() && std::isspace((unsigned char)val[i])) ++i;
+    if (i >= val.size()) return {};
+    if (val[i] == '"' || val[i] == '\'') {
+        char q = val[i++];
+        std::string out;
+        while (i < val.size()) {
+            if (val[i] == '\\' && i + 1 < val.size()) {
+                out += val[i + 1];
+                i += 2;
+                continue;
+            }
+            if (val[i] == q) return out;
+            out += val[i++];
+        }
+        return {};
+    }
+    size_t close = val.find(')', i);
     if (close == std::string::npos) return {};
-    std::string inner = trim(std::string_view(val).substr(u + 4, close - (u + 4)));
-    if (inner.size() >= 2 && ((inner.front() == '"' && inner.back() == '"') ||
-                              (inner.front() == '\'' && inner.back() == '\'')))
-        inner = inner.substr(1, inner.size() - 2);
-    return inner;
+    return trim(std::string_view(val).substr(i, close - i));
 }
 
 static void apply_decl(const CssDecl &d, ComputedStyle &cs,
+                       const ComputedStyle &parent_style,
                        float parent_font_css_px, float viewport_w,
                        const std::string &base_url, bool is_author) {
     if (d.is_custom_prop || d.prop_id == CssPropId::Unknown)
@@ -1601,13 +1623,20 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
 
     switch (d.prop_id) {
         case CssPropId::Color: {
-            bool ok = false;
-            NVGcolor c = parse_css_color(low, ok);
-            if (ok) cs.text.fgColor = c;
+            if (low == "inherit") {
+                cs.text.fgColor = parent_style.text.fgColor;
+            } else {
+                bool ok = false;
+                NVGcolor c = parse_css_color(low, ok);
+                if (ok) cs.text.fgColor = c;
+            }
             break;
         }
         case CssPropId::BackgroundColor:
-            if (low == "currentcolor") {
+            if (low == "inherit") {
+                cs.background_color = parent_style.background_color;
+                cs.bg_current_color = parent_style.bg_current_color;
+            } else if (low == "currentcolor") {
                 cs.bg_current_color = true;
                 cs.background_color = cs.text.fgColor;
             } else {
@@ -1617,15 +1646,49 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             }
             break;
         case CssPropId::BackgroundImage: {
-            std::string u = extract_css_url(val);
-            if (!u.empty()) cs.background_image_url = resolve_url(base_url, u);
+            if (low == "none") {
+                cs.background_image_url.clear();
+            } else {
+                std::string u = extract_css_url(val);
+                if (!u.empty()) cs.background_image_url = resolve_url(base_url, u);
+            }
             break;
         }
+        case CssPropId::BackgroundSize:
+            cs.bg_cover = (low == "cover" || low.find("100%") != std::string::npos ||
+                           low.find("100vw") != std::string::npos);
+            break;
+        case CssPropId::BackgroundPosition:
+            cs.bg_pos_top = (low.find("top") != std::string::npos);
+            cs.bg_pos_right = (low.find("right") != std::string::npos);
+            break;
         case CssPropId::MaskImage: {
             std::string u = extract_css_url(val);
             if (!u.empty()) cs.mask_image_url = resolve_url(base_url, u);
             break;
         }
+        case CssPropId::Fill:
+            if (low == "none" || low == "transparent") {
+                cs.has_svg_fill = true;
+                cs.svg_fill_own = true;
+                cs.svg_fill_current_color = false;
+                cs.svg_fill = nvgRGBA(0, 0, 0, 0);
+            } else if (low == "currentcolor") {
+                cs.has_svg_fill = true;
+                cs.svg_fill_own = true;
+                cs.svg_fill_current_color = true;
+                cs.svg_fill = cs.text.fgColor;
+            } else {
+                bool ok = false;
+                NVGcolor c = parse_css_color(low, ok);
+                if (ok) {
+                    cs.has_svg_fill = true;
+                    cs.svg_fill_own = true;
+                    cs.svg_fill_current_color = false;
+                    cs.svg_fill = c;
+                }
+            }
+            break;
         case CssPropId::Background: {
             std::string u = extract_css_url(val);
             if (!u.empty()) cs.background_image_url = resolve_url(base_url, u);
@@ -1755,12 +1818,30 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             }
             break;
         case CssPropId::BoxShadow:
-            if (low != "none" && cs.border_b <= 0.f &&
-                (low.rfind("0 1px ", 0) == 0 || low.rfind("0px 1px ", 0) == 0)) {
+            if (low == "none") {
+                cs.has_box_shadow = false;
+            } else if (low.find("inset") == std::string::npos) {
+                std::vector<float> nums;
+                NVGcolor col = nvgRGBA(0, 0, 0, 0);
+                bool has_col = false;
                 for (const auto &tok : split_ws_tokens(val)) {
                     bool ok = false;
                     NVGcolor c = parse_css_color(tok, ok);
-                    if (ok) { cs.border_b = 1.f; cs.border_color = c; break; }
+                    if (ok) { col = c; has_col = true; continue; }
+                    float px = 0.f, pct = 0.f;
+                    if (parse_css_length(tok, em_px, viewport_w, px, pct) && pct == 0.f)
+                        nums.push_back(px);
+                }
+                if (nums.size() >= 3 && nums[2] >= 2.f && has_col && col.a > 0.01f) {
+                    cs.has_box_shadow = true;
+                    cs.shadow_x = nums[0];
+                    cs.shadow_y = nums[1];
+                    cs.shadow_blur = nums[2];
+                    cs.shadow_color = col;
+                } else if (cs.border_b <= 0.f && has_col &&
+                           (low.rfind("0 1px ", 0) == 0 || low.rfind("0px 1px ", 0) == 0)) {
+                    cs.border_b = 1.f;
+                    cs.border_color = col;
                 }
             }
             break;
@@ -1791,6 +1872,10 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             break;
         }
         case CssPropId::FontSize: {
+            if (low == "inherit") {
+                cs.text.fontSize = parent_style.text.fontSize;
+                break;
+            }
             float px = 0, pct = 0;
             if (low == "small") px = 13.f;
             else if (low == "x-small" || low == "xx-small") px = 11.f;
@@ -1808,7 +1893,8 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             break;
         }
         case CssPropId::FontWeight:
-            if (low == "bold" || low == "bolder") cs.text.bold = true;
+            if (low == "inherit") cs.text.bold = parent_style.text.bold;
+            else if (low == "bold" || low == "bolder") cs.text.bold = true;
             else if (low == "normal" || low == "lighter") cs.text.bold = false;
             else {
                 int w = std::atoi(low.c_str());
@@ -1817,7 +1903,8 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             }
             break;
         case CssPropId::FontStyle:
-            cs.text.italic = (low == "italic" || low == "oblique");
+            if (low == "inherit") cs.text.italic = parent_style.text.italic;
+            else cs.text.italic = (low == "italic" || low == "oblique");
             break;
         case CssPropId::FontFamily:
             cs.text.monospace = (low.find("mono") != std::string::npos ||
@@ -1826,7 +1913,10 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
                                  low.find("menlo") != std::string::npos);
             break;
         case CssPropId::TextDecoration:
-            if (low.find("none") != std::string::npos) {
+            if (low == "inherit") {
+                cs.text.underline = parent_style.text.underline;
+                cs.text.strike = parent_style.text.strike;
+            } else if (low.find("none") != std::string::npos) {
                 cs.text.underline = false;
                 cs.text.strike = false;
             } else {
@@ -1835,23 +1925,32 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             }
             break;
         case CssPropId::TextTransform:
-            cs.text.allCaps = (low == "uppercase");
+            if (low == "inherit") cs.text.allCaps = parent_style.text.allCaps;
+            else cs.text.allCaps = (low == "uppercase");
             break;
         case CssPropId::TextAlign:
-            cs.has_text_align = true;
-            if (low == "center") cs.text_align = nanogui::TextAlignment::Center;
-            else if (low == "right" || low == "end") cs.text_align = nanogui::TextAlignment::Right;
-            else if (low == "justify") cs.text_align = nanogui::TextAlignment::Justify;
-            else cs.text_align = nanogui::TextAlignment::Left;
+            if (low == "inherit") {
+                cs.text_align = parent_style.text_align;
+                cs.has_text_align = parent_style.has_text_align;
+            } else {
+                cs.has_text_align = true;
+                if (low == "center") cs.text_align = nanogui::TextAlignment::Center;
+                else if (low == "right" || low == "end") cs.text_align = nanogui::TextAlignment::Right;
+                else if (low == "justify") cs.text_align = nanogui::TextAlignment::Justify;
+                else cs.text_align = nanogui::TextAlignment::Left;
+            }
             break;
         case CssPropId::WhiteSpace:
-            if (low == "pre") cs.text.whiteSpace = nanogui::WhiteSpace::Pre;
+            if (low == "inherit") cs.text.whiteSpace = parent_style.text.whiteSpace;
+            else if (low == "pre") cs.text.whiteSpace = nanogui::WhiteSpace::Pre;
             else if (low == "pre-wrap" || low == "pre-line") cs.text.whiteSpace = nanogui::WhiteSpace::PreWrap;
             else if (low == "nowrap") cs.text.whiteSpace = nanogui::WhiteSpace::Nowrap;
             else cs.text.whiteSpace = nanogui::WhiteSpace::Normal;
             break;
         case CssPropId::LineHeight:
-            if (low == "normal") {
+            if (low == "inherit") {
+                cs.text.lineHeight = parent_style.text.lineHeight;
+            } else if (low == "normal") {
                 cs.text.lineHeight = 0.0f;
             } else {
                 char *end = nullptr;
@@ -2047,9 +2146,13 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             break;
         }
         case CssPropId::BorderColor: {
-            bool ok = false;
-            NVGcolor c = parse_css_color(low, ok);
-            if (ok) cs.border_color = c;
+            if (low == "inherit") {
+                cs.border_color = parent_style.border_color;
+            } else {
+                bool ok = false;
+                NVGcolor c = parse_css_color(low, ok);
+                if (ok) cs.border_color = c;
+            }
             break;
         }
         case CssPropId::BorderRadius: {
@@ -2102,12 +2205,29 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
         case CssPropId::FlexGrow:
             cs.flex_grow = std::max(0.f, std::strtof(low.c_str(), nullptr));
             break;
+        case CssPropId::FlexBasis:
+            cs.flex_basis_zero = (low == "0" || low == "0px" || low == "0%");
+            break;
         case CssPropId::Flex: {
             auto toks = split_ws_tokens(low);
             if (!toks.empty()) {
-                if (toks[0] == "none" || toks[0] == "initial") cs.flex_grow = 0.f;
-                else if (toks[0] == "auto") cs.flex_grow = 1.f;
-                else cs.flex_grow = std::max(0.f, std::strtof(toks[0].c_str(), nullptr));
+                if (toks[0] == "none" || toks[0] == "initial") {
+                    cs.flex_grow = 0.f;
+                    cs.flex_basis_zero = false;
+                } else if (toks[0] == "auto") {
+                    cs.flex_grow = 1.f;
+                    cs.flex_basis_zero = false;
+                } else {
+                    cs.flex_grow = std::max(0.f, std::strtof(toks[0].c_str(), nullptr));
+                    if (toks.size() == 1 && cs.flex_grow > 0.f) {
+                        // CSS Flexbox: `flex: <positive-number>` sets flex-basis: 0%
+                        cs.flex_basis_zero = true;
+                    } else if (toks.size() >= 3) {
+                        cs.flex_basis_zero = (toks[2] == "0" || toks[2] == "0px" || toks[2] == "0%");
+                    } else {
+                        cs.flex_basis_zero = false;
+                    }
+                }
             }
             break;
         }
@@ -2144,6 +2264,9 @@ ComputedStyle compute_style(const DomNode *el, const ComputedStyle &parent_style
     cs.text_align = parent_style.text_align;
     cs.list_style_none = parent_style.list_style_none;
     cs.visibility_hidden = parent_style.visibility_hidden;
+    cs.has_svg_fill = parent_style.has_svg_fill;
+    cs.svg_fill_current_color = parent_style.svg_fill_current_color;
+    cs.svg_fill = parent_style.svg_fill;
     cs.vars = parent_style.vars;
     const uint64_t parent_bloom = parent_style.ancestor_bloom_valid ? parent_style.ancestor_class_bloom : ~0ULL;
     cs.ancestor_bloom_valid = parent_style.ancestor_bloom_valid;
@@ -2326,29 +2449,31 @@ ComputedStyle compute_style(const DomNode *el, const ComputedStyle &parent_style
     for (const CssRule *r : matched)
         for (const auto &d : r->decls)
             if (!d.important && !d.is_custom_prop)
-                apply_decl(d, cs, parent_css_px, viewport_w, base_url, r->origin > 0);
+                apply_decl(d, cs, parent_style, parent_css_px, viewport_w, base_url, r->origin > 0);
 
     // Pass 3: normal inline style
     for (const auto &d : inline_decls)
         if (!d.important && !d.is_custom_prop)
-            apply_decl(d, cs, parent_css_px, viewport_w, base_url, true);
+            apply_decl(d, cs, parent_style, parent_css_px, viewport_w, base_url, true);
 
     // Pass 4: !important stylesheet rules
     for (const CssRule *r : matched) {
         if (!r->has_important) continue;
         for (const auto &d : r->decls)
             if (d.important && !d.is_custom_prop)
-                apply_decl(d, cs, parent_css_px, viewport_w, base_url, r->origin > 0);
+                apply_decl(d, cs, parent_style, parent_css_px, viewport_w, base_url, r->origin > 0);
     }
 
     // Pass 5: !important inline style
     for (const auto &d : inline_decls)
         if (d.important && !d.is_custom_prop)
-            apply_decl(d, cs, parent_css_px, viewport_w, base_url, true);
+            apply_decl(d, cs, parent_style, parent_css_px, viewport_w, base_url, true);
 
-    // Resolve background-color: currentColor after final color is known
+    // Resolve background-color / fill: currentColor after final color is known
     if (cs.bg_current_color)
         cs.background_color = cs.text.fgColor;
+    if (cs.svg_fill_current_color)
+        cs.svg_fill = cs.text.fgColor;
 
     // CSS 2.1 §9.7: floated inline elements compute to block-level boxes
     if (cs.float_side != FloatSide::None && cs.display == Display::Inline)

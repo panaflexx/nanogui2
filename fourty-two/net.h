@@ -70,6 +70,12 @@ public:
     /* Built-in about:* page HTML generator. */
     static bool builtin_page(const std::string &url, NetResponse &resp);
 
+    /* Non-HttpOnly cookies matching `url` formatted as "k1=v1; k2=v2" for document.cookie. */
+    std::string get_document_cookies(const std::string &url);
+
+    /* Parse a document.cookie assignment ("name=value; Path=/; ...") into the shared jar. */
+    void set_document_cookie(const std::string &url, const std::string &raw_cookie);
+
 private:
     struct Job {
         NetRequest req;

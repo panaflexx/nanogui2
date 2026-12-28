@@ -37,6 +37,9 @@ public:
     std::string text;  // Text / Comment data
     std::vector<std::pair<std::string, std::string>> attrs; // lowercase key -> value
 
+    // CSSOM rules inserted via HTMLStyleElement.sheet.insertRule()
+    std::vector<std::string> cssom_rules;
+
     // Live form-control state (synced between UI widgets and JS)
     std::string form_value;
     bool        form_value_dirty = false;
@@ -86,6 +89,11 @@ public:
     // Inline style helpers (JS element.style.<prop>)
     std::string get_inline_style(const std::string &css_prop) const;
     void set_inline_style(const std::string &css_prop, const std::string &val);
+
+    // CSSOM stylesheet rule helpers (JS HTMLStyleElement.sheet.insertRule/deleteRule)
+    size_t cssom_insert_rule(const std::string &rule, size_t index);
+    bool   cssom_delete_rule(size_t index);
+    void   cssom_replace_rules(std::vector<std::string> rules);
 
     // Live form value / checked helpers
     std::string current_value() const;

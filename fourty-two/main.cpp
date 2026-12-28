@@ -837,6 +837,48 @@ int run_headless_self_test() {
               "Custom elements construction, shadow root, and lifecycle");
     }
 
+    // 21. URL query percent-encoding, quoted CSS url() with inner parens, SVG fill, and box-shadow
+    {
+        check(ft::resolve_url("https://digmed.org/signup/",
+                              "/api/PageView?sessionId=abc&pageName=Signup Page") ==
+                  "https://digmed.org/api/PageView?sessionId=abc&pageName=Signup%20Page",
+              "resolve_url percent-encodes spaces in query string");
+        ft::DomDocument sdoc;
+        sdoc.url = "https://digmed.org/signup/";
+        sdoc.parse_html(
+            "<!doctype html><html><head><style>"
+            ".hero{background-size:100vw;background-position:top;}"
+            ".card{box-shadow:1px 5px 20px 0px rgba(7, 43, 97, 0.15);flex:1;}"
+            ".icon-wrap{color:#0075c9;} .icon-wrap svg{fill:currentColor;}"
+            "</style></head><body>"
+            "<div id='h' class='hero' style=\"background-image:url(&quot;data:image/svg+xml,%3Csvg%3E%3Cg%20clip-path%3D%22url(%23clip0)%22%3E%3C/g%3E%3C/svg%3E&quot;)\"></div>"
+            "<div id='c' class='card'></div>"
+            "<div class='icon-wrap'><svg id='ic' style='fill:#f8d680'></svg><svg id='ic2'></svg></div>"
+            "</body></html>");
+        ft::Stylesheet ssheet;
+        ft::add_user_agent_styles(ssheet, false);
+        ft::parse_stylesheet(sdoc.collect_inline_styles(), ssheet, 1280.f, false, 1);
+        ft::ComputedStyle rcs;
+        rcs.text.fontSize = ft::kBaseFontPx;
+        ft::ComputedStyle bcs = ft::compute_style(sdoc.body(), rcs, ssheet, 1280.f, false, sdoc.url);
+        ft::ComputedStyle hcs = ft::compute_style(sdoc.get_element_by_id("h"), bcs, ssheet, 1280.f, false, sdoc.url);
+        ft::ComputedStyle ccs = ft::compute_style(sdoc.get_element_by_id("c"), bcs, ssheet, 1280.f, false, sdoc.url);
+        ft::DomNode *iw = sdoc.query_selector(".icon-wrap");
+        ft::ComputedStyle iwcs = ft::compute_style(iw, bcs, ssheet, 1280.f, false, sdoc.url);
+        ft::ComputedStyle iccs = ft::compute_style(sdoc.get_element_by_id("ic"), iwcs, ssheet, 1280.f, false, sdoc.url);
+        ft::ComputedStyle ic2cs = ft::compute_style(sdoc.get_element_by_id("ic2"), iwcs, ssheet, 1280.f, false, sdoc.url);
+        check(hcs.background_image_url.find("%3C/svg%3E") != std::string::npos &&
+              hcs.bg_cover && hcs.bg_pos_top,
+              "Quoted CSS url() preserves inner parens and background-size/position");
+        check(ccs.has_box_shadow && std::fabs(ccs.shadow_y - 5.f) < 0.5f &&
+              std::fabs(ccs.shadow_blur - 20.f) < 0.5f && ccs.shadow_color.a > 0.1f &&
+              ccs.flex_grow == 1.f && ccs.flex_basis_zero,
+              "CSS box-shadow and flex:1 (zero basis) parse cleanly");
+        check(iccs.has_svg_fill && iccs.svg_fill.r > 0.9f && iccs.svg_fill.g > 0.8f &&
+              ic2cs.has_svg_fill && ic2cs.svg_fill.b > 0.7f && ic2cs.svg_fill.r < 0.1f,
+              "CSS fill and fill:currentColor resolve for SVG elements");
+    }
+
     printf("\nHeadless self-test complete: %d failure(s).\n", fails);
     return fails == 0 ? 0 : 1;
 }

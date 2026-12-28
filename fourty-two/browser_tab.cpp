@@ -303,6 +303,12 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
     jcb.viewport_width = [this]() { return m_scroll && m_scroll->width() > 0 ? m_scroll->width() : 1100; };
     jcb.viewport_height = [this]() { return m_scroll && m_scroll->height() > 0 ? m_scroll->height() : 760; };
     jcb.is_dark_mode = [this]() { return m_dark; };
+    jcb.on_get_cookies = [this](const std::string &url) {
+        return m_net ? m_net->get_document_cookies(url) : std::string{};
+    };
+    jcb.on_set_cookie = [this](const std::string &url, const std::string &raw) {
+        if (m_net) m_net->set_document_cookie(url, raw);
+    };
     jcb.on_file_dialog = [this](bool multiple, const std::string &accept) -> std::vector<std::string> {
         std::vector<std::pair<std::string, std::string>> filters;
         if (!accept.empty() && accept.find("*/*") == std::string::npos) {
@@ -417,6 +423,7 @@ void BrowserTab::load_html_string(const std::string &html, const std::string &ba
     m_ran_script_uids.clear();
     m_module_cache.clear();
     m_external_css.clear();
+    m_fetched_css_urls.clear();
     m_lifecycle_fired = false;
 
     NetResponse resp;
@@ -480,6 +487,7 @@ void BrowserTab::start_request(NetRequest req, bool push_history) {
     m_ran_script_uids.clear();
     m_module_cache.clear();
     m_external_css.clear();
+    m_fetched_css_urls.clear();
     m_lifecycle_fired = false;
     if (on_state_changed) on_state_changed();
 
@@ -611,6 +619,8 @@ void BrowserTab::rebuild_stylesheet_and_render(bool reset_scroll) {
     m_last_render_w = (int)vw;
     if (m_scroll && m_scroll->height() > 64) m_last_render_h = m_scroll->height();
     bool need_sheet = !m_sheet_valid || m_sheet_dark != m_dark || std::abs((int)vw - m_sheet_vw) > 12;
+    if (m_doc.styles_dirty())
+        load_external_stylesheets(m_gen);
     if (!need_sheet && m_doc.styles_dirty()) {
         std::string cur_inline = m_doc.collect_inline_styles();
         m_doc.clear_styles_dirty();
@@ -729,25 +739,29 @@ Widget *BrowserTab::create_iframe(Widget *parent, const IframeSpec &spec) {
 }
 
 void BrowserTab::load_external_stylesheets(uint64_t gen) {
+    if (!m_net) return;
     auto urls = m_doc.collect_stylesheet_urls();
     if (urls.empty()) return;
-    // Cap external stylesheets to avoid runaway fetches
-    if (urls.size() > 16) urls.resize(16);
-    m_external_css.assign(urls.size(), "");
-    m_pending_css = (int)urls.size();
 
     auto alive = m_alive;
-    for (size_t idx = 0; idx < urls.size(); ++idx) {
+    for (const std::string &u : urls) {
+        // Cap external stylesheets to avoid runaway fetches
+        if (m_external_css.size() >= 48) break;
+        if (!m_fetched_css_urls.insert(u).second) continue;
+        size_t idx = m_external_css.size();
+        m_external_css.emplace_back();
+        ++m_pending_css;
+
         NetRequest req;
-        req.url = urls[idx];
+        req.url = u;
         req.referer = m_url;
         req.timeout_sec = 10;
         req.max_bytes = 4u * 1024u * 1024u;
-        std::string ucopy = urls[idx];
+        std::string ucopy = u;
         m_net->fetch_async(std::move(req), [this, alive, gen, idx, ucopy](NetResponse r) mutable {
             nanogui::async([this, alive, gen, idx, ucopy, r = std::move(r)]() mutable {
                 if (!alive || !alive->load() || gen != m_gen) return;
-                --m_pending_css;
+                if (m_pending_css > 0) --m_pending_css;
                 add_net_log("CSS", ucopy, r);
                 if (r.ok && r.status >= 200 && r.status < 300 && idx < m_external_css.size()) {
                     m_external_css[idx] = std::move(r.body);
@@ -855,7 +869,11 @@ void BrowserTab::run_dynamic_scripts(uint64_t gen) {
         if (!s.node || m_ran_script_uids.count(s.node->uid)) continue;
         m_ran_script_uids.insert(s.node->uid);
         if (s.src.empty()) {
-            if (!s.code.empty()) m_js->eval(s.code, "<dynamic-script>", s.is_module);
+            if (!s.code.empty()) {
+                m_js->set_current_script(s.node);
+                m_js->eval(s.code, "<dynamic-script>", s.is_module);
+                m_js->set_current_script(nullptr);
+            }
         } else {
             ++m_pending_js;
             NetRequest req;
@@ -865,18 +883,31 @@ void BrowserTab::run_dynamic_scripts(uint64_t gen) {
             req.max_bytes = 4u * 1024u * 1024u;
             std::string ucopy = req.url;
             bool is_mod = s.is_module;
-            m_net->fetch_async(std::move(req), [this, alive, gen, ucopy, is_mod](NetResponse r) mutable {
-                nanogui::async([this, alive, gen, ucopy, is_mod, r = std::move(r)]() mutable {
+            uint64_t node_uid = s.node->uid;
+            m_net->fetch_async(std::move(req), [this, alive, gen, ucopy, is_mod, node_uid](NetResponse r) mutable {
+                nanogui::async([this, alive, gen, ucopy, is_mod, node_uid, r = std::move(r)]() mutable {
                     if (!alive || !alive->load() || gen != m_gen) return;
                     --m_pending_js;
                     add_net_log("JS", ucopy, r);
+                    DomNode *script_node = m_doc.find_node(node_uid);
                     if (r.ok && r.status >= 200 && r.status < 300 && !r.body.empty() && m_js) {
+                        m_js->set_current_script(script_node);
                         m_js->eval(r.body, ucopy, is_mod);
+                        m_js->set_current_script(nullptr);
+                        if (script_node) m_js->dispatch_event(script_node, "load");
                         if (m_doc.dirty() || m_render_dirty) {
                             run_dynamic_scripts(gen);
                             rebuild_stylesheet_and_render(false);
                             if (on_state_changed) on_state_changed();
                         }
+                        schedule_timer_wakeup();
+                    } else if (m_js && script_node) {
+                        m_js->dispatch_event(script_node, "error");
+                        if (m_doc.dirty() || m_render_dirty) {
+                            rebuild_stylesheet_and_render(false);
+                            if (on_state_changed) on_state_changed();
+                        }
+                        schedule_timer_wakeup();
                     }
                 });
                 glfwPostEmptyEvent();
@@ -1043,6 +1074,12 @@ void BrowserTab::add_console(ConsoleLevel lvl, const std::string &msg) {
 
 void BrowserTab::add_net_log(const std::string &kind, const std::string &url, const NetResponse &r) {
     size_t sz = r.received_bytes > 0 ? r.received_bytes : r.body.size();
+    static const bool kDbgNet = (std::getenv("FT_DEBUG_NET") != nullptr);
+    if (kDbgNet) {
+        fprintf(stderr, "[net] %-5s %3d (%zu B, %.0fms) %s%s\n",
+                kind.c_str(), r.status, sz, r.elapsed_ms, url.c_str(),
+                r.ok ? "" : (" ERR=" + r.error).c_str());
+    }
     m_net_log.push_back(NetLogEntry{ kind, url, r.status, sz, r.elapsed_ms, r.ok });
     if (m_net_log.size() > 200)
         m_net_log.erase(m_net_log.begin());

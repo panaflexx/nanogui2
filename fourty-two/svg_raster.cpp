@@ -187,8 +187,8 @@ void draw_shape(NVGcontext *ctx, const pagemade::VectorShape &sh) {
     nvgSave(ctx);
     // Preserve exact premultiplied alpha when rendering onto a transparent FBO
     nvgGlobalCompositeBlendFuncSeparate(ctx,
-        NVG_SRC_ALPHA, NVG_ONE_MINUS_SRC_ALPHA,
-        NVG_ONE,       NVG_ONE_MINUS_SRC_ALPHA);
+        NVG_ONE, NVG_ONE_MINUS_SRC_ALPHA,
+        NVG_ONE, NVG_ONE_MINUS_SRC_ALPHA);
 
     if (!sh.fill.none()) {
         emit_path(ctx, sh.path, sh.windings.get());
@@ -215,8 +215,8 @@ void draw_text_node(NVGcontext *ctx, const pagemade::VectorText &vt) {
     if (vt.runs.empty()) return;
     nvgSave(ctx);
     nvgGlobalCompositeBlendFuncSeparate(ctx,
-        NVG_SRC_ALPHA, NVG_ONE_MINUS_SRC_ALPHA,
-        NVG_ONE,       NVG_ONE_MINUS_SRC_ALPHA);
+        NVG_ONE, NVG_ONE_MINUS_SRC_ALPHA,
+        NVG_ONE, NVG_ONE_MINUS_SRC_ALPHA);
     nvgTransform(ctx, vt.xf.a, vt.xf.b, vt.xf.c, vt.xf.d, vt.xf.e, vt.xf.f);
     float cx = 0.f, cy = 0.f;
     for (const auto &run : vt.runs) {

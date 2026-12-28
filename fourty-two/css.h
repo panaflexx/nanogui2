@@ -78,6 +78,22 @@ struct ComputedStyle {
     bool      bg_current_color = false;
     std::string background_image_url;
     std::string mask_image_url;
+    bool      bg_cover = false;
+    bool      bg_pos_top = false;
+    bool      bg_pos_right = false;
+
+    // Inherited SVG paint
+    bool      has_svg_fill = false;
+    bool      svg_fill_own = false;
+    bool      svg_fill_current_color = false;
+    NVGcolor  svg_fill = NVGcolor{{{0, 0, 0, 0}}};
+
+    // Card / surface box-shadow
+    bool      has_box_shadow = false;
+    float     shadow_x = 0.0f;
+    float     shadow_y = 0.0f;
+    float     shadow_blur = 0.0f;
+    NVGcolor  shadow_color = NVGcolor{{{0, 0, 0, 0}}};
 
     float width_px = 0.0f;
     float width_pct = 0.0f;
@@ -109,6 +125,7 @@ struct ComputedStyle {
     FlexAlign   align_items = FlexAlign::Stretch;
     float       gap = 0.0f;
     float       flex_grow = 0.0f;
+    bool        flex_basis_zero = false;
     int         flex_order = 0;
     bool        flex_wrap = false;
 
@@ -138,7 +155,7 @@ struct ComputedStyle {
 
 enum class CssPropId : uint8_t {
     Unknown = 0,
-    Color, BackgroundColor, BackgroundImage, MaskImage, Background,
+    Color, BackgroundColor, BackgroundImage, BackgroundSize, BackgroundPosition, MaskImage, Background, Fill,
     Position, ZIndex, Left, Top, Right, Bottom, Cursor, PointerEvents, Float, Clear,
     Clip, ClipPath, Transform, BoxShadow, Display, Visibility, Opacity,
     FontSize, FontWeight, FontStyle, FontFamily, TextDecoration, TextTransform,
@@ -155,7 +172,7 @@ enum class CssPropId : uint8_t {
     BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth,
     BorderWidth, BorderColor, BorderRadius, BoxSizing, Overflow,
     FlexDirection, FlexFlow, JustifyContent, AlignItems, Gap,
-    FlexGrow, Flex, FlexWrap, Order, ListStyle
+    FlexGrow, FlexBasis, Flex, FlexWrap, Order, ListStyle
 };
 
 struct CssDecl {
@@ -225,6 +242,7 @@ struct Stylesheet {
     mutable std::unordered_set<std::string> mask_classes;
     mutable bool has_float_rules = false;
     mutable bool has_contents_or_order_rules = false;
+    mutable bool has_fill_rules = false;
     mutable bool indexed = false;
 
     void build_index() const;

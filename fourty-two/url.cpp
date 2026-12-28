@@ -60,6 +60,34 @@ static std::string normalize_dot_segments(const std::string &path) {
     return out.empty() ? "/" : out;
 }
 
+static bool is_special_scheme(const std::string &scheme) {
+    return scheme == "http" || scheme == "https" ||
+           scheme == "ws" || scheme == "wss" || scheme == "ftp";
+}
+
+static std::string percent_encode_url_part(const std::string &s, bool is_query, bool is_fragment) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        bool esc = (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>');
+        if (!is_query && !is_fragment)
+            esc = esc || c == '#' || c == '?' || c == '`' || c == '{' || c == '}';
+        else if (is_query)
+            esc = esc || c == '#' || c == '\\';
+        else
+            esc = esc || c == '`';
+        if (esc) {
+            out += '%';
+            out += hex[(c >> 4) & 0xF];
+            out += hex[c & 0xF];
+        } else {
+            out += (char)c;
+        }
+    }
+    return out;
+}
+
 int Url::effective_port() const {
     if (port > 0) return port;
     if (scheme == "https") return 443;
@@ -213,6 +241,11 @@ bool parse_url(const std::string &raw0, Url &out) {
     if (out.host.empty()) return false;
 
     out.path = normalize_dot_segments(path);
+    if (special) {
+        out.path = percent_encode_url_part(out.path, false, false);
+        out.query = percent_encode_url_part(out.query, true, false);
+        out.fragment = percent_encode_url_part(out.fragment, false, true);
+    }
     return true;
 }
 
@@ -223,7 +256,7 @@ std::string resolve_url(const std::string &base_raw, const std::string &ref_raw)
     // Already absolute?
     Url test;
     if (parse_url(ref, test))
-        return ref;
+        return is_special_scheme(test.scheme) ? test.href() : ref;
 
     Url base;
     if (!parse_url(base_raw, base))
@@ -231,7 +264,9 @@ std::string resolve_url(const std::string &base_raw, const std::string &ref_raw)
 
     // Fragment-only
     if (ref[0] == '#') {
-        base.fragment = ref.substr(1);
+        base.fragment = is_special_scheme(base.scheme)
+            ? percent_encode_url_part(ref.substr(1), false, true)
+            : ref.substr(1);
         return base.href();
     }
 
@@ -239,7 +274,9 @@ std::string resolve_url(const std::string &base_raw, const std::string &ref_raw)
     if (ref.rfind("//", 0) == 0) {
         std::string scheme = (base.scheme == "http" || base.scheme == "https")
                                  ? base.scheme : "https";
-        return scheme + ":" + ref;
+        std::string combined = scheme + ":" + ref;
+        Url pr;
+        return parse_url(combined, pr) ? pr.href() : combined;
     }
 
     // Query-only
@@ -251,6 +288,10 @@ std::string resolve_url(const std::string &base_raw, const std::string &ref_raw)
         } else {
             base.query = ref.substr(1);
             base.fragment.clear();
+        }
+        if (is_special_scheme(base.scheme)) {
+            base.query = percent_encode_url_part(base.query, true, false);
+            base.fragment = percent_encode_url_part(base.fragment, false, true);
         }
         return base.href();
     }
@@ -277,6 +318,11 @@ std::string resolve_url(const std::string &base_raw, const std::string &ref_raw)
     }
     base.query = rquery;
     base.fragment = rfrag;
+    if (is_special_scheme(base.scheme)) {
+        base.path = percent_encode_url_part(base.path, false, false);
+        base.query = percent_encode_url_part(base.query, true, false);
+        base.fragment = percent_encode_url_part(base.fragment, false, true);
+    }
     return base.href();
 }
 

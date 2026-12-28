@@ -576,7 +576,11 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     wctx.on_chunk = req.on_chunk;
     char errbuf[CURL_ERROR_SIZE] = {0};
 
-    curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
+    std::string req_url = req.url;
+    Url parsed_url;
+    if (parse_url(req_url, parsed_url))
+        req_url = parsed_url.href();
+    curl_easy_setopt(curl, CURLOPT_URL, req_url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -666,6 +670,164 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     }
     resp.ok = true;
     return resp;
+}
+
+std::string NetClient::get_document_cookies(const std::string &url) {
+    if (!m_share) return {};
+    Url u;
+    if (!parse_url(url, u) || u.host.empty()) return {};
+    std::string host = u.host;
+    for (char &c : host) c = (char)std::tolower((unsigned char)c);
+    bool is_https = (u.scheme == "https");
+    std::string upath = u.path.empty() ? "/" : u.path;
+    int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    CURL *curl = curl_easy_init();
+    if (!curl) return {};
+    curl_easy_setopt(curl, CURLOPT_SHARE, static_cast<CURLSH *>(m_share));
+    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+    struct curl_slist *list = nullptr;
+    curl_easy_getinfo(curl, CURLINFO_COOKIELIST, &list);
+
+    std::string out;
+    for (struct curl_slist *it = list; it; it = it->next) {
+        if (!it->data) continue;
+        std::string line(it->data);
+        // Netscape format: domain\tflag\tpath\tsecure\texpires\tname\tvalue
+        if (line.rfind("#HttpOnly_", 0) == 0 || (!line.empty() && line[0] == '#'))
+            continue;
+        std::vector<std::string> fields;
+        size_t pos = 0;
+        for (int k = 0; k < 6; ++k) {
+            size_t tab = line.find('\t', pos);
+            if (tab == std::string::npos) break;
+            fields.push_back(line.substr(pos, tab - pos));
+            pos = tab + 1;
+        }
+        fields.push_back(line.substr(pos));
+        if (fields.size() < 7) continue;
+
+        std::string dom = fields[0];
+        for (char &c : dom) c = (char)std::tolower((unsigned char)c);
+        bool include_sub = (fields[1] == "TRUE");
+        const std::string &cpath = fields[2];
+        bool csec = (fields[3] == "TRUE");
+        int64_t exp = std::strtoll(fields[4].c_str(), nullptr, 10);
+        const std::string &cname = fields[5];
+        const std::string &cval  = fields[6];
+
+        if (cname.empty()) continue;
+        if (csec && !is_https) continue;
+        if (exp > 0 && exp < now_s) continue;
+
+        // Domain match
+        bool dom_ok = false;
+        std::string bare = (!dom.empty() && dom[0] == '.') ? dom.substr(1) : dom;
+        if (host == bare) {
+            dom_ok = true;
+        } else if ((include_sub || (!dom.empty() && dom[0] == '.')) &&
+                   host.size() > bare.size() &&
+                   host.compare(host.size() - bare.size(), bare.size(), bare) == 0 &&
+                   host[host.size() - bare.size() - 1] == '.') {
+            dom_ok = true;
+        }
+        if (!dom_ok) continue;
+
+        // Path match
+        if (!cpath.empty() && cpath != "/") {
+            if (upath.rfind(cpath, 0) != 0) continue;
+            if (upath.size() > cpath.size() && cpath.back() != '/' && upath[cpath.size()] != '/')
+                continue;
+        }
+
+        if (!out.empty()) out += "; ";
+        out += cname;
+        out += '=';
+        out += cval;
+    }
+    if (list) curl_slist_free_all(list);
+    curl_easy_cleanup(curl);
+    return out;
+}
+
+void NetClient::set_document_cookie(const std::string &url, const std::string &raw_cookie) {
+    if (!m_share || raw_cookie.empty()) return;
+    Url u;
+    if (!parse_url(url, u) || u.host.empty()) return;
+    std::string host = u.host;
+    for (char &c : host) c = (char)std::tolower((unsigned char)c);
+
+    auto trim_s = [](const std::string &s) {
+        size_t a = 0; while (a < s.size() && std::isspace((unsigned char)s[a])) ++a;
+        size_t b = s.size(); while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+        return s.substr(a, b - a);
+    };
+
+    // Split on ';'
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= raw_cookie.size()) {
+        size_t sc = raw_cookie.find(';', pos);
+        std::string seg = (sc == std::string::npos) ? raw_cookie.substr(pos) : raw_cookie.substr(pos, sc - pos);
+        seg = trim_s(seg);
+        if (!seg.empty()) parts.push_back(std::move(seg));
+        if (sc == std::string::npos) break;
+        pos = sc + 1;
+    }
+    if (parts.empty()) return;
+    size_t eq = parts[0].find('=');
+    if (eq == std::string::npos) return;
+    std::string cname = trim_s(parts[0].substr(0, eq));
+    std::string cval  = trim_s(parts[0].substr(eq + 1));
+    if (cname.empty()) return;
+
+    std::string dom = host;
+    bool include_sub = false;
+    std::string cpath = "/";
+    bool csec = false;
+    int64_t exp = 0;
+    int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    for (size_t i = 1; i < parts.size(); ++i) {
+        size_t e = parts[i].find('=');
+        std::string k = trim_s(e == std::string::npos ? parts[i] : parts[i].substr(0, e));
+        std::string v = (e == std::string::npos) ? "" : trim_s(parts[i].substr(e + 1));
+        for (char &c : k) c = (char)std::tolower((unsigned char)c);
+        if (k == "domain" && !v.empty()) {
+            for (char &c : v) c = (char)std::tolower((unsigned char)c);
+            std::string bare = (v[0] == '.') ? v.substr(1) : v;
+            // Only accept matching host or parent domain
+            if (host == bare || (host.size() > bare.size() &&
+                host.compare(host.size() - bare.size(), bare.size(), bare) == 0 &&
+                host[host.size() - bare.size() - 1] == '.')) {
+                dom = "." + bare;
+                include_sub = true;
+            }
+        } else if (k == "path" && !v.empty()) {
+            cpath = v;
+        } else if (k == "secure") {
+            csec = true;
+        } else if (k == "max-age" && !v.empty()) {
+            int64_t ma = std::strtoll(v.c_str(), nullptr, 10);
+            exp = (ma <= 0) ? 1 : (now_s + ma);
+        } else if (k == "expires" && !v.empty() && exp == 0) {
+            time_t t = curl_getdate(v.c_str(), nullptr);
+            if (t >= 0) exp = (t <= now_s) ? 1 : (int64_t)t;
+        }
+    }
+
+    std::string line = dom + "\t" + (include_sub ? "TRUE" : "FALSE") + "\t" +
+                       cpath + "\t" + (csec ? "TRUE" : "FALSE") + "\t" +
+                       std::to_string(exp) + "\t" + cname + "\t" + cval;
+
+    CURL *curl = curl_easy_init();
+    if (!curl) return;
+    curl_easy_setopt(curl, CURLOPT_SHARE, static_cast<CURLSH *>(m_share));
+    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+    curl_easy_setopt(curl, CURLOPT_COOKIELIST, line.c_str());
+    curl_easy_cleanup(curl);
 }
 
 } // namespace ft
