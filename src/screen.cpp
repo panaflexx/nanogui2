@@ -1014,6 +1014,11 @@ void Screen::draw_setup() {
 #endif
 
 #if !defined(EMSCRIPTEN)
+#if defined(NANOGUI_WAYLAND)
+    /* Must stay ahead of any GL in this frame. On Wayland the query applies
+       a deferred wl_egl_window_resize, so the back buffer drawn below is the
+       size whose commit carries ack_configure. X11 does not take that path. */
+#endif
     glfwGetFramebufferSize(m_glfw_window, &m_fbsize[0], &m_fbsize[1]);
     glfwGetWindowSize(m_glfw_window, &m_size[0], &m_size[1]);
 #else

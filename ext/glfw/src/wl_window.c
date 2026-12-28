@@ -328,10 +328,11 @@ static void resizeFramebuffer(_GLFWwindow* window)
 
     if (window->wl.egl.window)
     {
-        /* Defer to just before the next eglSwapBuffers (swapBuffersEGL):
-         * wl_egl_window_resize only takes effect on the next swap anyway,
-         * and calling it per configure event causes severe resize lag on
-         * mutter (GLFW issue #2493). */
+        /* One resize per drawn frame, applied from glfwGetFramebufferSize
+         * before any GL. Resizing here, once per configure, reallocates on
+         * mutter and hitches (GLFW issue #2493). Resizing inside
+         * eglSwapBuffers is after the draw, so that commit still carries
+         * the previous buffer size. */
         window->wl.egl.needsFramebufferResize = GLFW_TRUE;
     }
 
@@ -732,6 +733,13 @@ void libdecorFrameHandleConfigure(struct libdecor_frame* frame,
         }
     }
 
+    /* Ack now, but do not commit the surface until the redraw swap.
+     * libdecor_frame_commit can invoke the commit callback synchronously,
+     * which would attach the still-current buffer at the new geometry. */
+    if (window->wl.egl.window &&
+        (width != window->wl.width || height != window->wl.height))
+        window->wl.deferContentCommit = GLFW_TRUE;
+
     struct libdecor_state* frameState = libdecor_state_new(width, height);
     libdecor_frame_commit(frame, frameState, config);
     libdecor_state_free(frameState);
@@ -770,7 +778,7 @@ void libdecorFrameHandleConfigure(struct libdecor_frame* frame,
 
     if (damaged)
         _glfwInputWindowDamage(window);
-    else
+    else if (!window->wl.deferContentCommit)
         wl_surface_commit(window->wl.surface);
 }
 
@@ -783,6 +791,8 @@ void libdecorFrameHandleClose(struct libdecor_frame* frame, void* userData)
 void libdecorFrameHandleCommit(struct libdecor_frame* frame, void* userData)
 {
     _GLFWwindow* window = userData;
+    if (window->wl.deferContentCommit)
+        return;
     wl_surface_commit(window->wl.surface);
 }
 
@@ -2395,8 +2405,25 @@ void _glfwSetWindowAspectRatioWayland(_GLFWwindow* window, int numer, int denom)
     }
 }
 
+void _glfwApplyPendingFramebufferResizeWayland(_GLFWwindow* window)
+{
+    if (!window->wl.egl.needsFramebufferResize || !window->wl.egl.window)
+        return;
+
+    window->wl.egl.needsFramebufferResize = GLFW_FALSE;
+    wl_egl_window_resize(window->wl.egl.window,
+                         window->wl.fbWidth,
+                         window->wl.fbHeight,
+                         0, 0);
+}
+
 void _glfwGetFramebufferSizeWayland(_GLFWwindow* window, int* width, int* height)
 {
+    /* Mesa invalidates the drawable from wl_egl_window_resize, so the next
+     * GL draw allocates the new size. Callers (nanogui draw_setup) query
+     * the framebuffer before they draw and before they swap. */
+    _glfwApplyPendingFramebufferResizeWayland(window);
+
     if (width)
         *width = window->wl.fbWidth;
     if (height)

@@ -367,12 +367,18 @@ typedef struct _GLFWwindowWayland
     struct {
         struct wl_egl_window*   window;
         /* Set when the framebuffer size changed but the wl_egl_window has
-         * not been resized yet.  The resize is deferred to just before the
-         * next eglSwapBuffers (once per frame) instead of happening once
-         * per configure event — the immediate path makes interactive
-         * resizing on mutter extremely choppy (GLFW issue #2493). */
+         * not been resized yet.  Applied once, from glfwGetFramebufferSize,
+         * before the application draws — not once per configure (that
+         * reallocates a buffer per event and makes mutter resize choppy,
+         * GLFW issue #2493) and not inside eglSwapBuffers (the draw has
+         * already filled the previous size by then). */
         GLFWbool                needsFramebufferResize;
     } egl;
+
+    /* libdecor's commit callback would wl_surface_commit the buffer that
+     * is still attached. Hold that until the swap of the resized frame so
+     * ack_configure and the new-sized buffer land on one commit. */
+    GLFWbool                    deferContentCommit;
 
     struct {
         int                     width, height;
@@ -638,6 +644,7 @@ void _glfwSetWindowSizeWayland(_GLFWwindow* window, int width, int height);
 void _glfwSetWindowSizeLimitsWayland(_GLFWwindow* window, int minwidth, int minheight, int maxwidth, int maxheight);
 void _glfwSetWindowAspectRatioWayland(_GLFWwindow* window, int numer, int denom);
 void _glfwGetFramebufferSizeWayland(_GLFWwindow* window, int* width, int* height);
+void _glfwApplyPendingFramebufferResizeWayland(_GLFWwindow* window);
 void _glfwGetWindowFrameSizeWayland(_GLFWwindow* window, int* left, int* top, int* right, int* bottom);
 void _glfwGetWindowContentScaleWayland(_GLFWwindow* window, float* xscale, float* yscale);
 void _glfwIconifyWindowWayland(_GLFWwindow* window);
