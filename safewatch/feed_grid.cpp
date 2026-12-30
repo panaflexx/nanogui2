@@ -142,7 +142,7 @@ void FeedGridWidget::shutdown_streams() {
 void FeedGridWidget::sync_audio() {
     uint64_t active_owner = 0;
     for (const RoomInfo *r : m_rooms) {
-        if (!r || r->audio_muted)
+        if (!r || r->audio_muted || r->talkback_active)
             continue;
         if (r->status == RoomStatus::Offline || r->status == RoomStatus::Paused)
             continue;

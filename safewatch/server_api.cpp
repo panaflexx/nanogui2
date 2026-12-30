@@ -152,6 +152,10 @@ Dict ServerApi::active_admissions() {
     return request("GET", "/api/v1/admissions?Active=true&limit=500", nullptr, true);
 }
 
+Dict ServerApi::speaker_config(int id) {
+    return request("GET", "/api/v1/speakers/" + std::to_string(id) + "/config", nullptr, true);
+}
+
 Dict ServerApi::update_patient(const std::string &id, const Dict &changes) {
     return request("PATCH", "/api/v1/patients/" + escape_path(id), &changes, true);
 }

@@ -10,6 +10,7 @@
 #include "feed_grid.h"
 #include "room.h"
 #include "server_api.h"
+#include "sip_client.h"
 #include "video_stream.h"
 
 #include <nanogui/button.h>
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -230,6 +232,7 @@ public:
     }
 
     ~SafeWatchApp() override {
+        m_sip.stop();
         if (m_api.authenticated()) {
             try {
                 sync_dirty_rooms();
@@ -244,6 +247,29 @@ public:
     void draw_contents() override {
         Screen::draw_contents();
         const auto now = std::chrono::steady_clock::now();
+        RoomInfo *room = find_room(m_selected_id);
+        if (room && room->talkback_active && !m_sip.active()) {
+            room->talkback_active = false;
+            sync_detail_actions(*room);
+            m_grid->sync_audio();
+        }
+        const bool connecting = room && room->talkback_active;
+        const bool talking = connecting && m_sip.ready();
+        if (connecting) {
+            const char *caption = talking ? "Talking..." : "Connecting...";
+            if (m_talk_btn->caption() != caption)
+                m_talk_btn->set_caption(caption);
+        }
+        if (talking) {
+            const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+            const float pulse = 0.5f + 0.5f * static_cast<float>(std::sin(seconds * 4.5));
+            m_talk_btn->set_background_color(
+                Color(35, 200, 95, 130 + static_cast<int>(100 * pulse)));
+            m_talk_btn->set_text_color(Color(255, 255, 255, 255));
+        } else {
+            m_talk_btn->set_background_color(Color(0, 0));
+            m_talk_btn->set_text_color(Color(0, 0));
+        }
         if (m_api.authenticated() && now >= m_next_sync)
             sync_dirty_rooms();
         if (m_sync_indicator && m_sync_indicator->visible() && now >= m_sync_hide_at) {
@@ -307,7 +333,7 @@ private:
         m_remove_btn->set_callback([this]() { remove_selected_room(); });
         m_remove_btn->set_visible(false);
 
-        tb->add_separator();
+        //tb->add_separator();
 
         // Grid layout selector cluster
         ToolbarGroup *grid_grp = tb->add_group();
@@ -628,15 +654,25 @@ private:
         m_talk_btn->set_change_callback([this](bool on) {
             if (m_suppress_callbacks) return;
             if (RoomInfo *r = find_room(m_selected_id)) {
-                r->talkback_active = on;
-                if (on) {
-                    for (RoomInfo &other : m_rooms) {
-                        if (other.id != r->id) {
-                            other.audio_muted = true;
-                            other.talkback_active = false;
+                try {
+                    if (on) {
+                        m_sip.start(m_api.speaker_config(1));
+                        for (RoomInfo &other : m_rooms) {
+                            if (other.id != r->id) {
+                                other.audio_muted = true;
+                                other.talkback_active = false;
+                            }
                         }
+                        r->audio_muted = false;
+                        r->talkback_active = true;
+                    } else {
+                        m_sip.stop();
+                        r->talkback_active = false;
                     }
-                    r->audio_muted = false;
+                } catch (const std::exception &error) {
+                    r->talkback_active = false;
+                    m_connection_status = std::string("SIP call failed: ") + error.what();
+                    update_status_summary(m_last_shown_count);
                 }
                 sync_detail_actions(*r);
                 m_grid->sync_audio();
@@ -779,6 +815,7 @@ private:
                 redraw();
                 return;
             }
+            m_sip.stop();
             m_on_break = true;
             m_break_user_label->set_caption(m_display_name);
             m_break_window->set_visible(true);
@@ -817,6 +854,7 @@ private:
     }
 
     void clear_session_state(const std::string &message = "") {
+        m_sip.stop();
         m_api.clear_credentials();
         if (m_grid)
             m_grid->shutdown_streams();
@@ -1020,6 +1058,8 @@ private:
         }
         m_rooms = std::move(updated_rooms);
         m_next_id = next_id;
+        if (!selected_admission.empty() && selected_id < 0)
+            m_selected_id = -1;
         if (selected_id < 0 && !m_rooms.empty()) selected_id = m_rooms.front().id;
         rebuild_unit_filter_items();
         m_refreshing_session = true;
@@ -1031,6 +1071,12 @@ private:
         for (RoomInfo &r : m_rooms)
             if (r.id == id) return &r;
         return nullptr;
+    }
+
+    void stop_talkback() {
+        m_sip.stop();
+        for (RoomInfo &room : m_rooms)
+            room.talkback_active = false;
     }
 
     bool matches_filters(const RoomInfo &r) const {
@@ -1109,7 +1155,10 @@ private:
         if (!to_select)
             to_select = first_leaf;
 
-        m_selected_id = to_select ? static_cast<int>(to_select->id) : -1;
+        const int new_selected_id = to_select ? static_cast<int>(to_select->id) : -1;
+        if (m_selected_id != new_selected_id)
+            stop_talkback();
+        m_selected_id = new_selected_id;
         if (to_select)
             m_room_tree->select(to_select, false);
 
@@ -1138,6 +1187,8 @@ private:
     }
 
     void select_room(int room_id, bool scroll_grid, bool solo_audio = true) {
+        if (m_selected_id != room_id)
+            stop_talkback();
         m_selected_id = room_id;
         if (solo_audio) {
             // Mute every other stream and play audio only for the clicked room.
@@ -1227,7 +1278,8 @@ private:
         m_audio_btn->set_icon(r.audio_muted ? FA_VOLUME_MUTE : FA_VOLUME_UP);
         m_audio_btn->set_caption(r.audio_muted ? "Muted" : "Audio On");
         m_talk_btn->set_pushed(r.talkback_active);
-        m_talk_btn->set_caption(r.talkback_active ? "Talking" : "Talk");
+        m_talk_btn->set_caption(!r.talkback_active ? "Talk"
+            : m_sip.ready() ? "Talking..." : "Connecting...");
         m_ack_btn->set_enabled(r.status == RoomStatus::Alert);
         m_suppress_callbacks = prev;
     }
@@ -1468,6 +1520,7 @@ private:
 
     int m_refresh_seconds = 10;
     ServerApi m_api;
+    SipClient m_sip;
     std::vector<std::pair<std::string, std::string>> m_test_rtsp_urls;
     std::string m_override_url;
     std::string m_all_rooms_url;

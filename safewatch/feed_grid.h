@@ -35,7 +35,7 @@ public:
     void set_rooms(const std::vector<const RoomInfo *> &rooms);
     /// Synchronize active RTSP streams with current room URLs and statuses.
     void sync_streams();
-    /// Synchronize exclusive audio playback with current room mute flags.
+    /// Synchronize exclusive audio playback with room mute flags and SIP talkback.
     void sync_audio();
     /// Upload any newly decoded video frames on the GL thread (call from Screen::draw_contents).
     void upload_video_frames(NVGcontext *ctx);

@@ -19,3 +19,9 @@
 [submodule "ext/miniz"]
 	path = ext/miniz
 	url = https://github.com/richgel999/miniz
+[submodule "safewatch/ext/baresip"]
+	path = safewatch/ext/baresip
+	url = https://github.com/baresip/baresip.git
+[submodule "safewatch/ext/re"]
+	path = safewatch/ext/re
+	url = https://github.com/baresip/re.git
