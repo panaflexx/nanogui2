@@ -38,6 +38,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace nanogui;
@@ -229,6 +230,13 @@ public:
     }
 
     ~SafeWatchApp() override {
+        if (m_api.authenticated()) {
+            try {
+                sync_dirty_rooms();
+                (void)m_api.logout();
+            } catch (const std::exception &) {
+            }
+        }
         if (m_grid)
             m_grid->shutdown_streams();
     }
@@ -236,6 +244,14 @@ public:
     void draw_contents() override {
         Screen::draw_contents();
         const auto now = std::chrono::steady_clock::now();
+        if (m_api.authenticated() && now >= m_next_sync)
+            sync_dirty_rooms();
+        if (m_sync_indicator && m_sync_indicator->visible() && now >= m_sync_hide_at) {
+            m_sync_indicator->set_visible(false);
+            unregister_animation(this);
+            perform_layout();
+            redraw();
+        }
         if (m_api.authenticated() && !m_on_break && now >= m_next_refresh) {
             m_next_refresh = now + std::chrono::seconds(m_refresh_seconds);
             refresh_assignments();
@@ -283,11 +299,13 @@ private:
 
         // Room management cluster
         ToolbarGroup *room_grp = tb->add_group();
-        ToolbarButton *add_btn = room_grp->add_button(FA_PLUS, "Add monitored room (Ctrl+N)");
-        add_btn->set_callback([this]() { add_new_room(); });
+        m_add_room_btn = room_grp->add_button(FA_PLUS, "Add monitored room (Ctrl+N)");
+        m_add_room_btn->set_callback([this]() { add_new_room(); });
+        m_add_room_btn->set_visible(false);
 
         m_remove_btn = room_grp->add_button(FA_TRASH, "Remove selected room");
         m_remove_btn->set_callback([this]() { remove_selected_room(); });
+        m_remove_btn->set_visible(false);
 
         tb->add_separator();
 
@@ -442,8 +460,10 @@ private:
         m_heading_labels.push_back(m_detail_title);
         m_detail_status_lbl = new Label(det_hdr, "", "sans-bold", 12);
 
-        auto add_field_row = [&](const std::string &caption, Widget *&field_out) -> TextBox * {
+        auto add_field_row = [&](const std::string &caption, Widget *&field_out,
+                                 Widget **row_out = nullptr) -> TextBox * {
             Widget *row = new Widget(detail_card);
+            if (row_out) *row_out = row;
             auto *rf = new FlexLayout(FlexDirection::Row,
                                       JustifyContent::FlexStart,
                                       AlignItems::Center, 0, 8);
@@ -517,7 +537,7 @@ private:
             rf->set_flex_item(m_status_drop, FlexLayout::FlexItem(1.0f, 1.0f, 0));
         }
 
-        m_stream_url_box = add_field_row("Main URL", tmp);
+        m_stream_url_box = add_field_row("Main URL", tmp, &m_main_url_row);
         m_stream_url_box->set_placeholder("rtsp://host:554/camera (Spotlight / default)");
         m_stream_url_box->set_callback([this](const std::string &val) {
             if (RoomInfo *r = find_room(m_selected_id)) {
@@ -528,7 +548,7 @@ private:
             return true;
         });
 
-        m_substream_url_box = add_field_row("Sub URL", tmp);
+        m_substream_url_box = add_field_row("Sub URL", tmp, &m_substream_url_row);
         m_substream_url_box->set_placeholder("optional low-res grid stream");
         m_substream_url_box->set_callback([this](const std::string &val) {
             if (RoomInfo *r = find_room(m_selected_id)) {
@@ -554,11 +574,21 @@ private:
             if (m_suppress_callbacks) return;
             if (RoomInfo *r = find_room(m_selected_id)) {
                 r->notes = m_notes_editor->plain_text();
+                mark_room_dirty();
                 sync_selected_tree_row();
                 redraw();
             }
         };
         detail_flex->set_flex_item(m_notes_editor, FlexLayout::FlexItem(1.0f, 1.0f, 92));
+
+        Widget *sync_row = new Widget(detail_card);
+        auto *sync_layout = new FlexLayout(FlexDirection::Row, JustifyContent::FlexEnd,
+                                           AlignItems::Center, 0, 0);
+        sync_row->set_layout(sync_layout);
+        m_sync_indicator = new Label(sync_row, "✓ Synced", "sans-bold", 12);
+        m_sync_indicator->set_color(Color(52, 199, 89, 255));
+        m_sync_indicator->set_visible(false);
+        detail_flex->set_flex_item(sync_row, FlexLayout::FlexItem(0.0f, 0.0f, 20));
 
         // Quick room controls row
         Widget *actions = new Widget(detail_card);
@@ -720,6 +750,9 @@ private:
             m_supervisor = session.boolean("supervisor", false);
             m_roster_view = 0;
             m_selected_roster_user.clear();
+            m_dirty_admissions.clear();
+            m_sync_indicator->set_visible(false);
+            unregister_animation(this);
             m_roster_filter->set_visible(m_supervisor);
             apply_session(session);
             if (m_supervisor) refresh_roster_options();
@@ -793,6 +826,9 @@ private:
         m_supervisor = false;
         m_roster_view = 0;
         m_selected_roster_user.clear();
+        m_dirty_admissions.clear();
+        m_sync_indicator->set_visible(false);
+        unregister_animation(this);
         m_roster_filter->set_visible(false);
         m_connection_status.clear();
         rebuild_unit_filter_items();
@@ -965,6 +1001,16 @@ private:
                     if (previous.admission_id == admission_id) {
                         room.audio_muted = previous.audio_muted;
                         room.talkback_active = previous.talkback_active;
+                        if (m_dirty_admissions.count(admission_id)) {
+                            room.patient_name = previous.patient_name;
+                            room.unit = previous.unit;
+                            room.room_number = previous.room_number;
+                            room.notes = previous.notes;
+                            room.status = previous.status;
+                            room.device_id = previous.device_id;
+                            room.stream_url = previous.stream_url;
+                            room.substream_url = previous.substream_url;
+                        }
                         break;
                     }
                 }
@@ -976,7 +1022,9 @@ private:
         m_next_id = next_id;
         if (selected_id < 0 && !m_rooms.empty()) selected_id = m_rooms.front().id;
         rebuild_unit_filter_items();
+        m_refreshing_session = true;
         rebuild_room_views(selected_id);
+        m_refreshing_session = false;
     }
 
     RoomInfo *find_room(int id) {
@@ -1123,14 +1171,22 @@ private:
         m_suppress_callbacks = true;
         const RoomInfo *r = find_room(m_selected_id);
         const bool has = (r != nullptr);
+        if (m_refreshing_session && r && m_dirty_admissions.count(r->admission_id)) {
+            m_suppress_callbacks = false;
+            return;
+        }
 
-        m_remove_btn->set_enabled(has);
+        m_add_room_btn->set_visible(m_supervisor);
+        m_remove_btn->set_visible(m_supervisor);
+        m_remove_btn->set_enabled(has && m_supervisor);
+        m_main_url_row->set_visible(m_supervisor);
+        m_substream_url_row->set_visible(m_supervisor);
         m_name_box->set_enabled(has);
         m_unit_box->set_enabled(has);
         m_room_no_box->set_enabled(has);
         m_status_drop->set_enabled(has);
-        m_stream_url_box->set_enabled(has);
-        m_substream_url_box->set_enabled(has);
+        m_stream_url_box->set_enabled(has && m_supervisor);
+        m_substream_url_box->set_enabled(has && m_supervisor);
         m_notes_editor->set_read_only(!has);
         m_audio_btn->set_enabled(has);
         m_talk_btn->set_enabled(has);
@@ -1176,7 +1232,88 @@ private:
         m_suppress_callbacks = prev;
     }
 
+    void mark_room_dirty() {
+        const RoomInfo *room = find_room(m_selected_id);
+        if (!room || room->admission_id.empty()) return;
+        m_dirty_admissions.insert(room->admission_id);
+        m_next_sync = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        if (m_sync_indicator) {
+            m_sync_indicator->set_visible(false);
+            unregister_animation(this);
+        }
+    }
+
+    void sync_dirty_rooms() {
+        if (m_dirty_admissions.empty()) return;
+        try {
+            for (const std::string &admission_id : m_dirty_admissions) {
+                RoomInfo *room = nullptr;
+                for (RoomInfo &candidate : m_rooms) {
+                    if (candidate.admission_id == admission_id) {
+                        room = &candidate;
+                        break;
+                    }
+                }
+                if (!room) continue;
+                Dict current = m_api.admission(admission_id);
+                const std::string patient_id = current.text("patientId");
+
+                std::string first = trim_copy(room->patient_name);
+                std::string last;
+                const size_t space = first.find(' ');
+                if (space == std::string::npos) {
+                    last = first;
+                } else {
+                    last = trim_copy(first.substr(space + 1));
+                    first = trim_copy(first.substr(0, space));
+                }
+                if (last.empty()) last = first;
+                Dict patient_changes = Dict::object();
+                patient_changes.set("First", Dict::string(first));
+                patient_changes.set("Last", Dict::string(last));
+                m_api.update_patient(patient_id, patient_changes);
+
+                std::string location = room->unit == "Assigned Admissions"
+                    ? room->room_number : trim_copy(room->unit + " " + room->room_number);
+                Dict admission_changes = Dict::object();
+                admission_changes.set("Location", Dict::string(location));
+                admission_changes.set("Note", Dict::string(room->notes));
+                admission_changes.set("Active", Dict::boolean(
+                    room->status != RoomStatus::Paused && room->status != RoomStatus::Offline));
+                m_api.update_admission(admission_id, admission_changes);
+
+                if (!room->device_id.empty() && !room->stream_url.empty()
+                    && room->device_id.find_first_not_of("0123456789") == std::string::npos) {
+                    Dict camera_changes = Dict::object();
+                    camera_changes.set("rtsp_url", Dict::string(room->stream_url));
+                    m_api.update_camera(room->device_id, camera_changes);
+                }
+            }
+        } catch (const ApiError &error) {
+            if (handle_auth_failure(error)) return;
+            m_connection_status = std::string("Sync failed: ") + error.what();
+            m_next_sync = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            update_status_summary(m_last_shown_count);
+            return;
+        } catch (const std::exception &error) {
+            m_connection_status = std::string("Sync failed: ") + error.what();
+            m_next_sync = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            update_status_summary(m_last_shown_count);
+            return;
+        }
+
+        m_dirty_admissions.clear();
+        m_connection_status.clear();
+        m_sync_hide_at = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        m_sync_indicator->set_visible(true);
+        register_animation(this);
+        perform_layout();
+        update_status_summary(m_last_shown_count);
+        redraw();
+    }
+
     void on_room_edited(bool regroup) {
+        mark_room_dirty();
         if (regroup) {
             rebuild_room_views(m_selected_id);
         } else {
@@ -1209,6 +1346,7 @@ private:
     }
 
     void add_new_room() {
+        if (!m_supervisor) return;
         RoomInfo r;
         r.id = m_next_id++;
         r.patient_name = "New Patient";
@@ -1226,7 +1364,7 @@ private:
     }
 
     void remove_selected_room() {
-        if (m_selected_id < 0)
+        if (!m_supervisor || m_selected_id < 0)
             return;
         auto it = std::find_if(m_rooms.begin(), m_rooms.end(),
                                [&](const RoomInfo &r) { return r.id == m_selected_id; });
@@ -1350,6 +1488,11 @@ private:
     ToolbarButton *m_logout_btn = nullptr;
 
     std::vector<RoomInfo> m_rooms;
+    std::unordered_set<std::string> m_dirty_admissions;
+    std::chrono::steady_clock::time_point m_next_sync;
+    std::chrono::steady_clock::time_point m_sync_hide_at;
+    Label *m_sync_indicator = nullptr;
+    bool m_refreshing_session = false;
     int m_next_id = 1;
     int m_selected_id = -1;
     bool m_suppress_callbacks = false;
@@ -1359,7 +1502,10 @@ private:
     std::vector<std::string> m_unit_options;
     GridMode m_restore_grid_mode = GridMode::Auto;
 
+    ToolbarButton *m_add_room_btn = nullptr;
     ToolbarButton *m_remove_btn = nullptr;
+    Widget *m_main_url_row = nullptr;
+    Widget *m_substream_url_row = nullptr;
     ToolbarButton *m_btn_grid_spot = nullptr;
     ToolbarButton *m_btn_grid_2x2 = nullptr;
     ToolbarButton *m_btn_grid_3x3 = nullptr;

@@ -152,6 +152,18 @@ Dict ServerApi::active_admissions() {
     return request("GET", "/api/v1/admissions?Active=true&limit=500", nullptr, true);
 }
 
+Dict ServerApi::update_patient(const std::string &id, const Dict &changes) {
+    return request("PATCH", "/api/v1/patients/" + escape_path(id), &changes, true);
+}
+
+Dict ServerApi::update_admission(const std::string &id, const Dict &changes) {
+    return request("PATCH", "/api/v1/admissions/" + escape_path(id), &changes, true);
+}
+
+Dict ServerApi::update_camera(const std::string &id, const Dict &changes) {
+    return request("PATCH", "/api/v1/cameras/" + escape_path(id), &changes, true);
+}
+
 Dict ServerApi::admission(const std::string &id) {
     return request("GET", "/api/v1/admissions/" + escape_path(id), nullptr, true);
 }

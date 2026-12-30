@@ -30,6 +30,9 @@ public:
     Dict break_user(const std::string &username);
     Dict logout_user(const std::string &username);
     Dict active_admissions();
+    Dict update_patient(const std::string &id, const Dict &changes);
+    Dict update_admission(const std::string &id, const Dict &changes);
+    Dict update_camera(const std::string &id, const Dict &changes);
 
     Dict admission(const std::string &id);
     Dict patient(const std::string &id);
