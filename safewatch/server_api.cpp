@@ -13,9 +13,12 @@ size_t append_response(char *data, size_t size, size_t count, void *context) {
     return size * count;
 }
 
-std::string error_message(const nlohmann::json &body, long status) {
-    if (body.is_object() && body.contains("error") && body["error"].is_string())
-        return body["error"].get<std::string>();
+std::string error_message(const Dict &body, long status) {
+    if (body.is_object()) {
+        const std::string message = body.text("error");
+        if (!message.empty())
+            return message;
+    }
     return "server returned HTTP " + std::to_string(status);
 }
 
@@ -44,8 +47,8 @@ std::string ServerApi::escape_path(const std::string &value) {
     return result;
 }
 
-nlohmann::json ServerApi::request(const std::string &method, const std::string &path,
-                                  const nlohmann::json *body, bool authenticate) {
+Dict ServerApi::request(const std::string &method, const std::string &path,
+                         const Dict *body, bool authenticate) {
     CURL *curl = curl_easy_init();
     if (!curl)
         throw std::runtime_error("libcurl initialization failed");
@@ -87,10 +90,10 @@ nlohmann::json ServerApi::request(const std::string &method, const std::string &
     if (result != CURLE_OK)
         throw std::runtime_error(curl_easy_strerror(result));
 
-    nlohmann::json parsed = nlohmann::json::object();
+    Dict parsed = Dict::object();
     if (!response_body.empty()) {
         try {
-            parsed = nlohmann::json::parse(response_body);
+            parsed = Dict::parse(response_body);
         } catch (const std::exception &) {
             throw std::runtime_error("server returned invalid JSON");
         }
@@ -100,62 +103,64 @@ nlohmann::json ServerApi::request(const std::string &method, const std::string &
     return parsed;
 }
 
-nlohmann::json ServerApi::login(const std::string &username, const std::string &password) {
-    const nlohmann::json body = {{"username", username}, {"password", password}};
-    nlohmann::json result = request("POST", "/api/v1/auth/login", &body, false);
-    m_token = result.at("access_token").get<std::string>();
-    m_session_id = result.at("sessionId").get<std::string>();
+Dict ServerApi::login(const std::string &username, const std::string &password) {
+    Dict body = Dict::object();
+    body.set("username", Dict::string(username));
+    body.set("password", Dict::string(password));
+    Dict result = request("POST", "/api/v1/auth/login", &body, false);
+    m_token = result.require_text("access_token");
+    m_session_id = result.require_text("sessionId");
     return result;
 }
 
-nlohmann::json ServerApi::current_session() {
+Dict ServerApi::current_session() {
     return request("GET", "/api/v1/session", nullptr, true);
 }
 
-nlohmann::json ServerApi::logout() {
-    nlohmann::json result = request("POST", "/api/v1/auth/logout", nullptr, true);
+Dict ServerApi::logout() {
+    Dict result = request("POST", "/api/v1/auth/logout", nullptr, true);
     m_token.clear();
     m_session_id.clear();
     return result;
 }
 
-nlohmann::json ServerApi::take_break() {
+Dict ServerApi::take_break() {
     return request("POST", "/api/v1/auth/break", nullptr, true);
 }
 
-nlohmann::json ServerApi::return_from_break() {
+Dict ServerApi::return_from_break() {
     return request("POST", "/api/v1/auth/return", nullptr, true);
 }
 
-nlohmann::json ServerApi::sessions() {
+Dict ServerApi::sessions() {
     return request("GET", "/api/v1/sessions", nullptr, true);
 }
 
-nlohmann::json ServerApi::session_for_user(const std::string &username) {
+Dict ServerApi::session_for_user(const std::string &username) {
     return request("GET", "/api/v1/sessions/" + escape_path(username), nullptr, true);
 }
 
-nlohmann::json ServerApi::break_user(const std::string &username) {
+Dict ServerApi::break_user(const std::string &username) {
     return request("POST", "/api/v1/sessions/" + escape_path(username) + "/break", nullptr, true);
 }
 
-nlohmann::json ServerApi::logout_user(const std::string &username) {
+Dict ServerApi::logout_user(const std::string &username) {
     return request("POST", "/api/v1/sessions/" + escape_path(username) + "/logout", nullptr, true);
 }
 
-nlohmann::json ServerApi::active_admissions() {
+Dict ServerApi::active_admissions() {
     return request("GET", "/api/v1/admissions?Active=true&limit=500", nullptr, true);
 }
 
-nlohmann::json ServerApi::admission(const std::string &id) {
+Dict ServerApi::admission(const std::string &id) {
     return request("GET", "/api/v1/admissions/" + escape_path(id), nullptr, true);
 }
 
-nlohmann::json ServerApi::patient(const std::string &id) {
+Dict ServerApi::patient(const std::string &id) {
     return request("GET", "/api/v1/patients/" + escape_path(id), nullptr, true);
 }
 
-nlohmann::json ServerApi::cameras() {
+Dict ServerApi::cameras() {
     return request("GET", "/api/v1/cameras?limit=500", nullptr, true);
 }
 

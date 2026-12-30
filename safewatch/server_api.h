@@ -2,7 +2,7 @@
 
 #include "client_config.h"
 
-#include <nlohmann/json.hpp>
+#include <dict.hpp>
 
 #include <stdexcept>
 #include <string>
@@ -20,20 +20,20 @@ class ServerApi {
 public:
     explicit ServerApi(ClientConfig config);
 
-    nlohmann::json login(const std::string &username, const std::string &password);
-    nlohmann::json current_session();
-    nlohmann::json logout();
-    nlohmann::json take_break();
-    nlohmann::json return_from_break();
-    nlohmann::json sessions();
-    nlohmann::json session_for_user(const std::string &username);
-    nlohmann::json break_user(const std::string &username);
-    nlohmann::json logout_user(const std::string &username);
-    nlohmann::json active_admissions();
+    Dict login(const std::string &username, const std::string &password);
+    Dict current_session();
+    Dict logout();
+    Dict take_break();
+    Dict return_from_break();
+    Dict sessions();
+    Dict session_for_user(const std::string &username);
+    Dict break_user(const std::string &username);
+    Dict logout_user(const std::string &username);
+    Dict active_admissions();
 
-    nlohmann::json admission(const std::string &id);
-    nlohmann::json patient(const std::string &id);
-    nlohmann::json cameras();
+    Dict admission(const std::string &id);
+    Dict patient(const std::string &id);
+    Dict cameras();
 
     const std::string &token() const { return m_token; }
     const std::string &session_id() const { return m_session_id; }
@@ -44,8 +44,8 @@ public:
     }
 
 private:
-    nlohmann::json request(const std::string &method, const std::string &path,
-                           const nlohmann::json *body, bool authenticate);
+    Dict request(const std::string &method, const std::string &path,
+                 const Dict *body, bool authenticate);
     static std::string escape_path(const std::string &value);
 
     ClientConfig m_config;

@@ -1,6 +1,6 @@
 #include "client_config.h"
 
-#include <nlohmann/json.hpp>
+#include <dict.hpp>
 
 #include <cctype>
 #include <fstream>
@@ -31,7 +31,10 @@ bool absolute_path(const std::string &path) {
 
 std::string string_value(const std::string &value, int line) {
     try {
-        return nlohmann::json::parse(value).get<std::string>();
+        Dict parsed = Dict::parse(value);
+        if (!parsed.is_string())
+            throw std::runtime_error("not a string");
+        return parsed.as_string();
     } catch (const std::exception &) {
         throw std::runtime_error("invalid TOML string on line " + std::to_string(line));
     }

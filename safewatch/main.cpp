@@ -661,12 +661,6 @@ private:
         };
     }
 
-    static std::string json_text(const nlohmann::json &object, const char *key) {
-        if (object.contains(key) && object[key].is_string())
-            return object[key].get<std::string>();
-        return {};
-    }
-
     void build_session_windows() {
         auto *login_layout = new FlexLayout(FlexDirection::Column, JustifyContent::Center,
                                             AlignItems::Center, 12, 8);
@@ -721,9 +715,9 @@ private:
         m_login_button->set_enabled(false);
         m_login_error->set_caption("");
         try {
-            auto session = m_api.login(m_username_box->value(), m_password_box->value());
-            m_display_name = json_text(session, "displayName");
-            m_supervisor = session.value("supervisor", false);
+            Dict session = m_api.login(m_username_box->value(), m_password_box->value());
+            m_display_name = session.text("displayName");
+            m_supervisor = session.boolean("supervisor", false);
             m_roster_view = 0;
             m_selected_roster_user.clear();
             m_roster_filter->set_visible(m_supervisor);
@@ -846,12 +840,23 @@ private:
 
     void refresh_assignments() {
         try {
-            nlohmann::json session;
+            Dict session;
             if (m_supervisor && m_roster_view == 1) {
-                auto admissions = m_api.active_admissions();
-                session = {{"patients", nlohmann::json::array()}};
-                for (const auto &admission : admissions["admissions"])
-                    session["patients"].push_back({{"patientId", admission["id"]}});
+                Dict admission_doc = m_api.active_admissions();
+                Dict admissions = admission_doc.get("admissions");
+                session = Dict::object();
+                Dict patients = Dict::array();
+                if (admissions.is_array()) {
+                    for (const Dict &admission : admissions) {
+                        const std::string id = admission.text("id");
+                        if (id.empty())
+                            continue;
+                        Dict row = Dict::object();
+                        row.set("patientId", Dict::string(id));
+                        patients.push(std::move(row));
+                    }
+                }
+                session.set("patients", std::move(patients));
             } else if (m_supervisor && m_roster_view == 2) {
                 session = m_api.session_for_user(m_selected_roster_user);
             } else {
@@ -871,17 +876,20 @@ private:
     }
 
     void refresh_roster_options() {
-        auto sessions = m_api.sessions().value("sessions", nlohmann::json::array());
+        Dict session_doc = m_api.sessions();
+        Dict sessions = session_doc.get("sessions");
         m_roster_usernames.clear();
         std::vector<std::string> items = {"My Roster", "All Active"};
         int selected = m_roster_view == 1 ? 1 : 0;
-        for (const auto &session : sessions) {
-            if (json_text(session, "status") != "active") continue;
-            std::string username = json_text(session, "username");
-            m_roster_usernames.push_back(username);
-            items.push_back(json_text(session, "displayName") + " (" + username + ")");
-            if (m_roster_view == 2 && username == m_selected_roster_user)
-                selected = static_cast<int>(items.size()) - 1;
+        if (sessions.is_array()) {
+            for (const Dict &session : sessions) {
+                if (session.text("status") != "active") continue;
+                std::string username = session.text("username");
+                m_roster_usernames.push_back(username);
+                items.push_back(session.text("displayName") + " (" + username + ")");
+                if (m_roster_view == 2 && username == m_selected_roster_user)
+                    selected = static_cast<int>(items.size()) - 1;
+            }
         }
         if (m_roster_view == 2 && selected == 0) {
             m_roster_view = 0;
@@ -895,7 +903,7 @@ private:
         m_logout_btn->set_enabled(m_roster_view != 1);
     }
 
-    void apply_session(const nlohmann::json &session) {
+    void apply_session(const Dict &session) {
         m_connection_status.clear();
 
         std::string selected_admission;
@@ -904,37 +912,42 @@ private:
         const auto previous_rooms = m_rooms;
         std::vector<RoomInfo> updated_rooms;
 
-        nlohmann::json camera_list = m_api.cameras().value("cameras", nlohmann::json::array());
+        Dict camera_doc = m_api.cameras();
+        Dict camera_list = camera_doc.get("cameras");
         int next_id = 1;
         int selected_id = -1;
-        if (session.contains("patients") && session["patients"].is_array()) {
-            for (const auto &assignment : session["patients"]) {
-                const std::string admission_id = json_text(assignment, "patientId");
+        Dict patients = session.get("patients");
+        if (patients.is_array()) {
+            for (const Dict &assignment : patients) {
+                const std::string admission_id = assignment.text("patientId");
                 if (admission_id.empty()) continue;
-                auto admission = m_api.admission(admission_id);
-                auto patient = m_api.patient(json_text(admission, "patientId"));
+                Dict admission = m_api.admission(admission_id);
+                Dict patient = m_api.patient(admission.text("patientId"));
 
                 RoomInfo room;
                 room.id = next_id++;
                 room.admission_id = admission_id;
-                room.device_id = json_text(admission, "DeviceId");
-                room.patient_name = json_text(patient, "First") + " " + json_text(patient, "Last");
+                room.device_id = admission.text("DeviceId");
+                room.patient_name = patient.text("First") + " " + patient.text("Last");
                 room.unit = "Assigned Admissions";
-                room.room_number = json_text(admission, "Location");
+                room.room_number = admission.text("Location");
                 if (room.room_number.empty()) room.room_number = admission_id;
-                room.notes = json_text(admission, "Note");
-                room.status = admission.value("Active", true) ? RoomStatus::Monitoring : RoomStatus::Paused;
+                room.notes = admission.text("Note");
+                room.status = admission.boolean("Active", true) ? RoomStatus::Monitoring : RoomStatus::Paused;
                 room.audio_muted = true;
                 room.feed_variant = room.id;
 
-                for (const auto &camera : camera_list) {
-                    const std::string numeric_id = camera.contains("id")
-                        ? std::to_string(camera["id"].get<int>()) : std::string();
-                    if (!room.device_id.empty()
-                        && (room.device_id == numeric_id
-                            || room.device_id == json_text(camera, "mac_address"))) {
-                        room.stream_url = json_text(camera, "rtsp_url");
-                        break;
+                if (camera_list.is_array()) {
+                    for (const Dict &camera : camera_list) {
+                        std::string numeric_id;
+                        if (camera.contains("id"))
+                            numeric_id = std::to_string(camera.get("id").as_int());
+                        if (!room.device_id.empty()
+                            && (room.device_id == numeric_id
+                                || room.device_id == camera.text("mac_address"))) {
+                            room.stream_url = camera.text("rtsp_url");
+                            break;
+                        }
                     }
                 }
                 if (room.stream_url.empty() && !m_test_rtsp_urls.empty()) {
