@@ -163,7 +163,9 @@ void Widget::perform_layout(NVGcontext* ctx) {
         m_layout->perform_layout(ctx, this);
     }
     else {
-        for (auto c : m_children) {
+        /* Layout may add popup children and reallocate m_children. */
+        const std::vector<Widget*> children = m_children;
+        for (auto c : children) {
             /* A resizable window keeps the size the user gave it: its
                fixed_size() is the minimum set_min_width() wrote, not a size */
             auto* win = dynamic_cast<Window*>(c);

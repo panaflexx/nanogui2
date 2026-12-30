@@ -81,6 +81,7 @@ private:
         VideoFrame ui_frame_buf;
         uint64_t last_seen_gen = 0;
         uint64_t pending_last_gen = 0;
+        double pending_started_at = 0.0;
         bool using_substream = false;
         bool pending_is_substream = false;
     };
@@ -135,7 +136,10 @@ private:
     GridMode m_prev_grid_mode = GridMode::Auto;
 
     float m_scroll_y = 0.0f;
+    float m_scroll_target_y = 0.0f;
     float m_last_content_h = 0.0f;
+    double m_scroll_last_t = -1.0;
+    bool m_scroll_animating = false;
 
     double m_last_click_time = -1.0;
     int m_last_click_room = -1;

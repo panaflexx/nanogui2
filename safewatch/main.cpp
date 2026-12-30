@@ -9,6 +9,7 @@
  */
 #include "feed_grid.h"
 #include "room.h"
+#include "server_api.h"
 #include "video_stream.h"
 
 #include <nanogui/button.h>
@@ -30,6 +31,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -188,70 +190,24 @@ bool load_rtsp_list_file(const std::string &path,
 
 class SafeWatchApp : public Screen {
 public:
-    SafeWatchApp(const std::string &override_url, const std::string &all_rooms_url,
+    SafeWatchApp(ClientConfig config,
+                 const std::string &override_url, const std::string &all_rooms_url,
                  const std::string &substream_url, int requested_rooms,
                  const std::vector<std::pair<std::string, std::string>> &test_rtsp_urls)
-        : Screen(Vector2i(1380, 860), "SafeWatch — Patient Room Monitoring") {
+        : Screen(Vector2i(1380, 860), "SafeWatch — Patient Room Monitoring"),
+          m_refresh_seconds(config.refresh_seconds),
+          m_api(std::move(config)),
+          m_test_rtsp_urls(test_rtsp_urls),
+          m_override_url(override_url),
+          m_all_rooms_url(all_rooms_url),
+          m_substream_url(substream_url) {
         inc_ref();
 
         // Clinical monitoring consoles default to Dark mode to reduce eye strain
         set_theme_mode(ThemeMode::Dark);
         m_theme->m_split_divider_width = 2;
 
-        if (!test_rtsp_urls.empty()) {
-            const int total = std::max(requested_rooms, static_cast<int>(test_rtsp_urls.size()));
-            m_rooms.reserve(static_cast<size_t>(total));
-            for (int idx = 1; idx <= total; ++idx) {
-                const auto &pair = test_rtsp_urls[(idx - 1) % test_rtsp_urls.size()];
-                RoomInfo r;
-                r.id = idx;
-                r.patient_name = "Cam " + std::to_string(idx);
-                r.unit = "";
-                r.room_number = "Room " + std::to_string(idx);
-                r.notes = "";
-                r.status = RoomStatus::Monitoring;
-                r.audio_muted = true;
-                r.feed_variant = idx;
-                r.stream_url = pair.first;
-                r.substream_url = !pair.second.empty() ? pair.second : substream_url;
-                m_rooms.push_back(std::move(r));
-            }
-        } else {
-            m_rooms = make_sample_rooms();
-            if (requested_rooms > static_cast<int>(m_rooms.size())) {
-                int next_no = 420;
-                int next_id = static_cast<int>(m_rooms.size()) + 1;
-                while (static_cast<int>(m_rooms.size()) < requested_rooms) {
-                    RoomInfo r;
-                    r.id = next_id++;
-                    r.patient_name = "Patient " + std::to_string(r.id);
-                    r.unit = (r.id % 3 == 0) ? "ICU-North" : ((r.id % 3 == 1) ? "Med-Surg 4B" : "Neuro Step-Down");
-                    r.room_number = std::to_string(next_no++);
-                    r.notes = "Continuous video monitoring.";
-                    r.status = RoomStatus::Monitoring;
-                    r.audio_muted = true;
-                    r.feed_variant = r.id;
-                    m_rooms.push_back(std::move(r));
-                }
-            }
-            if (!all_rooms_url.empty()) {
-                for (RoomInfo &r : m_rooms) {
-                    if (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert) {
-                        r.stream_url = all_rooms_url;
-                        if (!substream_url.empty())
-                            r.substream_url = substream_url;
-                    }
-                }
-            } else if (!override_url.empty() && !m_rooms.empty()) {
-                m_rooms.front().stream_url = override_url;
-                if (!substream_url.empty())
-                    m_rooms.front().substream_url = substream_url;
-            } else if (!substream_url.empty() && !m_rooms.empty()) {
-                m_rooms.front().substream_url = substream_url;
-            }
-        }
-        for (const RoomInfo &r : m_rooms)
-            m_next_id = std::max(m_next_id, r.id + 1);
+        (void)requested_rooms;
 
         auto *root_flex = new FlexLayout(FlexDirection::Column,
                                          JustifyContent::FlexStart,
@@ -268,6 +224,8 @@ public:
         rebuild_room_views(m_rooms.empty() ? -1 : m_rooms.front().id);
         sync_theme_colors();
         perform_layout();
+        build_session_windows();
+        show_login();
     }
 
     ~SafeWatchApp() override {
@@ -277,6 +235,11 @@ public:
 
     void draw_contents() override {
         Screen::draw_contents();
+        const auto now = std::chrono::steady_clock::now();
+        if (m_api.authenticated() && !m_on_break && now >= m_next_refresh) {
+            m_next_refresh = now + std::chrono::seconds(m_refresh_seconds);
+            refresh_assignments();
+        }
         if (m_grid && m_nvg_context) {
             m_grid->upload_video_frames(m_nvg_context);
             int streaming = 0, hw = 0, zc = 0, configured = 0;
@@ -352,7 +315,30 @@ private:
         m_theme_btn = ops_grp->add_button(FA_SUN, "Toggle Light / Dark theme (Ctrl+T)");
         m_theme_btn->set_callback([this]() { toggle_theme(); });
 
+        m_break_btn = ops_grp->add_button(FA_COFFEE, "Take a break");
+        m_break_btn->set_callback([this]() { take_break(); });
+        m_logout_btn = ops_grp->add_button(FA_SIGN_OUT_ALT, "Log out");
+        m_logout_btn->set_callback([this]() { logout(); });
+
         tb->add_separator();
+
+        m_roster_filter = new Dropdown(tb, {"My Roster"}, {}, Dropdown::ComboBox, "My Roster");
+        m_roster_filter->set_min_width(150);
+        m_roster_filter->set_visible(false);
+        m_roster_filter->set_selected_callback([this](int idx) {
+            if (m_suppress_callbacks) return;
+            if (idx == 0) {
+                m_roster_view = 0;
+                m_selected_roster_user.clear();
+            } else if (idx == 1) {
+                m_roster_view = 1;
+                m_selected_roster_user.clear();
+            } else if (idx >= 2 && idx - 2 < static_cast<int>(m_roster_usernames.size())) {
+                m_roster_view = 2;
+                m_selected_roster_user = m_roster_usernames[idx - 2];
+            }
+            refresh_assignments();
+        });
 
         // Unit filter dropdown
         m_unit_filter = new Dropdown(tb, {"All Units"}, {}, Dropdown::ComboBox, "All Units");
@@ -673,6 +659,311 @@ private:
                 redraw();
             }
         };
+    }
+
+    static std::string json_text(const nlohmann::json &object, const char *key) {
+        if (object.contains(key) && object[key].is_string())
+            return object[key].get<std::string>();
+        return {};
+    }
+
+    void build_session_windows() {
+        auto *login_layout = new FlexLayout(FlexDirection::Column, JustifyContent::Center,
+                                            AlignItems::Center, 12, 8);
+        m_login_window = new Window(this, "SafeWatch Sign In", false);
+        m_login_window->set_layout(login_layout);
+        m_login_window->set_fixed_size(Vector2i(420, 285));
+        m_login_window->set_modal(true);
+        new Label(m_login_window, "Patient Monitoring Console", "sans-bold", 20);
+        m_username_box = new TextBox(m_login_window, "admin", "Username");
+        m_username_box->set_editable(true);
+        m_username_box->set_fixed_size(Vector2i(340, 34));
+        m_password_box = new TextBox(m_login_window, "", "Password");
+        m_password_box->set_editable(true);
+        m_password_box->set_password_mode(true);
+        m_password_box->set_fixed_size(Vector2i(340, 34));
+        m_login_error = new Label(m_login_window, "", "sans", 12);
+        m_login_error->set_color(Color(255, 100, 100, 255));
+        m_login_button = new Button(m_login_window, "Sign In", FA_SIGN_IN_ALT);
+        m_login_button->set_fixed_size(Vector2i(340, 36));
+        m_login_button->set_callback([this]() { submit_login(); });
+        m_password_box->set_callback([this](const std::string &) {
+            submit_login();
+            return true;
+        });
+
+        auto *break_layout = new FlexLayout(FlexDirection::Column, JustifyContent::Center,
+                                            AlignItems::Center, 14, 10);
+        m_break_window = new Window(this, "SafeWatch — On Break", false);
+        m_break_window->set_layout(break_layout);
+        m_break_window->set_fixed_size(Vector2i(420, 210));
+        m_break_window->set_modal(true);
+        m_break_user_label = new Label(m_break_window, "", "sans-bold", 17);
+        new Label(m_break_window, "Your patients are covered by the active sitters.", "sans", 13);
+        Button *return_button = new Button(m_break_window, "Return to SafeWatch", FA_PLAY);
+        return_button->set_fixed_size(Vector2i(340, 36));
+        return_button->set_callback([this]() { return_from_break(); });
+    }
+
+    void show_login() {
+        m_on_break = false;
+        if (m_break_window) m_break_window->set_visible(false);
+        if (!m_login_window) return;
+        m_password_box->set_value("");
+        m_login_error->set_caption("");
+        m_login_window->set_visible(true);
+        perform_layout();
+        m_login_window->center();
+        redraw();
+    }
+
+    void submit_login() {
+        m_login_button->set_enabled(false);
+        m_login_error->set_caption("");
+        try {
+            auto session = m_api.login(m_username_box->value(), m_password_box->value());
+            m_display_name = json_text(session, "displayName");
+            m_supervisor = session.value("supervisor", false);
+            m_roster_view = 0;
+            m_selected_roster_user.clear();
+            m_roster_filter->set_visible(m_supervisor);
+            apply_session(session);
+            if (m_supervisor) refresh_roster_options();
+            m_login_window->set_visible(false);
+            m_next_refresh = std::chrono::steady_clock::now()
+                + std::chrono::seconds(m_refresh_seconds);
+        } catch (const std::exception &error) {
+            m_login_error->set_caption(error.what());
+        }
+        m_login_button->set_enabled(true);
+        perform_layout();
+        m_login_window->center();
+        redraw();
+    }
+
+    void take_break() {
+        if (!m_api.authenticated()) return;
+        try {
+            auto session = (m_supervisor && m_roster_view == 2)
+                ? m_api.break_user(m_selected_roster_user) : m_api.take_break();
+            apply_session(session);
+            if (m_supervisor && m_roster_view == 2) {
+                refresh_roster_options();
+                redraw();
+                return;
+            }
+            m_on_break = true;
+            m_break_user_label->set_caption(m_display_name);
+            m_break_window->set_visible(true);
+            perform_layout();
+            m_break_window->center();
+        } catch (const ApiError &error) {
+            if (!handle_auth_failure(error)) {
+                m_connection_status = std::string("Break failed: ") + error.what();
+                update_status_summary(m_last_shown_count);
+            }
+        } catch (const std::exception &error) {
+            m_connection_status = std::string("Break failed: ") + error.what();
+            update_status_summary(m_last_shown_count);
+        }
+        redraw();
+    }
+
+    void return_from_break() {
+        try {
+            auto session = m_api.return_from_break();
+            apply_session(session);
+            m_on_break = false;
+            m_break_window->set_visible(false);
+            m_next_refresh = std::chrono::steady_clock::now()
+                + std::chrono::seconds(m_refresh_seconds);
+        } catch (const ApiError &error) {
+            if (!handle_auth_failure(error)) {
+                m_connection_status = std::string("Return failed: ") + error.what();
+                update_status_summary(m_last_shown_count);
+            }
+        } catch (const std::exception &error) {
+            m_connection_status = std::string("Return failed: ") + error.what();
+            update_status_summary(m_last_shown_count);
+        }
+        redraw();
+    }
+
+    void clear_session_state(const std::string &message = "") {
+        m_api.clear_credentials();
+        if (m_grid)
+            m_grid->shutdown_streams();
+        m_rooms.clear();
+        m_selected_id = -1;
+        m_display_name.clear();
+        m_supervisor = false;
+        m_roster_view = 0;
+        m_selected_roster_user.clear();
+        m_roster_filter->set_visible(false);
+        m_connection_status.clear();
+        rebuild_unit_filter_items();
+        rebuild_room_views(-1);
+        show_login();
+        if (!message.empty()) {
+            m_login_error->set_caption(message);
+            perform_layout();
+            m_login_window->center();
+        }
+    }
+
+    bool handle_auth_failure(const ApiError &error) {
+        if (error.status_code != 401) return false;
+        clear_session_state("Session expired. Please sign in again.");
+        return true;
+    }
+
+    void logout() {
+        if (!m_api.authenticated()) {
+            show_login();
+            return;
+        }
+        try {
+            if (m_supervisor && m_roster_view == 2) {
+                auto session = m_api.logout_user(m_selected_roster_user);
+                apply_session(session);
+                refresh_roster_options();
+                redraw();
+                return;
+            }
+            (void)m_api.logout();
+            clear_session_state();
+        } catch (const ApiError &error) {
+            if (!handle_auth_failure(error)) {
+                m_connection_status = std::string("Logout failed: ") + error.what();
+                update_status_summary(m_last_shown_count);
+            }
+        } catch (const std::exception &error) {
+            m_connection_status = std::string("Logout failed: ") + error.what();
+            update_status_summary(m_last_shown_count);
+        }
+        redraw();
+    }
+
+    void refresh_assignments() {
+        try {
+            nlohmann::json session;
+            if (m_supervisor && m_roster_view == 1) {
+                auto admissions = m_api.active_admissions();
+                session = {{"patients", nlohmann::json::array()}};
+                for (const auto &admission : admissions["admissions"])
+                    session["patients"].push_back({{"patientId", admission["id"]}});
+            } else if (m_supervisor && m_roster_view == 2) {
+                session = m_api.session_for_user(m_selected_roster_user);
+            } else {
+                session = m_api.current_session();
+            }
+            apply_session(session);
+            if (m_supervisor) refresh_roster_options();
+        } catch (const ApiError &error) {
+            if (!handle_auth_failure(error)) {
+                m_connection_status = std::string("Refresh failed: ") + error.what();
+                update_status_summary(m_last_shown_count);
+            }
+        } catch (const std::exception &error) {
+            m_connection_status = std::string("Refresh failed: ") + error.what();
+            update_status_summary(m_last_shown_count);
+        }
+    }
+
+    void refresh_roster_options() {
+        auto sessions = m_api.sessions().value("sessions", nlohmann::json::array());
+        m_roster_usernames.clear();
+        std::vector<std::string> items = {"My Roster", "All Active"};
+        int selected = m_roster_view == 1 ? 1 : 0;
+        for (const auto &session : sessions) {
+            if (json_text(session, "status") != "active") continue;
+            std::string username = json_text(session, "username");
+            m_roster_usernames.push_back(username);
+            items.push_back(json_text(session, "displayName") + " (" + username + ")");
+            if (m_roster_view == 2 && username == m_selected_roster_user)
+                selected = static_cast<int>(items.size()) - 1;
+        }
+        if (m_roster_view == 2 && selected == 0) {
+            m_roster_view = 0;
+            m_selected_roster_user.clear();
+        }
+        m_suppress_callbacks = true;
+        m_roster_filter->set_items(items);
+        m_roster_filter->set_selected_index(selected);
+        m_suppress_callbacks = false;
+        m_break_btn->set_enabled(m_roster_view != 1);
+        m_logout_btn->set_enabled(m_roster_view != 1);
+    }
+
+    void apply_session(const nlohmann::json &session) {
+        m_connection_status.clear();
+
+        std::string selected_admission;
+        if (const RoomInfo *selected = find_room(m_selected_id))
+            selected_admission = selected->admission_id;
+        const auto previous_rooms = m_rooms;
+        std::vector<RoomInfo> updated_rooms;
+
+        nlohmann::json camera_list = m_api.cameras().value("cameras", nlohmann::json::array());
+        int next_id = 1;
+        int selected_id = -1;
+        if (session.contains("patients") && session["patients"].is_array()) {
+            for (const auto &assignment : session["patients"]) {
+                const std::string admission_id = json_text(assignment, "patientId");
+                if (admission_id.empty()) continue;
+                auto admission = m_api.admission(admission_id);
+                auto patient = m_api.patient(json_text(admission, "patientId"));
+
+                RoomInfo room;
+                room.id = next_id++;
+                room.admission_id = admission_id;
+                room.device_id = json_text(admission, "DeviceId");
+                room.patient_name = json_text(patient, "First") + " " + json_text(patient, "Last");
+                room.unit = "Assigned Admissions";
+                room.room_number = json_text(admission, "Location");
+                if (room.room_number.empty()) room.room_number = admission_id;
+                room.notes = json_text(admission, "Note");
+                room.status = admission.value("Active", true) ? RoomStatus::Monitoring : RoomStatus::Paused;
+                room.audio_muted = true;
+                room.feed_variant = room.id;
+
+                for (const auto &camera : camera_list) {
+                    const std::string numeric_id = camera.contains("id")
+                        ? std::to_string(camera["id"].get<int>()) : std::string();
+                    if (!room.device_id.empty()
+                        && (room.device_id == numeric_id
+                            || room.device_id == json_text(camera, "mac_address"))) {
+                        room.stream_url = json_text(camera, "rtsp_url");
+                        break;
+                    }
+                }
+                if (room.stream_url.empty() && !m_test_rtsp_urls.empty()) {
+                    const auto &urls = m_test_rtsp_urls[(room.id - 1) % m_test_rtsp_urls.size()];
+                    room.stream_url = urls.first;
+                    room.substream_url = urls.second;
+                }
+                if (!m_substream_url.empty() && room.substream_url.empty())
+                    room.substream_url = m_substream_url;
+                if (!m_all_rooms_url.empty())
+                    room.stream_url = m_all_rooms_url;
+                else if (!m_override_url.empty() && room.id == 1)
+                    room.stream_url = m_override_url;
+                for (const auto &previous : previous_rooms) {
+                    if (previous.admission_id == admission_id) {
+                        room.audio_muted = previous.audio_muted;
+                        room.talkback_active = previous.talkback_active;
+                        break;
+                    }
+                }
+                if (admission_id == selected_admission) selected_id = room.id;
+                updated_rooms.push_back(std::move(room));
+            }
+        }
+        m_rooms = std::move(updated_rooms);
+        m_next_id = next_id;
+        if (selected_id < 0 && !m_rooms.empty()) selected_id = m_rooms.front().id;
+        rebuild_unit_filter_items();
+        rebuild_room_views(selected_id);
     }
 
     RoomInfo *find_room(int id) {
@@ -1014,8 +1305,36 @@ private:
         m_status_bar->set_left(std::to_string(live) + " active feeds  ·  " +
                                std::to_string(shown_count) + " shown  ·  Layout: " + mode_name +
                                rtsp_info);
-        m_status_bar->set_right("Double-click any feed to spotlight  ·  Ctrl+T theme");
+        std::string right = m_connection_status;
+        if (right.empty() && !m_display_name.empty()) {
+            right = m_display_name + (m_supervisor ? "  ·  Supervisor" : "");
+            if (m_roster_view == 1) right += "  ·  All Active";
+            else if (m_roster_view == 2) right += "  ·  Roster: " + m_selected_roster_user;
+        }
+        if (right.empty()) right = "Double-click any feed to spotlight  ·  Ctrl+T theme";
+        m_status_bar->set_right(right);
     }
+
+    int m_refresh_seconds = 10;
+    ServerApi m_api;
+    std::vector<std::pair<std::string, std::string>> m_test_rtsp_urls;
+    std::string m_override_url;
+    std::string m_all_rooms_url;
+    std::string m_substream_url;
+    std::chrono::steady_clock::time_point m_next_refresh;
+    bool m_on_break = false;
+    bool m_supervisor = false;
+    std::string m_display_name;
+    std::string m_connection_status;
+    Window *m_login_window = nullptr;
+    Window *m_break_window = nullptr;
+    TextBox *m_username_box = nullptr;
+    TextBox *m_password_box = nullptr;
+    Label *m_login_error = nullptr;
+    Label *m_break_user_label = nullptr;
+    Button *m_login_button = nullptr;
+    ToolbarButton *m_break_btn = nullptr;
+    ToolbarButton *m_logout_btn = nullptr;
 
     std::vector<RoomInfo> m_rooms;
     int m_next_id = 1;
@@ -1034,7 +1353,11 @@ private:
     ToolbarButton *m_btn_grid_auto = nullptr;
     ToolbarButton *m_mute_all_btn = nullptr;
     ToolbarButton *m_theme_btn = nullptr;
+    Dropdown *m_roster_filter = nullptr;
     Dropdown *m_unit_filter = nullptr;
+    int m_roster_view = 0;
+    std::string m_selected_roster_user;
+    std::vector<std::string> m_roster_usernames;
     TextBox *m_search_box = nullptr;
 
     Label *m_room_count_lbl = nullptr;
@@ -1069,6 +1392,8 @@ int main(int argc, char **argv) {
     std::string all_rooms_url;
     std::string substream_url;
     std::string test_rtsp_list_path;
+    std::string config_path = SAFEWATCH_DEFAULT_CONFIG;
+    std::string server_override;
     int requested_rooms = 0;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -1084,8 +1409,18 @@ int main(int argc, char **argv) {
             test_rtsp_list_path = argv[++i];
         } else if (arg.rfind("--test-rtsp-list=", 0) == 0) {
             test_rtsp_list_path = arg.substr(std::string("--test-rtsp-list=").size());
+        } else if (arg == "--config" && i + 1 < argc) {
+            config_path = argv[++i];
+        } else if (arg.rfind("--config=", 0) == 0) {
+            config_path = arg.substr(std::string("--config=").size());
+        } else if (arg == "--server" && i + 1 < argc) {
+            server_override = argv[++i];
+        } else if (arg.rfind("--server=", 0) == 0) {
+            server_override = arg.substr(std::string("--server=").size());
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: safewatch [options]\n"
+                      << "  --config <file>               TOML server/client configuration\n"
+                      << "  --server <url>                Override server.url from the TOML config\n"
                       << "  --url, -u <rtsp_url>          Override stream URL for the first room\n"
                       << "  --all <rtsp_url>              Apply stream URL to all active rooms\n"
                       << "  --substream <rtsp_url>        Optional low-res grid substream URL\n"
@@ -1094,6 +1429,18 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
+
+    ClientConfig config;
+    try {
+        config = ClientConfig::load(config_path);
+    } catch (const std::exception &error) {
+        std::cerr << "SafeWatch error: " << error.what() << std::endl;
+        return 1;
+    }
+    if (!server_override.empty())
+        config.server_url = server_override;
+    if (test_rtsp_list_path.empty())
+        test_rtsp_list_path = config.rtsp_list_path;
 
     std::vector<std::pair<std::string, std::string>> test_rtsp_urls;
     if (!test_rtsp_list_path.empty()) {
@@ -1108,7 +1455,7 @@ int main(int argc, char **argv) {
         RtspStream::global_init();
         nanogui::init();
         {
-            ref<SafeWatchApp> app = new SafeWatchApp(override_url, all_rooms_url,
+            ref<SafeWatchApp> app = new SafeWatchApp(config, override_url, all_rooms_url,
                                                      substream_url, requested_rooms,
                                                      test_rtsp_urls);
             app->dec_ref();

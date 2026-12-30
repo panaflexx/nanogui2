@@ -1,0 +1,7 @@
+[server]
+url = "http://127.0.0.1:8080"
+timeout_seconds = 8
+
+[client]
+refresh_seconds = 10
+rtsp_list_path = "OPEN_RTSP_CAMS.txt"

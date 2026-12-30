@@ -30,6 +30,8 @@ struct RoomInfo {
     int feed_variant = 0;       ///< Visual framing variation for placeholder feeds
     std::string stream_url;     ///< Main (high-res) RTSP stream URL (used in Spotlight or when no substream)
     std::string substream_url;  ///< Optional low-res RTSP sub-stream URL (used in multi-tile Grid views)
+    std::string admission_id;
+    std::string device_id;
 };
 
 inline const char *status_label(RoomStatus s) {
@@ -72,28 +74,28 @@ inline std::vector<RoomInfo> make_sample_rooms() {
     return {
         {1, "Eleanor Vance", "ICU-North", "401",
          "High fall risk; bed exit alarm armed. Notify charge nurse immediately if attempting to stand.",
-         RoomStatus::Alert, false, false, 0, "rtsp://centauri-test03.local:554/camera", ""},
+         RoomStatus::Alert, false, false, 0, "rtsp://centauri-test03.local:554/camera", "", "", ""},
         {2, "Marcus Chen", "ICU-North", "402",
          "Post-op day 1 monitoring. Quiet hours requested; redirect verbally before escalating.",
-         RoomStatus::Monitoring, true, false, 1, "", ""},
+         RoomStatus::Monitoring, true, false, 1, "", "", "", ""},
         {3, "Dorothy Morales", "ICU-North", "404",
          "Continuous telemetry + IV line pull risk. Reassure by name via two-way audio.",
-         RoomStatus::Monitoring, true, false, 2, "", ""},
+         RoomStatus::Monitoring, true, false, 2, "", "", "", ""},
         {4, "Arthur Pendelton", "Med-Surg 4B", "412",
          "Mild sundowning after 18:00. Keep bedside light low; alert floor RN if leaving bed.",
-         RoomStatus::Monitoring, true, false, 3, "", ""},
+         RoomStatus::Monitoring, true, false, 3, "", "", "", ""},
         {5, "Hannah Okafor", "Med-Surg 4B", "415",
          "Privacy pause active during bedside physical therapy session.",
-         RoomStatus::Paused, true, false, 4, "", ""},
+         RoomStatus::Paused, true, false, 4, "", "", "", ""},
         {6, "Robert Kowalski", "Med-Surg 4B", "418",
          "Seizure precautions; padded rails up. Log any sustained tremor activity.",
-         RoomStatus::Monitoring, true, false, 5, "", ""},
+         RoomStatus::Monitoring, true, false, 5, "", "", "", ""},
         {7, "Evelyn Takahashi", "Neuro Step-Down", "305",
          "Impulsive ambulation risk; requires 1-assist walker. Remind to use call light.",
-         RoomStatus::Monitoring, true, false, 6, "", ""},
+         RoomStatus::Monitoring, true, false, 6, "", "", "", ""},
         {8, "Samuel Brooks", "Neuro Step-Down", "309",
          "Camera maintenance check scheduled; standby until feed reconnects.",
-         RoomStatus::Offline, true, false, 7, "", ""},
+         RoomStatus::Offline, true, false, 7, "", "", "", ""},
     };
 }
 

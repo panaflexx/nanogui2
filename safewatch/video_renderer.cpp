@@ -838,10 +838,6 @@ bool VideoTextureRenderer::upload_zero_copy(NVGcontext *ctx, VideoTextureSlot &s
             return false;
         }
 
-        if (!ensure_rgba_target(ctx, slot, w, h)) {
-            close_fds();
-            return false;
-        }
         if (!slot.tex_y) slot.tex_y = create_linear_tex_2d();
         if (!slot.tex_u) slot.tex_u = create_linear_tex_2d();
 
@@ -880,15 +876,27 @@ bool VideoTextureRenderer::upload_zero_copy(NVGcontext *ctx, VideoTextureSlot &s
             return false;
         }
 
+        while (glGetError() != GL_NO_ERROR) {}
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, slot.tex_y);
         m_interop->va_egl.gl_egl_image_target_tex2d(GL_TEXTURE_2D, img_y);
+        GLenum err_y = glGetError();
 
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, slot.tex_u);
         m_interop->va_egl.gl_egl_image_target_tex2d(GL_TEXTURE_2D, img_u);
+        GLenum err_u = glGetError();
+
+        if (err_y != GL_NO_ERROR || err_u != GL_NO_ERROR ||
+            !ensure_rgba_target(ctx, slot, w, h)) {
+            m_interop->va_egl.egl_destroy_image_khr(egl_dpy, img_y);
+            m_interop->va_egl.egl_destroy_image_khr(egl_dpy, img_u);
+            close_fds();
+            return false;
+        }
 
         run_yuv_shader(slot, w, h, true, frame.full_range, frame.bt709);
+        glFlush();
         slot.format = VideoPixelFormat::HwVAAPI;
 
         m_interop->va_egl.egl_destroy_image_khr(egl_dpy, img_y);

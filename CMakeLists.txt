@@ -1474,15 +1474,22 @@ if (NANOGUI_BUILD_EXAMPLES)
   endif()
 
   # ---- SafeWatch: multi-room patient monitoring console ----
+  find_package(CURL QUIET)
+  if (NOT CURL_FOUND)
+    message(FATAL_ERROR "safewatch: libcurl is required for server API access.")
+  endif()
   add_executable(safewatch_app
       safewatch/main.cpp
+      safewatch/client_config.cpp
+      safewatch/server_api.cpp
       safewatch/feed_grid.cpp
       safewatch/video_stream.cpp
       safewatch/video_renderer.cpp
       safewatch/audio_output.cpp)
   target_compile_definitions(safewatch_app PRIVATE
-      SAFEWATCH_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/safewatch/resources")
-  target_link_libraries(safewatch_app nanogui ${NANOGUI_LIBS})
+      SAFEWATCH_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/safewatch/resources"
+      SAFEWATCH_DEFAULT_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/safewatch/safewatch.toml")
+  target_link_libraries(safewatch_app nanogui CURL::libcurl ${NANOGUI_LIBS})
 
   # Optional FFmpeg (libavformat/libavcodec/libavutil) for hardware-accelerated
   # RTSP H.264/H.265 decoding on Linux (VAAPI/CUDA/Vulkan/V4L2M2M), Windows 11

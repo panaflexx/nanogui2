@@ -259,6 +259,7 @@ void FeedGridWidget::sync_streams() {
                     retire_stream(std::move(entry.pending_stream));
                 entry.pending_stream = std::make_unique<RtspStream>();
                 entry.pending_last_gen = 0;
+                entry.pending_started_at = glfwGetTime();
                 entry.pending_is_substream = d.is_sub;
                 entry.pending_stream->set_audio_enabled(false, 0);
                 entry.pending_stream->start(d.url);
@@ -302,6 +303,24 @@ void FeedGridWidget::upload_video_frames(NVGcontext *ctx) {
 
     for (auto &kv : m_streams) {
         RoomStreamEntry &entry = kv.second;
+
+        if (entry.pending_stream) {
+            const StreamState pending_state = entry.pending_stream->stats().state;
+            const double pending_age = glfwGetTime() - entry.pending_started_at;
+            if (pending_state == StreamState::Error || pending_age >= 5.0) {
+                const bool use_substream = entry.pending_is_substream;
+                m_video_renderer.destroy_slot(entry.tex_slot);
+                std::unique_ptr<RtspStream> old_stream = std::move(entry.stream);
+                entry.stream = std::move(entry.pending_stream);
+                entry.using_substream = use_substream;
+                entry.last_seen_gen = 0;
+                entry.pending_last_gen = 0;
+                entry.pending_started_at = 0.0;
+                retire_stream(std::move(old_stream));
+                audio_needs_sync = true;
+                continue;
+            }
+        }
 
         // 1. Check whether a make-before-break alternate stream has delivered its
         //    first decoded frame; if so, seamlessly promote it and retire the old one!
@@ -430,6 +449,8 @@ void FeedGridWidget::set_rooms(const std::vector<const RoomInfo *> &rooms) {
         compute_tiles(tmp, ch);
         float max_scroll = std::max(0.0f, ch - static_cast<float>(m_size.y()));
         m_scroll_y = std::clamp(m_scroll_y, 0.0f, max_scroll);
+        m_scroll_target_y = m_scroll_animating
+            ? std::clamp(m_scroll_target_y, 0.0f, max_scroll) : m_scroll_y;
     }
     if (any_anim_started || m_anim_seeded) {
         m_anim_last_t = now;
@@ -464,6 +485,8 @@ void FeedGridWidget::set_grid_mode(GridMode mode) {
         compute_tiles(tmp, ch);
         float max_scroll = std::max(0.0f, ch - static_cast<float>(m_size.y()));
         m_scroll_y = std::clamp(m_scroll_y, 0.0f, max_scroll);
+        m_scroll_target_y = m_scroll_animating
+            ? std::clamp(m_scroll_target_y, 0.0f, max_scroll) : m_scroll_y;
     }
     m_exiting_tiles.clear();
     sync_streams();
@@ -494,6 +517,8 @@ void FeedGridWidget::ensure_room_visible(int room_id) {
                                   bot - view_h + kGridPad);
         break;
     }
+    m_scroll_target_y = m_scroll_y;
+    m_scroll_animating = false;
     if (Screen *s = screen())
         s->redraw();
 }
@@ -1195,7 +1220,24 @@ void FeedGridWidget::draw(NVGcontext *ctx) {
     nvgFillColor(ctx, dark ? nvgRGBA(16, 19, 24, 255) : nvgRGBA(228, 232, 238, 255));
     nvgFill(ctx);
 
+    const double scroll_now = glfwGetTime();
+    if (m_scroll_animating) {
+        const float scroll_dt = m_scroll_last_t > 0.0
+            ? std::clamp(static_cast<float>(scroll_now - m_scroll_last_t), 0.0f, 0.05f)
+            : 0.0f;
+        const float blend = 1.0f - std::exp(-16.0f * scroll_dt);
+        m_scroll_y += (m_scroll_target_y - m_scroll_y) * blend;
+        if (std::abs(m_scroll_target_y - m_scroll_y) < 0.35f) {
+            m_scroll_y = m_scroll_target_y;
+            m_scroll_animating = false;
+        }
+    }
+    m_scroll_last_t = scroll_now;
+
     if (m_rooms.empty() && m_exiting_tiles.empty()) {
+        m_scroll_animating = false;
+        m_scroll_y = 0.0f;
+        m_scroll_target_y = 0.0f;
         set_anim_registered(false);
         nvgFontFace(ctx, "icons");
         nvgFontSize(ctx, 36.0f);
@@ -1348,8 +1390,8 @@ void FeedGridWidget::draw(NVGcontext *ctx) {
                   st.alpha, st.scale);
     }
 
-    // Drive ~60 FPS only while tiles are actively gliding/fading; relax immediately when settled.
-    set_anim_registered(any_animating);
+    // Drive ~60 FPS while tiles or scrolling are moving; relax immediately when settled.
+    set_anim_registered(any_animating || m_scroll_animating);
 
     // Overlay pill scrollbar when scrollable
     if (content_h > view_h + 1.0f) {
@@ -1456,9 +1498,13 @@ bool FeedGridWidget::scroll_event(const Vector2i &, const Vector2f &rel) {
     float max_scroll = std::max(0.0f, m_last_content_h - static_cast<float>(m_size.y()));
     if (max_scroll <= 0.0f)
         return false;
-    float next = std::clamp(m_scroll_y - rel.y() * 48.0f, 0.0f, max_scroll);
-    if (next != m_scroll_y) {
-        m_scroll_y = next;
+    if (!m_scroll_animating)
+        m_scroll_target_y = m_scroll_y;
+    float next = std::clamp(m_scroll_target_y - rel.y() * 72.0f, 0.0f, max_scroll);
+    if (next != m_scroll_target_y) {
+        m_scroll_target_y = next;
+        m_scroll_animating = true;
+        set_anim_registered(true);
         if (Screen *s = screen())
             s->redraw();
         return true;

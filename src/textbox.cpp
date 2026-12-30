@@ -29,6 +29,7 @@ TextBox::TextBox(Widget *parent, const std::string &value,
       m_editable(true),
       m_spinnable(false),
       m_committed(true),
+      m_password_mode(false),
       m_value(value),
       m_default_value(""),
       m_alignment(Alignment::Left),
@@ -70,8 +71,11 @@ Vector2i TextBox::preferred_size(NVGcontext *ctx) const {
     if (m_min_size.y() > 0)
         control_h = std::max(control_h, m_min_size.y());
 
+    const std::string measured_value = m_password_mode
+        ? std::string(m_value.size(), '*') : m_value;
+
     // Every input below feeds the measured result, so all of them are in the key.
-    TextSizeCache::Key key{m_value + '\x1f' + m_placeholder + '\x1f' + m_units,
+    TextSizeCache::Key key{measured_value + '\x1f' + m_placeholder + '\x1f' + m_units,
                            font_size(), m_units_image, m_theme.get(),
                            m_theme ? m_theme->generation() : 0,
                            m_spinnable ? 1 : 0, m_min_size};
@@ -92,7 +96,7 @@ Vector2i TextBox::preferred_size(NVGcontext *ctx) const {
     }
     float sw = m_spinnable ? 14.f : 0.f;
 
-    float ts = nvgTextBounds(ctx, 0, 0, m_value.c_str(), nullptr, nullptr);
+    float ts = nvgTextBounds(ctx, 0, 0, measured_value.c_str(), nullptr, nullptr);
     if (!m_placeholder.empty()) {
         float ps = nvgTextBounds(ctx, 0, 0, m_placeholder.c_str(), nullptr, nullptr);
         ts = std::max(ts, ps);
@@ -258,20 +262,25 @@ void TextBox::draw(NVGcontext* ctx) {
     Vector2i old_draw_pos(draw_pos);
     draw_pos.x() += m_text_offset;
 
+    const std::string display_value = m_password_mode
+        ? std::string(m_value.size(), '*') : m_value;
+    const std::string display_temp = m_password_mode
+        ? std::string(m_value_temp.size(), '*') : m_value_temp;
+
     if (m_committed) {
-        nvgText(ctx, draw_pos.x(), draw_pos.y(), m_value.empty() ? m_placeholder.c_str() : m_value.c_str(), nullptr);
+        nvgText(ctx, draw_pos.x(), draw_pos.y(), display_value.empty() ? m_placeholder.c_str() : display_value.c_str(), nullptr);
     } else {
         const int max_glyphs = 1024;
         NVGglyphPosition glyphs[max_glyphs];
         float text_bound[4];
-        nvgTextBounds(ctx, draw_pos.x(), draw_pos.y(), m_value_temp.c_str(),
+        nvgTextBounds(ctx, draw_pos.x(), draw_pos.y(), display_temp.c_str(),
                       nullptr, text_bound);
         float lineh = text_bound[3] - text_bound[1];
 
         // find cursor positions
         int nglyphs =
             nvgTextGlyphPositions(ctx, draw_pos.x(), draw_pos.y(),
-                                  m_value_temp.c_str(), nullptr, glyphs, max_glyphs);
+                                  display_temp.c_str(), nullptr, glyphs, max_glyphs);
         update_cursor(ctx, text_bound[2], glyphs, nglyphs);
 
         // compute text offset
@@ -287,12 +296,12 @@ void TextBox::draw(NVGcontext* ctx) {
 
         draw_pos.x() = old_draw_pos.x() + m_text_offset;
 
-        nvgTextBounds(ctx, draw_pos.x(), draw_pos.y(), m_value_temp.c_str(),
+        nvgTextBounds(ctx, draw_pos.x(), draw_pos.y(), display_temp.c_str(),
                       nullptr, text_bound);
 
         // recompute cursor positions
         nglyphs = nvgTextGlyphPositions(ctx, draw_pos.x(), draw_pos.y(),
-                m_value_temp.c_str(), nullptr, glyphs, max_glyphs);
+                display_temp.c_str(), nullptr, glyphs, max_glyphs);
 
         // draw selection behind text so selected characters remain crisp
         if (m_cursor_pos > kNoCursor && m_selection_pos > kNoCursor) {
@@ -314,7 +323,7 @@ void TextBox::draw(NVGcontext* ctx) {
 
         // draw text with offset
         nvgFillColor(ctx, text_color);
-        nvgText(ctx, draw_pos.x(), draw_pos.y(), m_value_temp.c_str(), nullptr);
+        nvgText(ctx, draw_pos.x(), draw_pos.y(), display_temp.c_str(), nullptr);
 
         if (m_cursor_pos > kNoCursor) {
             float caretx = cursor_index_to_position(m_cursor_pos, text_bound[2], glyphs, nglyphs);

@@ -45,6 +45,18 @@ extern "C" {
 #  include <netdb.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
+#  if defined(__linux__)
+#    include <dlfcn.h>
+#    include <sys/ioctl.h>
+#    include <sys/mman.h>
+#    include <unistd.h>
+#    if defined(__has_include)
+#      if __has_include(<linux/dma-buf.h>)
+#        include <linux/dma-buf.h>
+#        define SAFEWATCH_HAS_LINUX_DMABUF_H 1
+#      endif
+#    endif
+#  endif
 #endif
 
 namespace safewatch {
@@ -227,23 +239,32 @@ int avio_interrupt_cb(void *opaque) {
 
 struct HwFormatChoice {
     AVPixelFormat hw_pix_fmt = AV_PIX_FMT_NONE;
-    bool tried_hw = false;
+    bool last_returned_hw = false;
+    int hw_init_failures = 0;
     bool fell_back_to_sw = false;
 };
 
 AVPixelFormat get_hw_format_cb(AVCodecContext *ctx, const AVPixelFormat *pix_fmts) {
     auto *choice = static_cast<HwFormatChoice *>(ctx->opaque);
-    if (choice && choice->hw_pix_fmt != AV_PIX_FMT_NONE && !choice->tried_hw) {
+    if (choice && choice->hw_pix_fmt != AV_PIX_FMT_NONE && choice->hw_init_failures < 4) {
         for (const AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
             if (*p == choice->hw_pix_fmt) {
-                choice->tried_hw = true;
+                // Note: FFmpeg's ff_get_format() removes a failed hw_pix_fmt from
+                // pix_fmts before retrying within the same negotiation, while
+                // subsequent SPS/IDR reinits offer hw_pix_fmt again.
+                choice->last_returned_hw = true;
                 return *p;
             }
         }
     }
     // Fall back to a planar software format supported by our GPU shader.
-    if (choice)
+    if (choice) {
+        if (choice->last_returned_hw) {
+            ++choice->hw_init_failures;
+            choice->last_returned_hw = false;
+        }
         choice->fell_back_to_sw = true;
+    }
     for (const AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
         if (*p == AV_PIX_FMT_NV12 || *p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_YUVJ420P)
             return *p;
@@ -344,6 +365,317 @@ bool pack_video_frame(const AVFrame *src, VideoFrame &dst, uint64_t generation) 
 
     return false;
 }
+
+bool row_all_u8(const uint8_t *row, int len, uint8_t val) {
+    const uint64_t pat = 0x0101010101010101ULL * static_cast<uint64_t>(val);
+    int i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, row + i, sizeof(v));
+        if (v != pat)
+            return false;
+    }
+    for (; i < len; ++i) {
+        if (row[i] != val)
+            return false;
+    }
+    return true;
+}
+
+/// Detect a solid neutral-gray (Y=0x80, U=0x80, V=0x80) decode-error placeholder
+/// frame in CPU-staged planar NV12/YUV420P memory. Normal frames exit on the
+/// first probe sample (~few ns); full-plane verification runs only when all
+/// interior probes hit exact 0x80.
+bool is_planar_neutral_gray(const VideoFrame &vf) {
+    if (vf.format != VideoPixelFormat::NV12 && vf.format != VideoPixelFormat::YUV420P)
+        return false;
+    const int w = vf.width;
+    const int h = vf.height;
+    if (w <= 0 || h <= 0 || vf.plane_y.size() < static_cast<size_t>(w) * h)
+        return false;
+
+    for (int iy = 0; iy < 4; ++iy) {
+        const int y = (h * (2 * iy + 1)) / 8;
+        const uint8_t *row = vf.plane_y.data() + static_cast<size_t>(y) * w;
+        for (int ix = 0; ix < 4; ++ix) {
+            const int x = (w * (2 * ix + 1)) / 8;
+            if (row[x] != 0x80)
+                return false;
+        }
+    }
+
+    if (!row_all_u8(vf.plane_y.data(), static_cast<int>(vf.plane_y.size()), 0x80))
+        return false;
+    if (!vf.plane_u.empty() &&
+        !row_all_u8(vf.plane_u.data(), static_cast<int>(vf.plane_u.size()), 0x80))
+        return false;
+    if (vf.format == VideoPixelFormat::YUV420P && !vf.plane_v.empty() &&
+        !row_all_u8(vf.plane_v.data(), static_cast<int>(vf.plane_v.size()), 0x80))
+        return false;
+    return true;
+}
+
+#if defined(__linux__)
+bool row_all_u16(const uint8_t *row, int samples, uint16_t val) {
+    const uint16_t vals[4] = {val, val, val, val};
+    uint64_t pat = 0;
+    std::memcpy(&pat, vals, sizeof(pat));
+    const int bytes = samples * 2;
+    int i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, row + i, sizeof(v));
+        if (v != pat)
+            return false;
+    }
+    for (; i + 2 <= bytes; i += 2) {
+        uint16_t s = 0;
+        std::memcpy(&s, row + i, sizeof(s));
+        if (s != val)
+            return false;
+    }
+    return true;
+}
+
+enum class VaapiSurfaceCheck {
+    Ok = 0,       ///< Synced cleanly and contains real decoded picture data
+    SyncError,    ///< vaSyncSurface returned a VA error (e.g. decoding error)
+    NeutralGray   ///< Driver replaced a damaged frame with solid neutral gray
+};
+
+struct VaDrmPrimeDescLocal {
+    uint32_t fourcc;
+    uint32_t width;
+    uint32_t height;
+    uint32_t num_objects;
+    struct {
+        int fd;
+        uint32_t size;
+        uint64_t drm_format_modifier;
+    } objects[4];
+    uint32_t num_layers;
+    struct {
+        uint32_t drm_format;
+        uint32_t num_planes;
+        uint32_t object_index[4];
+        uint32_t offset[4];
+        uint32_t pitch[4];
+    } layers[4];
+};
+
+#ifndef SAFEWATCH_HAS_LINUX_DMABUF_H
+struct dma_buf_sync {
+    uint64_t flags;
+};
+#  define DMA_BUF_SYNC_READ  (1ULL << 0)
+#  define DMA_BUF_SYNC_START (0ULL << 2)
+#  define DMA_BUF_SYNC_END   (1ULL << 2)
+#  define DMA_BUF_IOCTL_SYNC _IOW('b', 0, struct dma_buf_sync)
+#endif
+
+/// Synchronize a decoded VA-API surface on the decode worker thread (as required
+/// before reading an exported DMA-BUF and to keep stateful decoders from stalling
+/// the UI/GL thread) and detect damaged frames:
+///   1. Reject surfaces where vaSyncSurface() returns a VA error.
+///   2. On linear DMA-BUF surfaces (e.g. Qualcomm Iris VA-API, which replaces
+///      damaged V4L2 frames with solid 0x80/0x8000 neutral gray and resets the
+///      surface status to VA_STATUS_SUCCESS), fast-probe the mapped buffer so
+///      gray error-replacement frames are dropped instead of flashing onscreen.
+/// Sets `allow_linear_probe` to false once a driver is seen using tiled surfaces
+/// or lacking PRIME2 export so tiled Intel/AMD GPUs pay zero extra export cost.
+VaapiSurfaceCheck validate_vaapi_surface(const AVFrame *src, bool &allow_linear_probe) {
+    struct VaCheckApi {
+        int (*va_sync)(void *dpy, uint32_t surface) = nullptr;
+        int (*va_export)(void *dpy, uint32_t surface, uint32_t mem_type,
+                         uint32_t flags, void *descriptor) = nullptr;
+    };
+    static const VaCheckApi api = []() {
+        VaCheckApi a;
+        void *libva = dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL);
+        if (libva) {
+            a.va_sync   = reinterpret_cast<decltype(a.va_sync)>(dlsym(libva, "vaSyncSurface"));
+            a.va_export = reinterpret_cast<decltype(a.va_export)>(dlsym(libva, "vaExportSurfaceHandle"));
+        }
+        return a;
+    }();
+
+    if (!src || !src->hw_frames_ctx)
+        return VaapiSurfaceCheck::Ok;
+    auto *frames_ctx = reinterpret_cast<AVHWFramesContext *>(src->hw_frames_ctx->data);
+    if (!frames_ctx || !frames_ctx->device_ctx || !frames_ctx->device_ctx->hwctx)
+        return VaapiSurfaceCheck::Ok;
+    void *va_dpy = *reinterpret_cast<void *const *>(frames_ctx->device_ctx->hwctx);
+    uint32_t surface_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src->data[3]));
+    if (!va_dpy || surface_id == 0xFFFFFFFFu)
+        return VaapiSurfaceCheck::Ok;
+
+    if (api.va_sync) {
+        if (api.va_sync(va_dpy, surface_id) != 0)
+            return VaapiSurfaceCheck::SyncError;
+    }
+
+    if (!allow_linear_probe || !api.va_export || src->width <= 0 || src->height <= 0)
+        return VaapiSurfaceCheck::Ok;
+
+    constexpr uint32_t kVaExportReadOnly       = 0x0001u;
+    constexpr uint32_t kVaExportSeparateLayers = 0x0004u;
+    constexpr uint32_t kVaMemTypeDrmPrime2     = 0x40000000u;
+    constexpr uint32_t kFourccR8   = ('R') | ('8' << 8) | (' ' << 16) | (' ' << 24);
+    constexpr uint32_t kFourccGR88 = ('G') | ('R' << 8) | ('8' << 16) | ('8' << 24);
+    constexpr uint32_t kFourccR16  = ('R') | ('1' << 8) | ('6' << 16) | (' ' << 24);
+    constexpr uint32_t kFourccGR32 = ('G') | ('R' << 8) | ('3' << 16) | ('2' << 24);
+
+    VaDrmPrimeDescLocal desc{};
+    for (int i = 0; i < 4; ++i)
+        desc.objects[i].fd = -1;
+
+    int rc = api.va_export(va_dpy, surface_id, kVaMemTypeDrmPrime2,
+                           kVaExportReadOnly | kVaExportSeparateLayers, &desc);
+    if (rc != 0) {
+        // VA_STATUS_ERROR_FLAG_NOT_SUPPORTED (0x11), UNIMPLEMENTED (0x14),
+        // or UNSUPPORTED_MEMORY_TYPE (0x24): stop probing for this session.
+        if (rc == 0x11 || rc == 0x14 || rc == 0x24)
+            allow_linear_probe = false;
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    auto close_fds = [&]() {
+        for (uint32_t i = 0; i < desc.num_objects && i < 4; ++i) {
+            if (desc.objects[i].fd >= 0) {
+                ::close(desc.objects[i].fd);
+                desc.objects[i].fd = -1;
+            }
+        }
+    };
+
+    if (desc.num_layers < 2 || desc.num_objects == 0) {
+        close_fds();
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    const bool is_nv12 = (desc.layers[0].drm_format == kFourccR8 &&
+                          desc.layers[1].drm_format == kFourccGR88);
+    const bool is_p010 = (desc.layers[0].drm_format == kFourccR16 &&
+                          desc.layers[1].drm_format == kFourccGR32);
+    if (!is_nv12 && !is_p010) {
+        close_fds();
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    const uint32_t obj0_idx = desc.layers[0].object_index[0];
+    const uint32_t obj1_idx = desc.layers[1].object_index[0];
+    if (obj0_idx >= desc.num_objects || obj1_idx >= desc.num_objects) {
+        close_fds();
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    const auto &obj0 = desc.objects[obj0_idx];
+    const auto &obj1 = desc.objects[obj1_idx];
+    // Tiled modifiers (Intel/AMD): skip linear CPU inspection permanently for this session.
+    if (obj0.drm_format_modifier != 0 || obj1.drm_format_modifier != 0) {
+        allow_linear_probe = false;
+        close_fds();
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    const int w = src->width;
+    const int h = src->height;
+    const int cw = (w + 1) / 2;
+    const int ch = (h + 1) / 2;
+    const uint32_t y_off   = desc.layers[0].offset[0];
+    const uint32_t y_pitch = desc.layers[0].pitch[0];
+    const uint32_t u_off   = desc.layers[1].offset[0];
+    const uint32_t u_pitch = desc.layers[1].pitch[0];
+    const uint32_t y_row_bytes = static_cast<uint32_t>(w) * (is_p010 ? 2u : 1u);
+    const uint32_t u_row_bytes = static_cast<uint32_t>(cw * 2) * (is_p010 ? 2u : 1u);
+
+    if (obj0.fd < 0 || obj0.size == 0 || y_pitch < y_row_bytes ||
+        static_cast<uint64_t>(y_off) + static_cast<uint64_t>(y_pitch) * h > obj0.size ||
+        obj1.fd < 0 || obj1.size == 0 || u_pitch < u_row_bytes ||
+        static_cast<uint64_t>(u_off) + static_cast<uint64_t>(u_pitch) * ch > obj1.size) {
+        close_fds();
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    void *map0 = ::mmap(nullptr, obj0.size, PROT_READ, MAP_SHARED, obj0.fd, 0);
+    if (map0 == MAP_FAILED) {
+        close_fds();
+        return VaapiSurfaceCheck::Ok;
+    }
+
+    dma_buf_sync sync_req{};
+    sync_req.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+    ::ioctl(obj0.fd, DMA_BUF_IOCTL_SYNC, &sync_req);
+
+    const auto *base0 = static_cast<const uint8_t *>(map0);
+    bool neutral = true;
+
+    // 1. Fast 4x4 interior Y-plane probe (normal video exits on the very first pixel).
+    for (int iy = 0; iy < 4 && neutral; ++iy) {
+        const int y = (h * (2 * iy + 1)) / 8;
+        const uint8_t *row = base0 + y_off + static_cast<size_t>(y) * y_pitch;
+        for (int ix = 0; ix < 4; ++ix) {
+            const int x = (w * (2 * ix + 1)) / 8;
+            if (is_p010) {
+                uint16_t s = 0;
+                std::memcpy(&s, row + static_cast<size_t>(x) * 2, sizeof(s));
+                if (s != 0x8000u) {
+                    neutral = false;
+                    break;
+                }
+            } else {
+                if (row[x] != 0x80u) {
+                    neutral = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Full-plane verification only when all 16 probes hit exact neutral gray.
+    if (neutral) {
+        for (int y = 0; y < h && neutral; ++y) {
+            const uint8_t *row = base0 + y_off + static_cast<size_t>(y) * y_pitch;
+            if (is_p010 ? !row_all_u16(row, w, 0x8000u) : !row_all_u8(row, w, 0x80u))
+                neutral = false;
+        }
+    }
+
+    if (neutral && obj1_idx == obj0_idx) {
+        for (int y = 0; y < ch && neutral; ++y) {
+            const uint8_t *row = base0 + u_off + static_cast<size_t>(y) * u_pitch;
+            if (is_p010 ? !row_all_u16(row, cw * 2, 0x8000u) : !row_all_u8(row, cw * 2, 0x80u))
+                neutral = false;
+        }
+    }
+
+    sync_req.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ::ioctl(obj0.fd, DMA_BUF_IOCTL_SYNC, &sync_req);
+    ::munmap(map0, obj0.size);
+
+    if (neutral && obj1_idx != obj0_idx) {
+        void *map1 = ::mmap(nullptr, obj1.size, PROT_READ, MAP_SHARED, obj1.fd, 0);
+        if (map1 == MAP_FAILED) {
+            close_fds();
+            return VaapiSurfaceCheck::Ok;
+        }
+        sync_req.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+        ::ioctl(obj1.fd, DMA_BUF_IOCTL_SYNC, &sync_req);
+        const auto *base1 = static_cast<const uint8_t *>(map1);
+        for (int y = 0; y < ch && neutral; ++y) {
+            const uint8_t *row = base1 + u_off + static_cast<size_t>(y) * u_pitch;
+            if (is_p010 ? !row_all_u16(row, cw * 2, 0x8000u) : !row_all_u8(row, cw * 2, 0x80u))
+                neutral = false;
+        }
+        sync_req.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        ::ioctl(obj1.fd, DMA_BUF_IOCTL_SYNC, &sync_req);
+        ::munmap(map1, obj1.size);
+    }
+
+    close_fds();
+    return neutral ? VaapiSurfaceCheck::NeutralGray : VaapiSurfaceCheck::Ok;
+}
+#endif
 
 /// Wrap a hardware AVFrame (D3D11, VAAPI, or CUDA) as a ref-counted zero-copy
 /// VideoFrame without downloading pixels to CPU RAM.
@@ -807,6 +1139,34 @@ void RtspStream::worker_loop(std::string url) {
                             hw_choice.hw_pix_fmt = cfg->pix_fmt;
                             c->hw_device_ctx = av_buffer_ref(shared_hw().device_ctx);
                             c->extra_hw_frames = 6; // Headroom for 1-2 ref-counted zero-copy frames across 20 streams
+                            c->hwaccel_flags |= AV_HWACCEL_FLAG_IGNORE_LEVEL;
+                            // Many IP cameras (e.g. Ubiquiti) advertise H.264 Baseline (profile 66)
+                            // without constraint_set1_flag, which VA-API drivers reject unless
+                            // profile mismatch is allowed (they advertise Constrained Baseline / Main / High).
+                            if (c->codec_id == AV_CODEC_ID_H264) {
+#ifdef AV_PROFILE_H264_BASELINE
+                                constexpr int kProfH264Baseline = AV_PROFILE_H264_BASELINE;
+                                constexpr int kProfH264Extended = AV_PROFILE_H264_EXTENDED;
+                                constexpr int kProfUnknown      = AV_PROFILE_UNKNOWN;
+#else
+                                constexpr int kProfH264Baseline = FF_PROFILE_H264_BASELINE;
+                                constexpr int kProfH264Extended = FF_PROFILE_H264_EXTENDED;
+                                constexpr int kProfUnknown      = FF_PROFILE_UNKNOWN;
+#endif
+                                const int prof = vstream->codecpar->profile;
+                                const auto pix = static_cast<AVPixelFormat>(vstream->codecpar->format);
+                                const bool is_8bit_420_or_unknown =
+                                    (pix == AV_PIX_FMT_NONE ||
+                                     pix == AV_PIX_FMT_YUV420P ||
+                                     pix == AV_PIX_FMT_YUVJ420P ||
+                                     pix == AV_PIX_FMT_NV12);
+                                const bool is_baseline_or_unknown =
+                                    (prof == kProfH264Baseline ||
+                                     prof == kProfH264Extended ||
+                                     prof == kProfUnknown);
+                                if (is_8bit_420_or_unknown && is_baseline_or_unknown)
+                                    c->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
+                            }
                             c->opaque = &hw_choice;
                             c->get_format = get_hw_format_cb;
                             active_hw_name = shared_hw().name;
@@ -904,6 +1264,10 @@ void RtspStream::worker_loop(std::string url) {
         int fps_frames = 0;
         bool got_first_frame = false;
         int last_pub_bars = -1;
+        int consecutive_corrupt = 0;
+#if defined(__linux__)
+        bool vaapi_probe_linear = true;
+#endif
 
         QualityTracker quality;
         if (vstream->avg_frame_rate.num > 0 && vstream->avg_frame_rate.den > 0)
@@ -1014,6 +1378,59 @@ void RtspStream::worker_loop(std::string url) {
                     break;
 
                 bool frame_is_hw = (frame->hw_frames_ctx != nullptr);
+                if (frame_is_hw) {
+                    hw_choice.hw_init_failures = 0;
+                    hw_choice.last_returned_hw = false;
+                }
+                const bool corrupt = ((frame->flags & AV_FRAME_FLAG_CORRUPT) != 0) ||
+                                     (frame->decode_error_flags != 0);
+
+                auto record_dropped_frame = [&]() {
+                    auto now = SteadyClock::now();
+                    quality.record_error(now);
+                    double qdt = std::chrono::duration<double>(now - quality_pub_t0).count();
+                    bool bars_changed = (quality.displayed_bars != last_pub_bars);
+                    if (got_first_frame && (qdt >= 0.25 || bars_changed)) {
+                        std::lock_guard<std::mutex> lock(m_stats_mutex);
+                        m_stats.signal_bars = quality.displayed_bars;
+                        m_stats.jitter_ms = static_cast<float>(quality.jitter_ewma_ms);
+                        m_stats.drops_5s = quality.drops_5s();
+                        m_stats.max_gap_ms = quality.max_gap_ms();
+                        last_pub_bars = quality.displayed_bars;
+                        quality_pub_t0 = now;
+                    }
+                };
+
+                // Drop FFmpeg-flagged corrupt frames (pre-IDR startup frames or
+                // transient packet-loss bursts) so the UI holds the last clean
+                // frame instead of flashing damaged output. Keep a bounded
+                // safety valve so a camera with a permanent benign header flag
+                // cannot freeze indefinitely (neutral-gray frames are still
+                // rejected unconditionally below).
+                if (corrupt) {
+                    ++consecutive_corrupt;
+                    if (!got_first_frame || consecutive_corrupt <= 45) {
+                        record_dropped_frame();
+                        av_frame_unref(frame);
+                        continue;
+                    }
+                } else {
+                    consecutive_corrupt = 0;
+                }
+
+#if defined(__linux__)
+                // Sync VA-API surfaces on this decode thread and drop surfaces
+                // that failed decoding or were replaced with neutral gray by the
+                // hardware driver (e.g. Qualcomm Iris VA-API).
+                if (frame_is_hw && frame->format == AV_PIX_FMT_VAAPI) {
+                    if (validate_vaapi_surface(frame, vaapi_probe_linear) != VaapiSurfaceCheck::Ok) {
+                        record_dropped_frame();
+                        av_frame_unref(frame);
+                        continue;
+                    }
+                }
+#endif
+
                 uint64_t next_gen = m_generation.load(std::memory_order_relaxed) + 1;
                 bool packed = false;
 
@@ -1029,6 +1446,7 @@ void RtspStream::worker_loop(std::string url) {
                     if (frame_is_hw) {
                         av_frame_unref(sw_frame);
                         if (av_hwframe_transfer_data(sw_frame, frame, 0) < 0) {
+                            record_dropped_frame();
                             av_frame_unref(frame);
                             continue;
                         }
@@ -1040,11 +1458,18 @@ void RtspStream::worker_loop(std::string url) {
                     packed = pack_video_frame(usable, staging, next_gen);
                 }
 
+                // Also filter neutral-gray error-replacement frames on CPU-staged
+                // paths (VA-API SW transfer fallback, V4L2M2M, Vulkan, D3D11/CUDA
+                // fallback, etc.).
+                if (packed && !staging.is_hw_zero_copy() && is_planar_neutral_gray(staging)) {
+                    record_dropped_frame();
+                    av_frame_unref(frame);
+                    continue;
+                }
+
                 if (packed) {
                     const int fw = staging.width;
                     const int fh = staging.height;
-                    const bool corrupt = ((frame->flags & AV_FRAME_FLAG_CORRUPT) != 0) ||
-                                         (frame->decode_error_flags != 0);
                     const bool has_pts = (tb_sec > 0.0 && frame->best_effort_timestamp != AV_NOPTS_VALUE);
                     const double pts_sec = has_pts ? (frame->best_effort_timestamp * tb_sec) : 0.0;
 

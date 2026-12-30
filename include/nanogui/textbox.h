@@ -50,6 +50,12 @@ public:
     bool spinnable() const { return m_spinnable; }
     void set_spinnable(bool spinnable) { m_spinnable = spinnable; }
 
+    bool password_mode() const { return m_password_mode; }
+    void set_password_mode(bool enabled) {
+        m_password_mode = enabled;
+        propagate_cache_dirty();
+    }
+
     const std::string &value() const { return m_value; }
     void set_value(const std::string &value) {
         m_value = value;
@@ -144,6 +150,7 @@ protected:
     bool m_editable;
     bool m_spinnable;
     bool m_committed;
+    bool m_password_mode;
     /// Memoized preferred_size() text measurement (see TextSizeCache).
     mutable TextSizeCache m_size_cache;
 
