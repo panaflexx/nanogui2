@@ -631,15 +631,12 @@ private:
             if (RoomInfo *r = find_room(m_selected_id)) {
                 if (on) {
                     for (RoomInfo &other : m_rooms) {
-                        if (other.id != r->id) {
+                        if (other.id != r->id)
                             other.audio_muted = true;
-                            other.talkback_active = false;
-                        }
                     }
                     r->audio_muted = false;
                 } else {
                     r->audio_muted = true;
-                    r->talkback_active = false;
                 }
                 sync_detail_actions(*r);
                 m_grid->sync_audio();
@@ -707,15 +704,12 @@ private:
                 bool unmuting = r->audio_muted;
                 if (unmuting) {
                     for (RoomInfo &other : m_rooms) {
-                        if (other.id != r->id) {
+                        if (other.id != r->id)
                             other.audio_muted = true;
-                            other.talkback_active = false;
-                        }
                     }
                     r->audio_muted = false;
                 } else {
                     r->audio_muted = true;
-                    r->talkback_active = false;
                 }
                 if (m_selected_id != room_id)
                     select_room(room_id, false, false);
@@ -1432,10 +1426,8 @@ private:
     }
 
     void mute_all_rooms() {
-        for (RoomInfo &r : m_rooms) {
+        for (RoomInfo &r : m_rooms)
             r.audio_muted = true;
-            r.talkback_active = false;
-        }
         if (const RoomInfo *r = find_room(m_selected_id))
             sync_detail_actions(*r);
         m_grid->sync_audio();

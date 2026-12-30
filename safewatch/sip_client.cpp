@@ -51,6 +51,7 @@ struct SipClient::Engine {
     bool initialized = false;
     int initialization_error = 0;
     bool verify_server = false;
+    bool ipv6 = false;
 
     struct mqueue *commands = nullptr;
     struct ua *agent = nullptr;
@@ -73,9 +74,10 @@ struct SipClient::Engine {
         return state;
     }
 
-    void ensure_started(bool verify = false) {
+    void ensure_started(bool verify = false, bool use_ipv6 = false) {
         if (!thread.joinable()) {
             verify_server = verify;
+            ipv6 = use_ipv6;
             thread = std::thread(&Engine::run, this);
         }
 
@@ -112,7 +114,8 @@ struct SipClient::Engine {
         account_config.destination = "sip:" + extension + "@" + server + ":"
             + std::to_string(port);
 
-        ensure_started(config.boolean("verify_server", false));
+        ensure_started(config.boolean("verify_server", false),
+                       server.find(':') != std::string::npos);
         set_state(State::Connecting);
         try {
             post(Command::Type::Start, std::move(account_config));
@@ -275,6 +278,8 @@ struct SipClient::Engine {
                 "audio_player\t" + audio_module + ",default\n"
                 "audio_source\t" + audio_module + ",default\n"
                 "audio_alert\t" + audio_module + ",default\n"
+                "net_af\t" + (ipv6 ? "ipv6\n" : "ipv4\n") +
+                "dns_getaddrinfo\tyes\n"
                 "sip_verify_server\t" + (verify_server ? "yes\n" : "no\n");
             error = conf_configure_buf(reinterpret_cast<const uint8_t *>(config.data()),
                                        config.size());
