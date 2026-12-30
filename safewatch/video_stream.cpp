@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 
@@ -844,7 +845,10 @@ std::string av_err_str(int errnum) {
 void RtspStream::global_init() {
     static std::once_flag once;
     std::call_once(once, []() {
-        av_log_set_level(AV_LOG_ERROR);
+        av_log_set_level(AV_LOG_QUIET);
+#if defined(__linux__)
+        unsetenv("IRIS_VAAPI_DEBUG");
+#endif
         avformat_network_init();
         shared_hw().ensure_probed();
     });

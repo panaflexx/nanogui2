@@ -196,10 +196,12 @@ public:
     SafeWatchApp(ClientConfig config,
                  const std::string &override_url, const std::string &all_rooms_url,
                  const std::string &substream_url, int requested_rooms,
-                 const std::vector<std::pair<std::string, std::string>> &test_rtsp_urls)
+                 const std::vector<std::pair<std::string, std::string>> &test_rtsp_urls,
+                 bool client_mode)
         : Screen(Vector2i(1380, 860), "SafeWatch — Patient Room Monitoring"),
           m_refresh_seconds(config.refresh_seconds),
           m_api(std::move(config)),
+          m_client_mode(client_mode),
           m_test_rtsp_urls(test_rtsp_urls),
           m_override_url(override_url),
           m_all_rooms_url(all_rooms_url),
@@ -209,8 +211,6 @@ public:
         // Clinical monitoring consoles default to Dark mode to reduce eye strain
         set_theme_mode(ThemeMode::Dark);
         m_theme->m_split_divider_width = 2;
-
-        (void)requested_rooms;
 
         auto *root_flex = new FlexLayout(FlexDirection::Column,
                                          JustifyContent::FlexStart,
@@ -223,12 +223,23 @@ public:
         m_status_bar = new StatusBar(window);
         root_flex->set_flex_item(m_status_bar, FlexLayout::FlexItem(0.0f, 0.0f, 28));
 
+        if (m_client_mode) {
+            populate_client_rooms(requested_rooms);
+            m_break_btn->set_visible(false);
+            m_logout_btn->set_visible(false);
+        }
+
         rebuild_unit_filter_items();
         rebuild_room_views(m_rooms.empty() ? -1 : m_rooms.front().id);
         sync_theme_colors();
         perform_layout();
         build_session_windows();
-        show_login();
+        if (m_client_mode) {
+            m_login_window->set_visible(false);
+            m_break_window->set_visible(false);
+        } else {
+            show_login();
+        }
     }
 
     ~SafeWatchApp() override {
@@ -653,6 +664,8 @@ private:
             if (RoomInfo *r = find_room(m_selected_id)) {
                 try {
                     if (on) {
+                        if (!m_api.authenticated())
+                            throw std::runtime_error("talk requires a server session");
                         m_sip.start(m_api.speaker_config(1));
                         for (RoomInfo &other : m_rooms) {
                             if (other.id != r->id) {
@@ -1221,17 +1234,18 @@ private:
             return;
         }
 
-        m_add_room_btn->set_visible(m_supervisor);
-        m_remove_btn->set_visible(m_supervisor);
-        m_remove_btn->set_enabled(has && m_supervisor);
-        m_main_url_row->set_visible(m_supervisor);
-        m_substream_url_row->set_visible(m_supervisor);
+        const bool local_editor = m_client_mode || m_supervisor;
+        m_add_room_btn->set_visible(local_editor);
+        m_remove_btn->set_visible(local_editor);
+        m_remove_btn->set_enabled(has && local_editor);
+        m_main_url_row->set_visible(local_editor);
+        m_substream_url_row->set_visible(local_editor);
         m_name_box->set_enabled(has);
         m_unit_box->set_enabled(has);
         m_room_no_box->set_enabled(has);
         m_status_drop->set_enabled(has);
-        m_stream_url_box->set_enabled(has && m_supervisor);
-        m_substream_url_box->set_enabled(has && m_supervisor);
+        m_stream_url_box->set_enabled(has && local_editor);
+        m_substream_url_box->set_enabled(has && local_editor);
         m_notes_editor->set_read_only(!has);
         m_audio_btn->set_enabled(has);
         m_talk_btn->set_enabled(has);
@@ -1391,8 +1405,66 @@ private:
         redraw();
     }
 
+    void populate_client_rooms(int requested_rooms) {
+        if (!m_test_rtsp_urls.empty()) {
+            const int total = std::max(requested_rooms, static_cast<int>(m_test_rtsp_urls.size()));
+            m_rooms.clear();
+            m_rooms.reserve(static_cast<size_t>(total));
+            for (int idx = 1; idx <= total; ++idx) {
+                const auto &pair = m_test_rtsp_urls[static_cast<size_t>((idx - 1) % m_test_rtsp_urls.size())];
+                RoomInfo r;
+                r.id = idx;
+                r.patient_name = "Cam " + std::to_string(idx);
+                r.room_number = "Room " + std::to_string(idx);
+                r.status = RoomStatus::Monitoring;
+                r.audio_muted = true;
+                r.feed_variant = idx;
+                r.stream_url = pair.first;
+                r.substream_url = !pair.second.empty() ? pair.second : m_substream_url;
+                m_rooms.push_back(std::move(r));
+            }
+        } else {
+            m_rooms = make_sample_rooms();
+            if (requested_rooms > static_cast<int>(m_rooms.size())) {
+                int next_no = 420;
+                int next_id = static_cast<int>(m_rooms.size()) + 1;
+                while (static_cast<int>(m_rooms.size()) < requested_rooms) {
+                    RoomInfo r;
+                    r.id = next_id++;
+                    r.patient_name = "Patient " + std::to_string(r.id);
+                    r.unit = (r.id % 3 == 0) ? "ICU-North"
+                                             : ((r.id % 3 == 1) ? "Med-Surg 4B" : "Neuro Step-Down");
+                    r.room_number = std::to_string(next_no++);
+                    r.notes = "Continuous video monitoring.";
+                    r.status = RoomStatus::Monitoring;
+                    r.audio_muted = true;
+                    r.feed_variant = r.id;
+                    m_rooms.push_back(std::move(r));
+                }
+            }
+            if (!m_all_rooms_url.empty()) {
+                for (RoomInfo &r : m_rooms) {
+                    if (r.status == RoomStatus::Monitoring || r.status == RoomStatus::Alert) {
+                        r.stream_url = m_all_rooms_url;
+                        if (!m_substream_url.empty())
+                            r.substream_url = m_substream_url;
+                    }
+                }
+            } else if (!m_override_url.empty() && !m_rooms.empty()) {
+                m_rooms.front().stream_url = m_override_url;
+                if (!m_substream_url.empty())
+                    m_rooms.front().substream_url = m_substream_url;
+            } else if (!m_substream_url.empty() && !m_rooms.empty()) {
+                m_rooms.front().substream_url = m_substream_url;
+            }
+        }
+        m_next_id = 1;
+        for (const RoomInfo &r : m_rooms)
+            m_next_id = std::max(m_next_id, r.id + 1);
+    }
+
     void add_new_room() {
-        if (!m_supervisor) return;
+        if (!m_client_mode && !m_supervisor) return;
         RoomInfo r;
         r.id = m_next_id++;
         r.patient_name = "New Patient";
@@ -1410,7 +1482,7 @@ private:
     }
 
     void remove_selected_room() {
-        if (!m_supervisor || m_selected_id < 0)
+        if ((!m_client_mode && !m_supervisor) || m_selected_id < 0)
             return;
         auto it = std::find_if(m_rooms.begin(), m_rooms.end(),
                                [&](const RoomInfo &r) { return r.id == m_selected_id; });
@@ -1501,7 +1573,9 @@ private:
                                std::to_string(shown_count) + " shown  ·  Layout: " + mode_name +
                                rtsp_info);
         std::string right = m_connection_status;
-        if (right.empty() && !m_display_name.empty()) {
+        if (right.empty() && m_client_mode) {
+            right = "Client mode";
+        } else if (right.empty() && !m_display_name.empty()) {
             right = m_display_name + (m_supervisor ? "  ·  Supervisor" : "");
             if (m_roster_view == 1) right += "  ·  All Active";
             else if (m_roster_view == 2) right += "  ·  Roster: " + m_selected_roster_user;
@@ -1513,6 +1587,7 @@ private:
     int m_refresh_seconds = 10;
     ServerApi m_api;
     SipClient m_sip;
+    bool m_client_mode = false;
     std::vector<std::pair<std::string, std::string>> m_test_rtsp_urls;
     std::string m_override_url;
     std::string m_all_rooms_url;
@@ -1598,6 +1673,7 @@ int main(int argc, char **argv) {
     std::string test_rtsp_list_path;
     std::string config_path = SAFEWATCH_DEFAULT_CONFIG;
     std::string server_override;
+    bool client_mode = false;
     int requested_rooms = 0;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -1609,10 +1685,14 @@ int main(int argc, char **argv) {
             substream_url = argv[++i];
         } else if (arg == "--rooms" && i + 1 < argc) {
             requested_rooms = std::atoi(argv[++i]);
+        } else if (arg == "--client") {
+            client_mode = true;
         } else if (arg == "--test-rtsp-list" && i + 1 < argc) {
             test_rtsp_list_path = argv[++i];
+            client_mode = true;
         } else if (arg.rfind("--test-rtsp-list=", 0) == 0) {
             test_rtsp_list_path = arg.substr(std::string("--test-rtsp-list=").size());
+            client_mode = true;
         } else if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
         } else if (arg.rfind("--config=", 0) == 0) {
@@ -1625,11 +1705,13 @@ int main(int argc, char **argv) {
             std::cout << "Usage: safewatch [options]\n"
                       << "  --config <file>               TOML server/client configuration\n"
                       << "  --server <url>                Override server.url from the TOML config\n"
+                      << "  --client                      Local cameras only; skip server sign-in\n"
                       << "  --url, -u <rtsp_url>          Override stream URL for the first room\n"
                       << "  --all <rtsp_url>              Apply stream URL to all active rooms\n"
                       << "  --substream <rtsp_url>        Optional low-res grid substream URL\n"
                       << "  --rooms <N>                   Minimum number of rooms to populate\n"
-                      << "  --test-rtsp-list <file>       Load RTSP URLs (one per line) as Cam X / Room X\n";
+                      << "  --test-rtsp-list <file>       Load RTSP URLs (one per line) as Cam X / Room X\n"
+                      << "                                (implies --client)\n";
             return 0;
         }
     }
@@ -1643,6 +1725,8 @@ int main(int argc, char **argv) {
     }
     if (!server_override.empty())
         config.server_url = server_override;
+    // Server mode still uses the configured list as a fallback when a camera has no URL.
+    // Client mode uses that same file to build local Cam / Room entries when no flag path is given.
     if (test_rtsp_list_path.empty())
         test_rtsp_list_path = config.rtsp_list_path;
 
@@ -1661,7 +1745,7 @@ int main(int argc, char **argv) {
         {
             ref<SafeWatchApp> app = new SafeWatchApp(config, override_url, all_rooms_url,
                                                      substream_url, requested_rooms,
-                                                     test_rtsp_urls);
+                                                     test_rtsp_urls, client_mode);
             app->dec_ref();
             app->set_visible(true);
             app->draw_all();
