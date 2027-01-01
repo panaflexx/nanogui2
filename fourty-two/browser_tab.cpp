@@ -20,13 +20,112 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <thread>
 
 namespace ft {
 
 using namespace nanogui;
+
+// Fast scanner for ES module imports:
+// - static `import ... from "..."` and `import "..."` (first 48 KB)
+// - optional dynamic `import("...")` / `import('...')` / `import(`...`)` across the file
+//   (enabled for entry / small modules so Vite/Rollup boot chunks download in parallel).
+static std::vector<std::string> extract_static_es_imports(const std::string &code,
+                                                          bool include_dynamic = false) {
+    std::vector<std::string> out;
+    size_t limit = std::min(code.size(), (size_t)49152);
+    size_t i = 0;
+    auto push_spec = [&](size_t q0, size_t q1) {
+        if (q1 <= q0 || q1 - q0 > 512) return;
+        std::string s = code.substr(q0, q1 - q0);
+        if (s.rfind("./", 0) == 0 || s.rfind("../", 0) == 0 || s.rfind("/", 0) == 0 ||
+            s.rfind("http://", 0) == 0 || s.rfind("https://", 0) == 0) {
+            if (std::find(out.begin(), out.end(), s) == out.end())
+                out.push_back(std::move(s));
+        }
+    };
+    while (i + 6 < limit && out.size() < 48) {
+        bool is_from = (code.compare(i, 4, "from") == 0 &&
+                        (i == 0 || (!std::isalnum((unsigned char)code[i - 1]) && code[i - 1] != '_' && code[i - 1] != '$')));
+        bool is_imp  = (!is_from && code.compare(i, 6, "import") == 0 &&
+                        (i == 0 || (!std::isalnum((unsigned char)code[i - 1]) && code[i - 1] != '_' && code[i - 1] != '$')));
+        if (is_from || is_imp) {
+            size_t j = i + (is_from ? 4 : 6);
+            while (j < limit && std::isspace((unsigned char)code[j])) ++j;
+            if (j < limit && (code[j] == '"' || code[j] == '\'')) {
+                char q = code[j++];
+                size_t q0 = j;
+                while (j < limit && code[j] != q && code[j] != '\n' && code[j] != '\\') ++j;
+                if (j < limit && code[j] == q) {
+                    push_spec(q0, j);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        ++i;
+    }
+    if (include_dynamic) {
+        size_t dlim = std::min(code.size(), (size_t)131072);
+        size_t pos = 0;
+        size_t dyn_added = 0;
+        while (pos + 10 < dlim && dyn_added < 24 && out.size() < 64) {
+            size_t p = code.find("import(", pos);
+            if (p == std::string::npos || p >= dlim) break;
+            if (p > 0 && (std::isalnum((unsigned char)code[p - 1]) || code[p - 1] == '_' || code[p - 1] == '$' || code[p - 1] == '.')) {
+                pos = p + 7;
+                continue;
+            }
+            size_t j = p + 7;
+            while (j < dlim && std::isspace((unsigned char)code[j])) ++j;
+            if (j < dlim && (code[j] == '"' || code[j] == '\'' || code[j] == '`')) {
+                char q = code[j++];
+                size_t q0 = j;
+                while (j < dlim && code[j] != q && code[j] != '\n' && code[j] != '\\' && code[j] != '$') ++j;
+                if (j < dlim && code[j] == q) {
+                    size_t before = out.size();
+                    push_spec(q0, j);
+                    if (out.size() > before) ++dyn_added;
+                    pos = j + 1;
+                    continue;
+                }
+            }
+            pos = p + 7;
+        }
+    }
+    return out;
+}
+
+// Extract explicit https://...js module URLs from small inline boot scripts (e.g. signerHref)
+static std::vector<std::string> extract_inline_module_urls(const std::string &code) {
+    std::vector<std::string> out;
+    size_t limit = std::min(code.size(), (size_t)16384);
+    size_t pos = 0;
+    while (pos + 12 < limit && out.size() < 4) {
+        size_t p = code.find("https://", pos);
+        if (p == std::string::npos || p >= limit) break;
+        if (p > 0 && (code[p - 1] == '"' || code[p - 1] == '\'' || code[p - 1] == '`')) {
+            char q = code[p - 1];
+            size_t j = p + 8;
+            while (j < limit && code[j] != q && code[j] != '\n' && code[j] != ' ' && code[j] != '\\') ++j;
+            if (j < limit && code[j] == q && j - p <= 256) {
+                std::string u = code.substr(p, j - p);
+                if (u.size() > 12 && u.compare(u.size() - 3, 3, ".js") == 0) {
+                    if (std::find(out.begin(), out.end(), u) == out.end())
+                        out.push_back(std::move(u));
+                }
+                pos = j + 1;
+                continue;
+            }
+        }
+        pos = p + 8;
+    }
+    return out;
+}
 
 BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
                        NVGcontext *nvg, bool dark_mode, int frame_depth)
@@ -48,6 +147,57 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
     m_view = new PageView(m_scroll);
     m_view->image_resolver = [this](const std::string &src) {
         return resolve_image(src);
+    };
+    m_view->on_image_ready = [this](const std::string &abs_url, int w, int h, bool ok) {
+        m_pending_img_notify.push_back(PendingImgNotify{abs_url, w, h, ok});
+        if (!m_img_notify_scheduled) {
+            m_img_notify_scheduled = true;
+            uint64_t gen = m_gen;
+            auto alive = m_alive;
+            nanogui::async([this, alive, gen]() {
+                if (!alive || !alive->load() || gen != m_gen) return;
+                m_img_notify_scheduled = false;
+                auto batch = std::move(m_pending_img_notify);
+                m_pending_img_notify.clear();
+                for (const auto &item : batch)
+                    notify_img_loaded(item.url, item.w, item.h, item.ok);
+            });
+            glfwPostEmptyEvent();
+        }
+    };
+    m_view->video_resolver = [this](DomNode *node) {
+        return resolve_video(node);
+    };
+    m_view->on_video_control = [this](DomNode *node, const std::string &cmd, double num) {
+        if (!node) return;
+        if (cmd == "toggle_play") {
+            auto it = m_video_slots.find(node->uid);
+            bool playing = (it != m_video_slots.end() && it->second.player && it->second.player->is_playing());
+            if (playing) {
+                handle_media_command(node, "pause", "", 0.0);
+            } else {
+                std::string raw_src = node->get_attr("src");
+                if (raw_src.empty()) {
+                    for (const auto &ch : node->children) {
+                        if (ch->is_element() && ch->tag == "source" && !ch->get_attr("src").empty()) {
+                            raw_src = ch->get_attr("src");
+                            break;
+                        }
+                    }
+                }
+                std::string abs_src = raw_src.empty() ? "" : resolve_url(m_doc.base_url(), raw_src);
+                if (!abs_src.empty())
+                    handle_media_command(node, "play", abs_src, 0.0);
+            }
+        } else if (cmd == "toggle_mute") {
+            auto it = m_video_slots.find(node->uid);
+            bool muted = (it != m_video_slots.end() && it->second.player)
+                ? it->second.player->snapshot().muted
+                : node->has_attr("muted");
+            handle_media_command(node, "muted", "", muted ? 0.0 : 1.0);
+        } else if (cmd == "seek") {
+            handle_media_command(node, "seek", "", num);
+        }
     };
     m_view->on_link_hover = [this](const std::string &u) {
         if (on_hover_changed) on_hover_changed(u);
@@ -108,6 +258,13 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
             request_deferred_render(/*immediate=*/true);
         schedule_timer_wakeup();
         return prevented;
+    };
+    m_view->on_focus_change = [this](DomNode *node, bool focused) {
+        if (!m_js || !node) return;
+        m_js->sync_focus(node, focused);
+        if (m_doc.dirty() || m_render_dirty)
+            request_deferred_render(/*immediate=*/true);
+        schedule_timer_wakeup();
     };
     m_view->on_layout_rects_updated = [this]() {
         if (m_ro_notify_armed || !m_js) return;
@@ -232,6 +389,7 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
                 if (url_copy.find("/v1/chat/completions") != std::string::npos)
                     ++m_perf.completions_finished;
                 if (m_js) {
+                    auto tf0 = std::chrono::steady_clock::now();
                     if (streamed_headers->load()) {
                         // Drain any remaining coalesced bytes before closing the stream
                         std::string tail;
@@ -246,9 +404,17 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
                     } else {
                         m_js->deliver_fetch(fid, resp);
                     }
+                    double del_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tf0).count();
+                    if (m_load_prof.active && m_load_prof.ms_since_nav() < 20000.0 &&
+                        (resp.elapsed_ms >= 80.0 || del_ms >= 30.0)) {
+                        std::fprintf(stderr, "[LOAD +%5.0fms] fetch %d net=%.0fms del=%.0fms %zuB %.90s\n",
+                                     m_load_prof.ms_since_nav(), resp.status, resp.elapsed_ms, del_ms,
+                                     resp.received_bytes, url_copy.c_str());
+                    }
                 }
                 if (m_doc.dirty() || m_render_dirty)
-                    flush_render_if_dirty(/*force=*/true);
+                    flush_render_if_dirty(/*force=*/false);
                 schedule_timer_wakeup();
             });
             glfwPostEmptyEvent();
@@ -262,13 +428,45 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
         }
     };
     jcb.on_fetch_module = [this](const std::string &mod_url, std::string &code_out) -> bool {
-        auto it = m_module_cache.find(mod_url);
-        if (it != m_module_cache.end()) {
-            code_out = it->second;
-            return true;
+        auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(m_mod_mtx);
+            auto it = m_module_cache.find(mod_url);
+            if (it != m_module_cache.end()) {
+                code_out = it->second;
+                ++m_load_prof.mod_cache_hits;
+                return true;
+            }
+            if (m_mod_inflight.count(mod_url)) {
+                uint64_t cur_gen = m_gen.load();
+                m_mod_cv.wait_for(lk, std::chrono::seconds(15), [&]() {
+                    return !m_alive->load() || m_gen.load() != cur_gen ||
+                           !m_mod_inflight.count(mod_url);
+                });
+                auto it2 = m_module_cache.find(mod_url);
+                if (it2 != m_module_cache.end()) {
+                    code_out = it2->second;
+                    ++m_load_prof.mod_cache_hits;
+                    double wms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    m_load_prof.mod_wait_ms += wms;
+                    if (m_load_prof.active && m_load_prof.ms_since_nav() < 20000.0 && wms >= 80.0)
+                        std::fprintf(stderr, "[LOAD +%5.0fms] mod_wait_hit %.0fms %.80s\n",
+                                     m_load_prof.ms_since_nav(), wms, mod_url.c_str());
+                    return true;
+                }
+                if (m_mod_failed.count(mod_url)) return false;
+            }
         }
         NetResponse r = m_net->get_sync(mod_url, m_url);
         add_net_log("MOD", mod_url, r);
+        ++m_load_prof.mod_fetches;
+        double wms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        m_load_prof.mod_wait_ms += wms;
+        if (m_load_prof.active && m_load_prof.ms_since_nav() < 20000.0 && wms >= 80.0)
+            std::fprintf(stderr, "[LOAD +%5.0fms] mod_sync %d %.0fms %zuKB %.80s\n",
+                         m_load_prof.ms_since_nav(), r.status, wms, (r.body.size() + 1023) / 1024, mod_url.c_str());
         if (!r.ok || r.status < 200 || r.status >= 300)
             return false;
 #ifdef FT_DEBUG_EVENTS
@@ -295,7 +493,21 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
             if (pos != std::string::npos) r.body.replace(pos, node_old.size(), node_new);
         }
 #endif
-        m_module_cache[mod_url] = r.body;
+        std::vector<std::string> next_urls;
+        {
+            std::lock_guard<std::mutex> lk(m_mod_mtx);
+            m_module_cache[mod_url] = r.body;
+            if (m_mod_resolve_fn) {
+                for (const std::string &sp : extract_static_es_imports(r.body)) {
+                    std::string u = m_mod_resolve_fn(mod_url, sp);
+                    if (!u.empty() && (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0))
+                        next_urls.push_back(std::move(u));
+                }
+            }
+        }
+        uint64_t g = m_gen.load();
+        for (const std::string &u : next_urls)
+            prefetch_module(g, u, 1);
         code_out = std::move(r.body);
         return true;
     };
@@ -308,6 +520,31 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
     };
     jcb.on_set_cookie = [this](const std::string &url, const std::string &raw) {
         if (m_net) m_net->set_document_cookie(url, raw);
+    };
+    jcb.on_media_command = [this](DomNode *node, const std::string &cmd, const std::string &arg, double num) {
+        return handle_media_command(node, cmd, arg, num);
+    };
+    jcb.on_media_query = [this](DomNode *node, JsMediaState &out) {
+        return query_media_state(node, out);
+    };
+    jcb.on_media_can_play = [](const std::string &mime) {
+        return MediaPlayer::can_play_type(mime);
+    };
+    jcb.on_focus_element = [this](DomNode *node) {
+        if (m_view && node) m_view->focus_dom_node(node);
+    };
+    jcb.on_submit_form = [this](DomNode *form_node) {
+        if (!form_node) return;
+        uint64_t fuid = form_node->uid;
+        auto alive = m_alive;
+        uint64_t gen = m_gen.load();
+        nanogui::async([this, alive, gen, fuid]() {
+            if (!alive || !alive->load() || gen != m_gen.load()) return;
+            if (DomNode *fn = m_doc.find_node(fuid)) {
+                if (m_view) m_view->submit_form(fn);
+            }
+        });
+        glfwPostEmptyEvent();
     };
     jcb.on_file_dialog = [this](bool multiple, const std::string &accept) -> std::vector<std::string> {
         std::vector<std::pair<std::string, std::string>> filters;
@@ -360,6 +597,7 @@ BrowserTab::BrowserTab(Widget *tab_host, NetClient *net,
 
 BrowserTab::~BrowserTab() {
     m_alive->store(false);
+    clear_module_cache();
     abort_all_fetches();
     stop_wakeup_thread();
     m_subframes.clear();
@@ -367,7 +605,97 @@ BrowserTab::~BrowserTab() {
     clear_textures();
 }
 
+void BrowserTab::clear_module_cache() {
+    {
+        std::lock_guard<std::mutex> lk(m_mod_mtx);
+        m_mod_resolve_fn = nullptr;
+        m_module_cache.clear();
+        m_mod_inflight.clear();
+        m_mod_failed.clear();
+        m_mod_waiters.clear();
+    }
+    m_mod_cv.notify_all();
+}
+
+void BrowserTab::prefetch_module(uint64_t gen, const std::string &abs_url, int depth) {
+    if (!m_net || abs_url.empty() || depth > 5 || gen != m_gen.load()) return;
+    if (abs_url.rfind("http://", 0) != 0 && abs_url.rfind("https://", 0) != 0) return;
+    {
+        std::lock_guard<std::mutex> lk(m_mod_mtx);
+        if (m_module_cache.count(abs_url) || m_mod_inflight.count(abs_url) || m_mod_failed.count(abs_url))
+            return;
+        if (m_module_cache.size() + m_mod_inflight.size() >= 192) return;
+        m_mod_inflight.insert(abs_url);
+    }
+    NetRequest req;
+    req.url = abs_url;
+    req.referer = m_url;
+    req.timeout_sec = 12;
+    req.max_bytes = 6u * 1024u * 1024u;
+    auto alive = m_alive;
+    m_net->fetch_async(std::move(req), [this, alive, gen, abs_url, depth](NetResponse r) mutable {
+        if (!alive || !alive->load()) return;
+        std::vector<std::string> next_urls;
+        std::vector<std::function<void(bool, std::string)>> waiters;
+        bool ok_body = false;
+        std::string waiter_body;
+        {
+            std::lock_guard<std::mutex> lk(m_mod_mtx);
+            m_mod_inflight.erase(abs_url);
+            auto wit = m_mod_waiters.find(abs_url);
+            if (wit != m_mod_waiters.end()) {
+                waiters = std::move(wit->second);
+                m_mod_waiters.erase(wit);
+            }
+            if (gen == m_gen.load()) {
+                if (r.ok && r.status >= 200 && r.status < 300 && !r.body.empty()) {
+                    ok_body = true;
+                    if (!waiters.empty()) waiter_body = r.body;
+                    if (depth < 5 && m_mod_resolve_fn) {
+                        bool want_dyn = (depth <= 1 && r.body.size() <= 131072u);
+                        for (const std::string &sp : extract_static_es_imports(r.body, want_dyn)) {
+                            std::string u = m_mod_resolve_fn(abs_url, sp);
+                            if (!u.empty() && (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0))
+                                next_urls.push_back(std::move(u));
+                        }
+                    }
+                    m_module_cache[abs_url] = std::move(r.body);
+                } else {
+                    m_mod_failed.insert(abs_url);
+                }
+            }
+        }
+        m_mod_cv.notify_all();
+        if (gen == m_gen.load()) {
+            for (const std::string &u : next_urls)
+                prefetch_module(gen, u, depth + 1);
+            for (auto &cb : waiters)
+                cb(ok_body, ok_body ? waiter_body : std::string{});
+        }
+    });
+}
+
+void BrowserTab::maybe_report_load_profile() {
+    if (!m_load_prof.active || m_load_prof.reported || has_pending_work()) return;
+    double wall_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - m_load_prof.t_start).count();
+    m_load_prof.reported = true;
+    static const bool kForceProf = (std::getenv("FT_PROFILE_LOAD") != nullptr);
+    if (kForceProf || wall_ms >= 500.0) {
+        JsPerfStats jp = m_js ? m_js->perf_stats() : JsPerfStats{};
+        std::fprintf(stderr,
+            "[LOAD] total=%.0fms (doc=%.0fms post=%.0fms) css_parse=%.0fms mods=%d(hits=%d,wait=%.0fms) "
+            "js_eval=%.0fms bc=%dh/%dm(rd=%.0fms,cmp=%.0fms) renders=%d(ren=%.0fms,lay=%.0fms) url=%.80s\n",
+            m_load_prof.doc_ms + wall_ms, m_load_prof.doc_ms, wall_ms, m_load_prof.css_parse_ms,
+            m_load_prof.mod_fetches, m_load_prof.mod_cache_hits, m_load_prof.mod_wait_ms,
+            m_load_prof.js_eval_ms, jp.bc_hits, jp.bc_misses, jp.bc_read_ms, jp.bc_compile_ms,
+            m_load_prof.renders, m_load_prof.render_ms,
+            m_load_prof.layout_ms, m_url.c_str());
+    }
+}
+
 void BrowserTab::clear_textures() {
+    clear_media_players();
     if (m_nvg) {
         for (auto &kv : m_img_tex)
             nvgDeleteImage(m_nvg, kv.second);
@@ -376,6 +704,219 @@ void BrowserTab::clear_textures() {
     m_img_bytes.clear();
     m_img_inflight.clear();
     m_img_failed.clear();
+    m_pending_img_notify.clear();
+    m_img_notify_scheduled = false;
+}
+
+void BrowserTab::clear_media_players() {
+    for (auto &kv : m_video_slots) {
+        if (kv.second.player) kv.second.player->stop();
+#ifdef FT_HAVE_FFMPEG
+        if (m_video_renderer)
+            m_video_renderer->destroy_slot(kv.second.tex_slot);
+#endif
+    }
+    m_video_slots.clear();
+}
+
+bool BrowserTab::has_active_video() const {
+    for (const auto &kv : m_video_slots) {
+        if (kv.second.player && kv.second.player->is_playing())
+            return true;
+    }
+    for (const auto &sf : m_subframes) {
+        if (sf && sf->has_active_video())
+            return true;
+    }
+    return false;
+}
+
+#ifdef FT_HAVE_FFMPEG
+void BrowserTab::set_video_renderer(safewatch::VideoTextureRenderer *r) {
+    m_video_renderer = r;
+    for (auto &sf : m_subframes)
+        if (sf) sf->set_video_renderer(r);
+}
+
+bool BrowserTab::upload_video_frames(safewatch::VideoTextureRenderer &renderer) {
+    bool any = false;
+    for (auto &kv : m_video_slots) {
+        auto &slot = kv.second;
+        if (!slot.player) continue;
+        if (slot.player->acquire_latest_frame(slot.ui_frame_buf, slot.last_frame_gen)) {
+            if (renderer.upload_frame(m_nvg, slot.tex_slot, slot.ui_frame_buf)) {
+                any = true;
+                if (!slot.had_frame) {
+                    slot.had_frame = true;
+                    request_deferred_render(/*immediate=*/false);
+                }
+            }
+        }
+    }
+    for (auto &sf : m_subframes) {
+        if (sf && sf->upload_video_frames(renderer))
+            any = true;
+    }
+    return any;
+}
+#endif
+
+bool BrowserTab::handle_media_command(DomNode *node, const std::string &cmd,
+                                      const std::string &arg, double num) {
+    if (!node || !MediaPlayer::is_supported()) return false;
+    static const char *kMediaUa =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    auto it = m_video_slots.find(node->uid);
+    if (it == m_video_slots.end()) {
+        if (cmd == "pause" && arg.empty()) return true;
+        VideoSlot slot;
+        slot.player = std::make_unique<MediaPlayer>();
+        slot.node_ref = node->shared_from_this();
+        if (node->has_attr("muted")) slot.player->set_muted(true);
+        if (node->has_attr("loop"))  slot.player->set_loop(true);
+        it = m_video_slots.emplace(node->uid, std::move(slot)).first;
+    }
+    auto &slot = it->second;
+    if (!slot.player) return false;
+
+    if (cmd == "load") {
+        slot.player->load(arg, kMediaUa);
+        arm_wakeup_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(30));
+        return true;
+    }
+    if (cmd == "play") {
+        if (arg.empty() && slot.player->snapshot().current_src.empty())
+            return false;
+        if (!arg.empty() && slot.player->snapshot().current_src != arg)
+            slot.player->load(arg, kMediaUa);
+        slot.player->play();
+        arm_wakeup_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(16));
+        request_deferred_render(/*immediate=*/false);
+        return true;
+    }
+    if (cmd == "pause") {
+        slot.player->pause();
+        request_deferred_render(/*immediate=*/false);
+        return true;
+    }
+    if (cmd == "seek") {
+        slot.player->seek(num);
+        arm_wakeup_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(25));
+        return true;
+    }
+    if (cmd == "muted") {
+        slot.player->set_muted(num != 0.0);
+        return true;
+    }
+    if (cmd == "volume") {
+        slot.player->set_volume(num);
+        return true;
+    }
+    if (cmd == "loop") {
+        slot.player->set_loop(num != 0.0);
+        return true;
+    }
+    if (cmd == "rate") {
+        slot.player->set_playback_rate(num);
+        return true;
+    }
+    return false;
+}
+
+bool BrowserTab::query_media_state(DomNode *node, JsMediaState &out) {
+    if (!node) return false;
+    auto it = m_video_slots.find(node->uid);
+    if (it == m_video_slots.end() || !it->second.player) return false;
+    MediaSnapshot s = it->second.player->snapshot();
+    out.paused = s.paused;
+    out.ended = s.ended;
+    out.seeking = s.seeking;
+    out.muted = s.muted;
+    out.loop = s.loop;
+    out.has_error = s.has_error;
+    out.current_time = s.current_time;
+    out.duration = s.duration;
+    out.volume = s.volume;
+    out.playback_rate = s.playback_rate;
+    out.buffered_start = s.buffered_start;
+    out.buffered_end = s.buffered_end;
+    out.played_start = s.played_start;
+    out.played_end = s.played_end;
+    out.ready_state = s.ready_state;
+    out.network_state = s.network_state;
+    out.video_width = s.video_width;
+    out.video_height = s.video_height;
+    out.current_src = s.current_src;
+    return true;
+}
+
+VideoInfo BrowserTab::resolve_video(DomNode *node) {
+    VideoInfo vi;
+    if (!node) return vi;
+    auto it = m_video_slots.find(node->uid);
+    if (it == m_video_slots.end() || !it->second.player) return vi;
+    const auto &slot = it->second;
+    MediaSnapshot s = slot.player->snapshot();
+    vi.playing = !s.paused;
+    vi.has_frame = s.has_frame;
+    vi.muted = s.muted;
+    vi.current_time = s.current_time;
+    vi.duration = std::isfinite(s.duration) ? s.duration : 0.0;
+    vi.w = (float)s.video_width;
+    vi.h = (float)s.video_height;
+#ifdef FT_HAVE_FFMPEG
+    if (slot.tex_slot.nvg_image > 0) {
+        vi.id = slot.tex_slot.nvg_image;
+        if (slot.tex_slot.width > 0) vi.w = (float)slot.tex_slot.width;
+        if (slot.tex_slot.height > 0) vi.h = (float)slot.tex_slot.height;
+    }
+#endif
+    return vi;
+}
+
+void BrowserTab::pump_media_events() {
+    if (m_video_slots.empty()) return;
+    bool any_loading = false;
+    bool any_playing = false;
+    bool any_new_frame = false;
+    // Copy keys first in case JS event handlers mutate m_video_slots
+    std::vector<uint64_t> uids;
+    uids.reserve(m_video_slots.size());
+    for (const auto &kv : m_video_slots) uids.push_back(kv.first);
+
+    for (uint64_t uid : uids) {
+        auto it = m_video_slots.find(uid);
+        if (it == m_video_slots.end() || !it->second.player) continue;
+        auto node = it->second.node_ref.lock();
+        if (!node) {
+            it->second.player->stop();
+#ifdef FT_HAVE_FFMPEG
+            if (m_video_renderer)
+                m_video_renderer->destroy_slot(it->second.tex_slot);
+#endif
+            m_video_slots.erase(it);
+            continue;
+        }
+        MediaSnapshot s = it->second.player->snapshot();
+        if (!s.paused) any_playing = true;
+        if (s.network_state == 2 || s.seeking) any_loading = true;
+#ifdef FT_HAVE_FFMPEG
+        if (it->second.player->frame_generation() != it->second.last_frame_gen)
+            any_new_frame = true;
+#endif
+        auto evs = it->second.player->drain_events();
+        if (m_js) {
+            for (const auto &ev : evs)
+                m_js->dispatch_event(node.get(), ev);
+        }
+    }
+    if (any_new_frame && on_state_changed)
+        on_state_changed();
+    if (any_playing)
+        arm_wakeup_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(16));
+    else if (any_loading)
+        arm_wakeup_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(30));
 }
 
 void BrowserTab::set_dark_mode(bool dark) {
@@ -421,9 +962,10 @@ void BrowserTab::load_html_string(const std::string &html, const std::string &ba
     m_pending_fetch = 0;
     m_scripts.clear();
     m_ran_script_uids.clear();
-    m_module_cache.clear();
+    clear_module_cache();
     m_external_css.clear();
     m_fetched_css_urls.clear();
+    m_ext_sheet_valid = false;
     m_lifecycle_fired = false;
 
     NetResponse resp;
@@ -485,10 +1027,17 @@ void BrowserTab::start_request(NetRequest req, bool push_history) {
     m_pending_fetch = 0;
     m_scripts.clear();
     m_ran_script_uids.clear();
-    m_module_cache.clear();
+    clear_module_cache();
     m_external_css.clear();
     m_fetched_css_urls.clear();
+    m_ext_sheet_valid = false;
     m_lifecycle_fired = false;
+    m_load_prof = LoadProfile{};
+    m_load_prof.t_nav = std::chrono::steady_clock::now();
+    m_load_prof.active = (m_frame_depth == 0 && req.url.rfind("about:", 0) != 0);
+    if (m_load_prof.active) {
+        std::fprintf(stderr, "[LOAD +    0ms] nav %.100s\n", req.url.c_str());
+    }
     if (on_state_changed) on_state_changed();
 
     // Fast path for built-in about: pages (synchronous, zero flicker)
@@ -560,10 +1109,20 @@ void BrowserTab::on_document_loaded(uint64_t gen, NetResponse resp, bool push_hi
         m_status = buf;
     }
 
+    auto t_doc0 = std::chrono::steady_clock::now();
     m_doc.url = m_url;
     m_doc.parse_html(html);
+    auto t_parse1 = std::chrono::steady_clock::now();
     m_sheet_valid = false;
+    m_ext_sheet_valid = false;
     m_sheet_inline_css.clear();
+
+    auto prev_nav = m_load_prof.t_nav;
+    m_load_prof = LoadProfile{};
+    m_load_prof.t_nav = (prev_nav.time_since_epoch().count() != 0) ? prev_nav : t_doc0;
+    m_load_prof.t_start = t_doc0;
+    m_load_prof.doc_ms = resp.elapsed_ms;
+    m_load_prof.active = (m_frame_depth == 0 && m_url.rfind("about:", 0) != 0);
 
     std::string t = m_doc.title();
     if (!t.empty()) {
@@ -575,16 +1134,60 @@ void BrowserTab::on_document_loaded(uint64_t gen, NetResponse resp, bool push_hi
     }
 
     // Reset JS realm for the new document
-    if (m_js) m_js->reset(&m_doc);
+    auto t_jsr0 = std::chrono::steady_clock::now();
+    if (m_js) {
+        {
+            std::lock_guard<std::mutex> lk(m_mod_mtx);
+            m_mod_resolve_fn = nullptr;
+        }
+        m_js->reset(&m_doc);
+        std::string base = m_doc.base_url();
+        for (const std::string &imap : m_doc.collect_import_maps())
+            m_js->add_import_map(imap, base);
+        {
+            std::lock_guard<std::mutex> lk(m_mod_mtx);
+            m_mod_resolve_fn = [this](const std::string &b, const std::string &sp) {
+                return m_js ? m_js->resolve_module_url(b, sp) : resolve_url(b, sp);
+            };
+        }
+        // Kick off parallel background prefetch for <link rel="modulepreload">,
+        // inline script module URLs (e.g. signerHref), and external stylesheets immediately!
+        for (const std::string &mu : m_doc.collect_modulepreload_urls()) {
+            std::string resolved = m_js->resolve_module_url(base, mu);
+            prefetch_module(gen, resolved, 0);
+        }
+        for (const auto &sc : m_doc.collect_scripts()) {
+            if (sc.src.empty() && !sc.code.empty()) {
+                for (const std::string &iu : extract_inline_module_urls(sc.code)) {
+                    std::string resolved = m_js->resolve_module_url(base, iu);
+                    prefetch_module(gen, resolved, 1);
+                }
+            }
+        }
+    }
+    auto t_jsr1 = std::chrono::steady_clock::now();
+
+    // Fetch external stylesheets in parallel right away (before initial render & inline scripts)
+    load_external_stylesheets(gen);
 
     // Paint initial HTML + inline CSS immediately (progressive render!)
     rebuild_stylesheet_and_render(/*reset_scroll=*/true);
-
-    // Fetch external stylesheets in parallel
-    load_external_stylesheets(gen);
+    auto t_initr1 = std::chrono::steady_clock::now();
 
     // Execute inline / fetch external scripts
     run_scripts(gen);
+    auto t_scr1 = std::chrono::steady_clock::now();
+
+    if (m_load_prof.active) {
+        double parse_ms = std::chrono::duration<double, std::milli>(t_parse1 - t_doc0).count();
+        double jsr_ms   = std::chrono::duration<double, std::milli>(t_jsr1 - t_jsr0).count();
+        double ir_ms    = std::chrono::duration<double, std::milli>(t_initr1 - t_jsr1).count();
+        double sc_ms    = std::chrono::duration<double, std::milli>(t_scr1 - t_initr1).count();
+        std::fprintf(stderr,
+            "[LOAD +%5.0fms] doc %d net=%.0fms html=%zuKB parse=%.0fms js_reset=%.0fms init_ren=%.0fms inline_js=%.0fms\n",
+            m_load_prof.ms_since_nav(), resp.status, resp.elapsed_ms,
+            (html.size() + 1023) / 1024, parse_ms, jsr_ms, ir_ms, sc_ms);
+    }
 
     if (on_state_changed) on_state_changed();
 }
@@ -634,10 +1237,19 @@ void BrowserTab::rebuild_stylesheet_and_render(bool reset_scroll) {
             m_sheet_inline_css = m_doc.collect_inline_styles();
             m_doc.clear_styles_dirty();
         }
-        m_sheet.clear();
-        add_user_agent_styles(m_sheet, m_dark);
-        for (const std::string &ext_css : m_external_css)
-            parse_stylesheet(ext_css, m_sheet, vw, m_dark, 1);
+        bool need_ext = !m_ext_sheet_valid || m_ext_sheet_dark != m_dark ||
+                        std::abs((int)vw - m_ext_sheet_vw) > 12;
+        if (need_ext) {
+            m_ext_sheet_cache.clear();
+            add_user_agent_styles(m_ext_sheet_cache, m_dark);
+            for (const std::string &ext_css : m_external_css)
+                parse_stylesheet(ext_css, m_ext_sheet_cache, vw, m_dark, 1);
+            m_ext_sheet_valid = true;
+            m_ext_sheet_vw = (int)vw;
+            m_ext_sheet_dark = m_dark;
+        }
+        m_sheet = m_ext_sheet_cache;
+        m_sheet.indexed = false;
         if (!m_sheet_inline_css.empty())
             parse_stylesheet(m_sheet_inline_css, m_sheet, vw, m_dark, 1);
         m_sheet.build_index();
@@ -658,6 +1270,22 @@ void BrowserTab::rebuild_stylesheet_and_render(bool reset_scroll) {
     if (on_request_layout) on_request_layout();
     auto t_lay1 = std::chrono::steady_clock::now();
     m_last_render_dur_ms = std::chrono::duration<double, std::milli>(t_lay1 - t_css0).count();
+    if (m_load_prof.active && !m_load_prof.reported) {
+        double css_ms = std::chrono::duration<double, std::milli>(t_css1 - t_css0).count();
+        double ren_ms = std::chrono::duration<double, std::milli>(t_ren1 - t_css1).count();
+        double lay_ms = std::chrono::duration<double, std::milli>(t_lay1 - t_ren1).count();
+        m_load_prof.css_parse_ms += css_ms;
+        m_load_prof.render_ms += ren_ms;
+        m_load_prof.layout_ms += lay_ms;
+        ++m_load_prof.renders;
+        if (m_load_prof.ms_since_nav() < 20000.0 && (css_ms + ren_ms + lay_ms >= 35.0)) {
+            std::fprintf(stderr,
+                "[LOAD +%5.0fms] render #%d total=%.0fms (css=%.0fms ren=%.0fms[clr=%.0f sty=%.0f svg=%.0f calls=%d] lay=%.0fms)\n",
+                m_load_prof.ms_since_nav(), m_load_prof.renders, css_ms + ren_ms + lay_ms,
+                css_ms, ren_ms, m_view->last_clear_ms(), m_view->last_style_ms(),
+                m_view->last_svg_ms(), m_view->last_style_calls(), lay_ms);
+        }
+    }
 
     if (m_perf.enabled) {
         double css_ms = std::chrono::duration<double, std::milli>(t_css1 - t_css0).count();
@@ -706,6 +1334,9 @@ Widget *BrowserTab::create_iframe(Widget *parent, const IframeSpec &spec) {
 
     auto sub = std::make_unique<BrowserTab>(parent, m_net, m_nvg, m_dark, m_frame_depth + 1);
     BrowserTab *raw = sub.get();
+#ifdef FT_HAVE_FFMPEG
+    if (m_video_renderer) raw->set_video_renderer(m_video_renderer);
+#endif
     raw->set_foreground(m_foreground.load(std::memory_order_relaxed));
     raw->m_root->set_min_size(Vector2i(spec.full_width ? 0 : spec.width, spec.height));
     raw->m_root->set_height_flex(SizeMode::Expanding);
@@ -764,11 +1395,19 @@ void BrowserTab::load_external_stylesheets(uint64_t gen) {
                 if (m_pending_css > 0) --m_pending_css;
                 add_net_log("CSS", ucopy, r);
                 if (r.ok && r.status >= 200 && r.status < 300 && idx < m_external_css.size()) {
+                    size_t css_kb = (r.body.size() + 1023) / 1024;
+                    double net_ms = r.elapsed_ms;
                     m_external_css[idx] = std::move(r.body);
                     m_sheet_valid = false;
+                    m_ext_sheet_valid = false;
+                    if (m_load_prof.active && m_load_prof.ms_since_nav() < 20000.0) {
+                        std::fprintf(stderr, "[LOAD +%5.0fms] css_net net=%.0fms %zuKB %.80s\n",
+                                     m_load_prof.ms_since_nav(), net_ms, css_kb, ucopy.c_str());
+                    }
                     rebuild_stylesheet_and_render(false);
                 }
                 if (on_state_changed) on_state_changed();
+                maybe_report_load_profile();
             });
             glfwPostEmptyEvent();
         });
@@ -781,7 +1420,7 @@ void BrowserTab::run_scripts(uint64_t gen) {
         finish_scripts_if_ready(gen);
         return;
     }
-    if (specs.size() > 24) specs.resize(24);
+    if (specs.size() > 96) specs.resize(96);
     m_scripts.clear();
     m_scripts.reserve(specs.size());
     for (auto &s : specs) {
@@ -796,6 +1435,17 @@ void BrowserTab::run_scripts(uint64_t gen) {
     auto alive = m_alive;
     for (size_t i = 0; i < m_scripts.size(); ++i) {
         if (!m_scripts[i].spec.src.empty()) {
+            bool is_mod = m_scripts[i].spec.is_module;
+            if (is_mod) {
+                std::lock_guard<std::mutex> lk(m_mod_mtx);
+                auto it = m_module_cache.find(m_scripts[i].spec.src);
+                if (it != m_module_cache.end()) {
+                    m_scripts[i].spec.code = it->second;
+                    m_scripts[i].ready = true;
+                    ++m_load_prof.mod_cache_hits;
+                    continue;
+                }
+            }
             ++m_pending_js;
             NetRequest req;
             req.url = m_scripts[i].spec.src;
@@ -803,7 +1453,26 @@ void BrowserTab::run_scripts(uint64_t gen) {
             req.timeout_sec = 10;
             req.max_bytes = 4u * 1024u * 1024u;
             std::string ucopy = req.url;
-            m_net->fetch_async(std::move(req), [this, alive, gen, i, ucopy](NetResponse r) mutable {
+            m_net->fetch_async(std::move(req), [this, alive, gen, i, ucopy, is_mod](NetResponse r) mutable {
+                if (is_mod && r.ok && r.status >= 200 && r.status < 300 && !r.body.empty()) {
+                    std::vector<std::string> next_urls;
+                    {
+                        std::lock_guard<std::mutex> lk(m_mod_mtx);
+                        m_module_cache[ucopy] = r.body;
+                        if (gen == m_gen.load() && m_mod_resolve_fn) {
+                            for (const std::string &sp : extract_static_es_imports(r.body)) {
+                                std::string u = m_mod_resolve_fn(ucopy, sp);
+                                if (!u.empty() && (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0))
+                                    next_urls.push_back(std::move(u));
+                            }
+                        }
+                    }
+                    m_mod_cv.notify_all();
+                    if (gen == m_gen.load()) {
+                        for (const std::string &u : next_urls)
+                            prefetch_module(gen, u, 1);
+                    }
+                }
                 nanogui::async([this, alive, gen, i, ucopy, r = std::move(r)]() mutable {
                     if (!alive || !alive->load() || gen != m_gen) return;
                     --m_pending_js;
@@ -832,9 +1501,13 @@ void BrowserTab::finish_scripts_if_ready(uint64_t gen) {
         if (ps.spec.node) m_ran_script_uids.insert(ps.spec.node->uid);
         if (!ps.spec.code.empty()) {
             std::string fname = ps.spec.src.empty() ? m_doc.base_url() : ps.spec.src;
+            auto tj0 = std::chrono::steady_clock::now();
             m_js->set_current_script(ps.spec.node);
             m_js->eval(ps.spec.code, fname, ps.spec.is_module);
             m_js->set_current_script(nullptr);
+            if (m_load_prof.active && !m_load_prof.reported)
+                m_load_prof.js_eval_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tj0).count();
             ran_any = true;
         }
     }
@@ -858,6 +1531,7 @@ void BrowserTab::finish_scripts_if_ready(uint64_t gen) {
         if (on_state_changed) on_state_changed();
     }
     schedule_timer_wakeup();
+    maybe_report_load_profile();
 }
 
 void BrowserTab::run_dynamic_scripts(uint64_t gen) {
@@ -876,25 +1550,43 @@ void BrowserTab::run_dynamic_scripts(uint64_t gen) {
                 m_js->set_current_script(nullptr);
             }
         } else {
-            ++m_pending_js;
-            NetRequest req;
-            req.url = s.src;
-            req.referer = m_url;
-            req.timeout_sec = 10;
-            req.max_bytes = 4u * 1024u * 1024u;
-            std::string ucopy = req.url;
+            // Check if already prefetched or currently in-flight via <link rel="modulepreload">.
+            // Always schedule async/module dynamic scripts on the next event-loop turn so they
+            // never block early boot fetch() callbacks (e.g. activate.json -> settings.json)
+            // or initial frame paint.
+            std::string ucopy = s.src;
             bool is_mod = s.is_module;
             uint64_t node_uid = s.node->uid;
-            m_net->fetch_async(std::move(req), [this, alive, gen, ucopy, is_mod, node_uid](NetResponse r) mutable {
-                nanogui::async([this, alive, gen, ucopy, is_mod, node_uid, r = std::move(r)]() mutable {
+            auto eval_dynamic_mod = [this, alive, gen, ucopy, is_mod, node_uid](
+                    bool ok, std::string body, double net_ms, bool from_cache) {
+                nanogui::async([this, alive, gen, ucopy, is_mod, node_uid, ok,
+                                body = std::move(body), net_ms, from_cache]() mutable {
                     if (!alive || !alive->load() || gen != m_gen) return;
-                    --m_pending_js;
-                    add_net_log("JS", ucopy, r);
+                    if (m_pending_js > 0) --m_pending_js;
                     DomNode *script_node = m_doc.find_node(node_uid);
-                    if (r.ok && r.status >= 200 && r.status < 300 && !r.body.empty() && m_js) {
+                    if (ok && !body.empty() && m_js) {
+                        int mf0 = m_load_prof.mod_fetches, mh0 = m_load_prof.mod_cache_hits;
+                        double mw0 = m_load_prof.mod_wait_ms;
+                        auto tj0 = std::chrono::steady_clock::now();
                         m_js->set_current_script(script_node);
-                        m_js->eval(r.body, ucopy, is_mod);
+                        m_js->eval(body, ucopy, is_mod);
                         m_js->set_current_script(nullptr);
+                        double ev_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tj0).count();
+                        if (m_load_prof.active && !m_load_prof.reported) {
+                            if (from_cache) ++m_load_prof.mod_cache_hits;
+                            m_load_prof.js_eval_ms += ev_ms;
+                        }
+                        if (m_load_prof.active && m_load_prof.ms_since_nav() < 20000.0 && ev_ms >= 35.0) {
+                            std::fprintf(stderr,
+                                "[LOAD +%5.0fms] %s eval=%.0fms (net=%.0fms mod_wait=%.0fms fetches=%d hits=%d) %.80s\n",
+                                m_load_prof.ms_since_nav(),
+                                from_cache ? "script_eval_cached" : "script_eval",
+                                ev_ms, net_ms,
+                                m_load_prof.mod_wait_ms - mw0,
+                                m_load_prof.mod_fetches - mf0, m_load_prof.mod_cache_hits - mh0,
+                                ucopy.c_str());
+                        }
                         if (script_node) m_js->dispatch_event(script_node, "load");
                         if (m_doc.dirty() || m_render_dirty) {
                             run_dynamic_scripts(gen);
@@ -902,6 +1594,7 @@ void BrowserTab::run_dynamic_scripts(uint64_t gen) {
                             if (on_state_changed) on_state_changed();
                         }
                         schedule_timer_wakeup();
+                        maybe_report_load_profile();
                     } else if (m_js && script_node) {
                         m_js->dispatch_event(script_node, "error");
                         if (m_doc.dirty() || m_render_dirty) {
@@ -909,9 +1602,73 @@ void BrowserTab::run_dynamic_scripts(uint64_t gen) {
                             if (on_state_changed) on_state_changed();
                         }
                         schedule_timer_wakeup();
+                        maybe_report_load_profile();
                     }
                 });
                 glfwPostEmptyEvent();
+            };
+
+            if (is_mod) {
+                std::string prefetched;
+                bool attached_inflight = false;
+                {
+                    std::lock_guard<std::mutex> lk(m_mod_mtx);
+                    auto it = m_module_cache.find(ucopy);
+                    if (it != m_module_cache.end()) {
+                        prefetched = it->second;
+                    } else if (m_mod_inflight.count(ucopy)) {
+                        attached_inflight = true;
+                        m_mod_waiters[ucopy].push_back(
+                            [eval_dynamic_mod](bool ok, std::string body) mutable {
+                                eval_dynamic_mod(ok, std::move(body), 0.0, true);
+                            });
+                    }
+                }
+                if (!prefetched.empty()) {
+                    ++m_pending_js;
+                    eval_dynamic_mod(true, std::move(prefetched), 0.0, true);
+                    continue;
+                }
+                if (attached_inflight) {
+                    ++m_pending_js;
+                    continue;
+                }
+            }
+            ++m_pending_js;
+            NetRequest req;
+            req.url = ucopy;
+            req.referer = m_url;
+            req.timeout_sec = 10;
+            req.max_bytes = 4u * 1024u * 1024u;
+            m_net->fetch_async(std::move(req), [this, alive, gen, ucopy, is_mod, eval_dynamic_mod](NetResponse r) mutable {
+                if (is_mod && r.ok && r.status >= 200 && r.status < 300 && !r.body.empty()) {
+                    std::vector<std::string> next_urls;
+                    {
+                        std::lock_guard<std::mutex> lk(m_mod_mtx);
+                        m_module_cache[ucopy] = r.body;
+                        if (gen == m_gen.load() && m_mod_resolve_fn) {
+                            bool want_dyn = (r.body.size() <= 131072u);
+                            for (const std::string &sp : extract_static_es_imports(r.body, want_dyn)) {
+                                std::string u = m_mod_resolve_fn(ucopy, sp);
+                                if (!u.empty() && (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0))
+                                    next_urls.push_back(std::move(u));
+                            }
+                        }
+                    }
+                    m_mod_cv.notify_all();
+                    if (gen == m_gen.load()) {
+                        for (const std::string &u : next_urls)
+                            prefetch_module(gen, u, 1);
+                    }
+                }
+                bool ok = (r.ok && r.status >= 200 && r.status < 300 && !r.body.empty());
+                double net_ms = r.elapsed_ms;
+                std::string body = ok ? std::move(r.body) : std::string{};
+                nanogui::async([this, alive, gen, ucopy, r_log = std::move(r)]() mutable {
+                    if (!alive || !alive->load() || gen != m_gen) return;
+                    add_net_log("JS", ucopy, r_log);
+                });
+                eval_dynamic_mod(ok, std::move(body), net_ms, false);
             });
         }
     }
@@ -1029,16 +1786,54 @@ ImageInfo BrowserTab::resolve_image(const std::string &raw_key) {
                 add_net_log("IMG", abs_url, r);
                 if (r.ok && r.status >= 200 && r.status < 300 && !r.body.empty()) {
                     m_img_bytes[abs_url] = std::move(r.body);
+                    int tex_id = decode_image_texture(abs_url, m_img_bytes[abs_url]);
+                    int iw = 0, ih = 0;
+                    if (tex_id > 0 && m_nvg)
+                        nvgImageSize(m_nvg, tex_id, &iw, &ih);
+                    if (tex_id <= 0) m_img_failed.insert(abs_url);
                     if (m_view->bind_loaded_images() > 0 && on_request_layout)
                         on_request_layout();
+                    notify_img_loaded(abs_url, iw, ih, tex_id > 0);
                 } else {
                     m_img_failed.insert(abs_url);
+                    notify_img_loaded(abs_url, 0, 0, false);
                 }
             });
             glfwPostEmptyEvent();
         });
     }
     return ImageInfo{};
+}
+
+void BrowserTab::notify_img_loaded(const std::string &abs_url, int w, int h, bool ok) {
+    if (!m_js || !m_doc.root()) return;
+    std::string base = m_doc.base_url();
+    std::vector<DomNode *> targets;
+    std::function<void(DomNode *)> gather = [&](DomNode *n) {
+        if (!n) return;
+        if (n->is_element() && n->tag == "img") {
+            std::string raw = n->get_attr("src");
+            if (!raw.empty() && resolve_url(base, raw) == abs_url &&
+                n->img_notified_src != abs_url) {
+                n->img_notified_src = abs_url;
+                n->img_complete = true;
+                n->img_natural_w = ok ? w : 0;
+                n->img_natural_h = ok ? h : 0;
+                targets.push_back(n);
+            }
+        }
+        for (auto &c : n->children) gather(c.get());
+    };
+    gather(m_doc.root().get());
+    if (targets.empty()) return;
+    const char *ev_name = ok ? "load" : "error";
+    for (DomNode *img : targets)
+        m_js->dispatch_event(img, ev_name);
+    if (m_doc.dirty() || m_render_dirty) {
+        rebuild_stylesheet_and_render(false);
+        if (on_request_layout) on_request_layout();
+    }
+    schedule_timer_wakeup();
 }
 
 void BrowserTab::handle_form_submit(const FormSubmission &sub) {
@@ -1315,6 +2110,7 @@ void BrowserTab::tick() {
 
     // Phase 1: deliver at most one coalesced stream chunk batch per active stream
     drain_stream_chunks(/*allow_render=*/false);
+    pump_media_events();
     // Re-evaluate JS matchMedia/resize + CSS @media queries if viewport size changed
     if (m_scroll && m_scroll->width() > 64 && !m_url.empty() &&
         m_last_render_w > 0 &&
@@ -1337,8 +2133,14 @@ void BrowserTab::tick() {
             auto t0 = std::chrono::steady_clock::now();
             m_js->tick_timers();
             m_js->pump_microtasks();
+            double tick_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (m_load_prof.active && m_load_prof.ms_since_nav() < 20000.0 && tick_ms >= 50.0) {
+                std::fprintf(stderr, "[LOAD +%5.0fms] js_tick %.0fms\n",
+                             m_load_prof.ms_since_nav(), tick_ms);
+            }
             if (m_perf.enabled) {
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                double ms = tick_ms;
                 ++m_perf.ticks;
                 m_perf.js_tick_ms += ms;
                 if (ms > m_perf.js_tick_max_ms) m_perf.js_tick_max_ms = ms;
@@ -1386,6 +2188,7 @@ void BrowserTab::tick() {
     }
     for (auto &sf : m_subframes)
         sf->tick();
+    maybe_report_load_profile();
 }
 
 int BrowserTab::next_timer_ms() const {

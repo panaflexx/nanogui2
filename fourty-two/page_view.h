@@ -23,6 +23,17 @@ struct ImageInfo {
     float h  = 0.0f;
 };
 
+struct VideoInfo {
+    int    id = 0;
+    float  w  = 0.0f;
+    float  h  = 0.0f;
+    bool   playing = false;
+    bool   has_frame = false;
+    bool   muted = false;
+    double current_time = 0.0;
+    double duration = 0.0;
+};
+
 struct FormSubmission {
     std::string action_url;
     std::string method; // "GET" or "POST"
@@ -85,6 +96,9 @@ public:
 
     // Host callbacks
     std::function<ImageInfo(const std::string &abs_url)> image_resolver;
+    std::function<void(const std::string &abs_url, int w, int h, bool ok)> on_image_ready;
+    std::function<VideoInfo(DomNode *video_node)>        video_resolver;
+    std::function<void(DomNode *video_node, const std::string &cmd, double num)> on_video_control;
     std::function<void(const std::string &url)>          on_link_hover;
     std::function<void(const std::string &url, bool new_tab)> on_link_click;
     std::function<bool(DomNode *node, const std::string &event_type)> on_dom_event;
@@ -98,6 +112,7 @@ public:
     std::function<void()> on_layout_rects_updated;
     std::function<void(const FormSubmission &sub)>       on_form_submit;
     std::function<void(const ContextHit &hit)>           on_context_menu;
+    std::function<void(DomNode *node, bool focused)>     on_focus_change;
     std::function<nanogui::Widget *(nanogui::Widget *parent,
                                     const IframeSpec &spec)> iframe_factory;
 
@@ -118,6 +133,9 @@ public:
     void request_reflow();
     void add_floating_overlay(const FloatingOverlay &ov);
     bool has_floating_overlays() const { return !m_overlays.empty(); }
+    bool focus_dom_node(DomNode *node);
+    bool is_rebuilding() const { return m_rebuilding; }
+    DomDocument *document() const { return m_doc; }
     nanogui::Vector2f to_viewport_coords(const nanogui::Widget *w,
                                          const nanogui::Vector2i &p_in_parent) const;
 
@@ -162,6 +180,14 @@ private:
     double       m_last_svg_ms = 0.0;
     nanogui::ref<nanogui::Theme> m_ce_theme;
     NVGcolor     m_ce_theme_fg = nvgRGBA(0, 0, 0, 0);
+    DomNode     *m_pending_focus_dom = nullptr;
+    bool         m_rebuilding = false;
 };
+
+// Serialize an inline <svg> DOM subtree into standalone SVG XML (expanding
+// <use href="#id"> symbol/element references against doc and resolving currentColor).
+std::string serialize_inline_svg(const DomDocument &doc, const DomNode *svg_node,
+                                 const ComputedStyle &cs, const Stylesheet *sheet,
+                                 float viewport_w, bool dark);
 
 } // namespace ft

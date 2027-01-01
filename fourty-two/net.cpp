@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #ifndef _WIN32
@@ -77,8 +79,48 @@ std::string NetClient::default_cookie_path() {
     return base + "/cookies.txt";
 }
 
+static std::string default_http_cache_dir() {
+    const char *xdg = std::getenv("XDG_CACHE_HOME");
+    std::string root;
+    if (xdg && xdg[0]) {
+        root = std::string(xdg) + "/fourty-two";
+    } else if (const char *home = std::getenv("HOME"); home && home[0]) {
+        std::string cache_parent = std::string(home) + "/.cache";
+#ifndef _WIN32
+        ::mkdir(cache_parent.c_str(), 0700);
+#endif
+        root = cache_parent + "/fourty-two";
+    } else {
+        return {};
+    }
+#ifndef _WIN32
+    ::mkdir(root.c_str(), 0700);
+    std::string dir = root + "/http";
+    ::mkdir(dir.c_str(), 0700);
+    return dir;
+#else
+    return {};
+#endif
+}
+
+static std::string hash_url_128(const std::string &url) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0xcbf29ce484222325ULL ^ 0x9e3779b97f4a7c15ULL;
+    for (unsigned char c : url) {
+        h1 ^= c; h1 *= 1099511628211ULL;
+        h2 ^= (uint64_t)(c + 0x55); h2 *= 1099511628211ULL;
+        h2 = (h2 << 13) | (h2 >> 51);
+    }
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx.ftc",
+                  (unsigned long long)h1, (unsigned long long)h2);
+    return std::string(buf);
+}
+
 NetClient::NetClient(int worker_threads, std::string cookie_path)
     : m_cookie_path(std::move(cookie_path)) {
+    if (!m_cookie_path.empty())
+        m_cache_dir = default_http_cache_dir();
     ensure_curl_global();
     CURLSH *sh = curl_share_init();
     if (sh) {
@@ -124,6 +166,12 @@ NetClient::~NetClient() {
         std::unique_lock<std::mutex> lk(m_stream_mtx);
         m_stream_cv.wait(lk, [this]() { return m_active_streams == 0; });
     }
+    {
+        std::lock_guard<std::mutex> lk(m_pool_mtx);
+        for (void *h : m_curl_pool)
+            curl_easy_cleanup(static_cast<CURL *>(h));
+        m_curl_pool.clear();
+    }
     // Flush shared cookies to disk on clean shutdown
     if (!m_cookie_path.empty() && m_share) {
         CURL *flusher = curl_easy_init();
@@ -136,6 +184,100 @@ NetClient::~NetClient() {
     if (m_share) {
         curl_share_cleanup(static_cast<CURLSH *>(m_share));
         m_share = nullptr;
+    }
+}
+
+void *NetClient::acquire_curl() {
+    {
+        std::lock_guard<std::mutex> lk(m_pool_mtx);
+        if (!m_curl_pool.empty()) {
+            void *h = m_curl_pool.back();
+            m_curl_pool.pop_back();
+            return h;
+        }
+    }
+    return curl_easy_init();
+}
+
+void NetClient::release_curl(void *curl) {
+    if (!curl) return;
+    curl_easy_reset(static_cast<CURL *>(curl));
+    std::lock_guard<std::mutex> lk(m_pool_mtx);
+    if (m_curl_pool.size() < 16)
+        m_curl_pool.push_back(curl);
+    else
+        curl_easy_cleanup(static_cast<CURL *>(curl));
+}
+
+bool NetClient::disk_cache_read(const std::string &url, NetResponse &out) const {
+    if (m_cache_dir.empty()) return false;
+    std::string path = m_cache_dir + "/" + hash_url_128(url);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    char magic[8];
+    int64_t expires_unix = 0;
+    int32_t status = 0;
+    uint32_t lens[4] = {0, 0, 0, 0}; // url, final_url, content_type, body
+    if (!in.read(magic, 8) || std::memcmp(magic, "FTCACHE1", 8) != 0) return false;
+    if (!in.read(reinterpret_cast<char *>(&expires_unix), sizeof(expires_unix))) return false;
+    if (std::time(nullptr) >= expires_unix) return false;
+    if (!in.read(reinterpret_cast<char *>(&status), sizeof(status))) return false;
+    if (!in.read(reinterpret_cast<char *>(lens), sizeof(lens))) return false;
+    if (lens[0] != url.size() || lens[1] > 4096 || lens[2] > 512 || lens[3] > 8u * 1024u * 1024u)
+        return false;
+    std::string stored_url(lens[0], '\0');
+    if (lens[0] && !in.read(stored_url.data(), lens[0])) return false;
+    if (stored_url != url) return false;
+    std::string final_url(lens[1], '\0');
+    if (lens[1] && !in.read(final_url.data(), lens[1])) return false;
+    std::string ct(lens[2], '\0');
+    if (lens[2] && !in.read(ct.data(), lens[2])) return false;
+    std::string body(lens[3], '\0');
+    if (lens[3] && !in.read(body.data(), lens[3])) return false;
+    out = NetResponse{};
+    out.ok = true;
+    out.status = status;
+    out.final_url = std::move(final_url);
+    out.content_type = std::move(ct);
+    out.received_bytes = body.size();
+    out.body = std::move(body);
+    return true;
+}
+
+void NetClient::disk_cache_write(const std::string &url, const NetResponse &resp, long ttl_s) const {
+    if (m_cache_dir.empty() || url.size() > 4096 || resp.final_url.size() > 4096 ||
+        resp.content_type.size() > 512 || resp.body.size() > 8u * 1024u * 1024u)
+        return;
+    std::string path = m_cache_dir + "/" + hash_url_128(url);
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    std::string tmp = path + "." + std::to_string(++s_tmp_seq) + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    const char magic[8] = {'F','T','C','A','C','H','E','1'};
+    int64_t expires_unix = (int64_t)std::time(nullptr) + std::min(ttl_s, 86400L * 7);
+    int32_t status = resp.status;
+    uint32_t lens[4] = {
+        (uint32_t)url.size(),
+        (uint32_t)resp.final_url.size(),
+        (uint32_t)resp.content_type.size(),
+        (uint32_t)resp.body.size()
+    };
+    out.write(magic, 8);
+    out.write(reinterpret_cast<const char *>(&expires_unix), sizeof(expires_unix));
+    out.write(reinterpret_cast<const char *>(&status), sizeof(status));
+    out.write(reinterpret_cast<const char *>(lens), sizeof(lens));
+    if (lens[0]) out.write(url.data(), lens[0]);
+    if (lens[1]) out.write(resp.final_url.data(), lens[1]);
+    if (lens[2]) out.write(resp.content_type.data(), lens[2]);
+    if (lens[3]) out.write(resp.body.data(), lens[3]);
+    out.flush();
+    bool ok = (bool)out;
+    out.close();
+    if (ok) {
+        if (std::rename(tmp.c_str(), path.c_str()) != 0)
+            std::remove(tmp.c_str());
+    } else {
+        std::remove(tmp.c_str());
     }
 }
 
@@ -560,7 +702,39 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
         return resp;
     }
 
-    CURL *curl = curl_easy_init();
+    std::string req_url = req.url;
+    Url parsed_url;
+    if (parse_url(req_url, parsed_url))
+        req_url = parsed_url.href();
+
+    std::string meth = req.method;
+    for (char &c : meth) c = (char)std::toupper((unsigned char)c);
+    bool cacheable_req = (!req.on_chunk && (meth.empty() || meth == "GET") && req.headers.empty());
+    if (cacheable_req) {
+        {
+            std::lock_guard<std::mutex> lk(m_cache_mtx);
+            auto it = m_http_cache.find(req_url);
+            if (it != m_http_cache.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
+                resp = it->second.resp;
+                resp.elapsed_ms = 0.05;
+                return resp;
+            }
+        }
+        if (disk_cache_read(req_url, resp)) {
+            resp.elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::lock_guard<std::mutex> lk(m_cache_mtx);
+            constexpr size_t kMaxCacheBytes = 64u * 1024u * 1024u;
+            if (m_cache_bytes + resp.body.size() <= kMaxCacheBytes) {
+                m_cache_bytes += resp.body.size();
+                m_http_cache.emplace(req_url, CacheEntry{ resp, std::chrono::steady_clock::now() + std::chrono::seconds(3600) });
+                m_cache_order.push_back(req_url);
+            }
+            return resp;
+        }
+    }
+
+    CURL *curl = static_cast<CURL *>(acquire_curl());
     if (!curl) {
         resp.error = "curl_easy_init failed";
         return resp;
@@ -576,10 +750,6 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     wctx.on_chunk = req.on_chunk;
     char errbuf[CURL_ERROR_SIZE] = {0};
 
-    std::string req_url = req.url;
-    Url parsed_url;
-    if (parse_url(req_url, parsed_url))
-        req_url = parsed_url.href();
     curl_easy_setopt(curl, CURLOPT_URL, req_url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
@@ -602,9 +772,7 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &wctx);
     }
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); // enable in-memory cookie engine
-    if (!m_cookie_path.empty())
-        curl_easy_setopt(curl, CURLOPT_COOKIEJAR, m_cookie_path.c_str());
+    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); // enable in-memory cookie engine (flushed on shutdown)
     if (m_share)
         curl_easy_setopt(curl, CURLOPT_SHARE, static_cast<CURLSH *>(m_share));
     if (!req.referer.empty())
@@ -618,8 +786,6 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     if (hdr_list)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
 
-    std::string meth = req.method;
-    for (char &c : meth) c = (char)std::toupper((unsigned char)c);
     if (meth == "POST") {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req.body.data());
@@ -648,7 +814,11 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
     resp.received_bytes = req.on_chunk ? wctx.received_bytes : resp.body.size();
 
     if (hdr_list) curl_slist_free_all(hdr_list);
-    curl_easy_cleanup(curl);
+    // Return healthy non-aborted easy handles to pool to keep TCP/TLS/HTTP2 connections warm
+    if (rc == CURLE_OK && !wctx.aborted)
+        release_curl(curl);
+    else
+        curl_easy_cleanup(curl);
 
     resp.elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
@@ -669,6 +839,45 @@ NetResponse NetClient::fetch_sync(const NetRequest &req) {
         return resp;
     }
     resp.ok = true;
+
+    if (cacheable_req && resp.status == 200 && !resp.body.empty() && resp.body.size() <= 8u * 1024u * 1024u) {
+        std::string cc = to_lower_copy(resp.header("cache-control"));
+        if (cc.find("no-store") == std::string::npos && cc.find("no-cache") == std::string::npos &&
+            cc.find("private") == std::string::npos) {
+            long ttl_s = 0;
+            bool is_immutable = (cc.find("immutable") != std::string::npos);
+            size_t mp = cc.find("max-age=");
+            if (mp != std::string::npos)
+                ttl_s = std::strtol(cc.c_str() + mp + 8, nullptr, 10);
+            if (is_immutable && ttl_s < 86400)
+                ttl_s = 86400L * 7;
+            if (ttl_s >= 300) {
+                long mem_ttl_s = std::min(ttl_s, 3600L);
+                {
+                    std::lock_guard<std::mutex> lk(m_cache_mtx);
+                    constexpr size_t kMaxCacheBytes = 64u * 1024u * 1024u;
+                    auto old = m_http_cache.find(req_url);
+                    if (old != m_http_cache.end()) {
+                        m_cache_bytes -= old->second.resp.body.size();
+                        m_http_cache.erase(old);
+                    }
+                    while (m_cache_bytes + resp.body.size() > kMaxCacheBytes && !m_cache_order.empty()) {
+                        auto ev = m_http_cache.find(m_cache_order.front());
+                        m_cache_order.pop_front();
+                        if (ev != m_http_cache.end()) {
+                            m_cache_bytes -= ev->second.resp.body.size();
+                            m_http_cache.erase(ev);
+                        }
+                    }
+                    m_cache_bytes += resp.body.size();
+                    m_http_cache.emplace(req_url, CacheEntry{ resp, std::chrono::steady_clock::now() + std::chrono::seconds(mem_ttl_s) });
+                    m_cache_order.push_back(req_url);
+                }
+                if (is_immutable || ttl_s >= 86400L)
+                    disk_cache_write(req_url, resp, ttl_s);
+            }
+        }
+    }
     return resp;
 }
 

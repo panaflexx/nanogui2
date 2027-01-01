@@ -7,8 +7,13 @@
 #include "css.h"
 #include "dom.h"
 #include "js_engine.h"
+#include "media_player.h"
 #include "net.h"
 #include "page_view.h"
+
+#ifdef FT_HAVE_FFMPEG
+#include "../safewatch/video_renderer.h"
+#endif
 
 #include <nanogui/zoomscrollpanel.h>
 
@@ -116,6 +121,11 @@ public:
 
     // Per-frame / timer pump (called on GUI thread)
     void tick();
+    bool has_active_video() const;
+#ifdef FT_HAVE_FFMPEG
+    void set_video_renderer(safewatch::VideoTextureRenderer *r);
+    bool upload_video_frames(safewatch::VideoTextureRenderer &renderer);
+#endif
     bool consume_async_tick_flag() {
         bool v = m_ticked_in_async;
         m_ticked_in_async = false;
@@ -151,8 +161,16 @@ private:
     void run_scripts(uint64_t gen);
     void run_dynamic_scripts(uint64_t gen);
     void finish_scripts_if_ready(uint64_t gen);
+    void prefetch_module(uint64_t gen, const std::string &abs_url, int depth = 0);
+    void clear_module_cache();
+    void maybe_report_load_profile();
     nanogui::Widget *create_iframe(nanogui::Widget *parent, const IframeSpec &spec);
     ImageInfo resolve_image(const std::string &abs_url);
+    VideoInfo resolve_video(DomNode *node);
+    bool handle_media_command(DomNode *node, const std::string &cmd, const std::string &arg, double num);
+    bool query_media_state(DomNode *node, JsMediaState &out);
+    void pump_media_events();
+    void clear_media_players();
     int decode_image_texture(const std::string &key, const std::string &bytes);
     void clear_textures();
     void handle_form_submit(const FormSubmission &sub);
@@ -174,7 +192,7 @@ private:
     PageView                 *m_view = nullptr;
 
     std::shared_ptr<std::atomic<bool>> m_alive;
-    uint64_t m_gen = 0;
+    std::atomic<uint64_t> m_gen{0};
     int      m_frame_depth = 0;
     bool     m_dark = false;
     bool     m_loading = false;
@@ -191,11 +209,16 @@ private:
     double   m_last_render_dur_ms = 0.0;
     double   m_last_chunk_dur_ms = 0.0;
 
-    // Stylesheet parse cache (avoids re-parsing Tailwind/external CSS on every DOM frame)
+    // Stylesheet parse cache (avoids re-parsing Tailwind/external CSS on every DOM frame
+    // and avoids re-parsing external CSS when only inline <style> changes)
     bool        m_sheet_valid = false;
     int         m_sheet_vw = 0;
     bool        m_sheet_dark = false;
     std::string m_sheet_inline_css;
+    Stylesheet  m_ext_sheet_cache;
+    bool        m_ext_sheet_valid = false;
+    int         m_ext_sheet_vw = 0;
+    bool        m_ext_sheet_dark = false;
 
     // Preemptible timer wakeup thread (lazy-started on first >0ms timer, joined in ~BrowserTab)
     std::mutex                            m_wakeup_mtx;
@@ -239,8 +262,36 @@ private:
     };
     std::vector<PendingScript>    m_scripts;
     std::unordered_set<uint64_t>  m_ran_script_uids;
+    std::mutex                    m_mod_mtx;
+    std::condition_variable       m_mod_cv;
     std::unordered_map<std::string, std::string> m_module_cache;
+    std::unordered_set<std::string>              m_mod_inflight;
+    std::unordered_set<std::string>              m_mod_failed;
+    std::unordered_map<std::string, std::vector<std::function<void(bool, std::string)>>> m_mod_waiters;
+    std::function<std::string(const std::string &, const std::string &)> m_mod_resolve_fn;
     bool m_lifecycle_fired = false;
+
+    struct LoadProfile {
+        std::chrono::steady_clock::time_point t_nav{};
+        std::chrono::steady_clock::time_point t_start{};
+        double doc_ms = 0.0;
+        double css_parse_ms = 0.0;
+        double mod_wait_ms = 0.0;
+        double js_eval_ms = 0.0;
+        double render_ms = 0.0;
+        double layout_ms = 0.0;
+        int    mod_fetches = 0;
+        int    mod_cache_hits = 0;
+        int    renders = 0;
+        bool   active = false;
+        bool   reported = false;
+        double ms_since_nav() const {
+            return t_nav.time_since_epoch().count() == 0 ? 0.0 :
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_nav).count();
+        }
+    };
+    LoadProfile m_load_prof;
 
     // Nested <iframe> child frames (owned by this tab; cleared before each re-render)
     std::vector<std::unique_ptr<BrowserTab>> m_subframes;
@@ -248,6 +299,31 @@ private:
     // Per-tab images
     std::unordered_map<std::string, int>         m_img_tex;
     std::unordered_map<std::string, std::string> m_img_bytes;
+    struct PendingImgNotify {
+        std::string url;
+        int         w = 0;
+        int         h = 0;
+        bool        ok = false;
+    };
+    std::vector<PendingImgNotify>                m_pending_img_notify;
+    bool                                         m_img_notify_scheduled = false;
+    void notify_img_loaded(const std::string &abs_url, int w, int h, bool ok);
+
+    // Per-tab HTML5 <video>/<audio> players (keyed by DomNode::uid)
+    struct VideoSlot {
+        std::unique_ptr<MediaPlayer> player;
+        std::weak_ptr<DomNode>       node_ref;
+        uint64_t                     last_frame_gen = 0;
+        bool                         had_frame = false;
+#ifdef FT_HAVE_FFMPEG
+        safewatch::VideoTextureSlot  tex_slot;
+        safewatch::VideoFrame        ui_frame_buf;
+#endif
+    };
+    std::unordered_map<uint64_t, VideoSlot> m_video_slots;
+#ifdef FT_HAVE_FFMPEG
+    safewatch::VideoTextureRenderer *m_video_renderer = nullptr;
+#endif
     std::unordered_set<std::string>              m_img_inflight;
     std::unordered_set<std::string>              m_img_failed;
     int m_pending_css = 0;

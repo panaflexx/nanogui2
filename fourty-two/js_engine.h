@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +24,28 @@ struct JsEvalResult {
     bool        ok = false;
     std::string value;
     std::string error;
+};
+
+struct JsMediaState {
+    bool        paused = true;
+    bool        ended = false;
+    bool        seeking = false;
+    bool        muted = false;
+    bool        loop = false;
+    bool        has_error = false;
+    double      current_time = 0.0;
+    double      duration = std::numeric_limits<double>::quiet_NaN();
+    double      volume = 1.0;
+    double      playback_rate = 1.0;
+    double      buffered_start = 0.0;
+    double      buffered_end = 0.0;
+    double      played_start = 0.0;
+    double      played_end = 0.0;
+    int         ready_state = 0;
+    int         network_state = 0;
+    int         video_width = 0;
+    int         video_height = 0;
+    std::string current_src;
 };
 
 struct JsHostCallbacks {
@@ -39,6 +62,11 @@ struct JsHostCallbacks {
     std::function<std::vector<std::string>(bool multiple, const std::string &accept)> on_file_dialog;
     std::function<std::string(const std::string &url)>     on_get_cookies;
     std::function<void(const std::string &url, const std::string &raw_cookie)> on_set_cookie;
+    std::function<bool(DomNode *node, const std::string &cmd, const std::string &arg, double num)> on_media_command;
+    std::function<bool(DomNode *node, JsMediaState &out)>  on_media_query;
+    std::function<std::string(const std::string &mime)>    on_media_can_play;
+    std::function<void(DomNode *node)>                     on_focus_element;
+    std::function<void(DomNode *form_node)>                on_submit_form;
 };
 
 struct JsPerfStats {
@@ -52,6 +80,10 @@ struct JsPerfStats {
     double timer_max_ms = 0.0;
     double raf_max_ms = 0.0;
     size_t node_wrappers = 0;
+    int    bc_hits = 0;
+    int    bc_misses = 0;
+    double bc_read_ms = 0.0;
+    double bc_compile_ms = 0.0;
 };
 
 class JsEngine {
@@ -62,6 +94,18 @@ public:
 
     /* Reset JS realm and bind it to `doc` (may be nullptr to clear). */
     virtual void reset(DomDocument *doc) = 0;
+
+    /* Register an HTML <script type="importmap"> JSON payload resolved against `base_url`. */
+    virtual void add_import_map(const std::string &json, const std::string &base_url) {
+        (void)json; (void)base_url;
+    }
+
+    /* Thread-safe resolution of an ES module specifier against the registered import map. */
+    virtual std::string resolve_module_url(const std::string &base_url,
+                                           const std::string &specifier) const {
+        (void)base_url;
+        return specifier;
+    }
 
     /* Set/clear document.currentScript around inline/external script eval. */
     virtual void set_current_script(DomNode *script_node) = 0;
@@ -94,6 +138,11 @@ public:
 
     /* Re-evaluate live matchMedia queries (firing 'change') and dispatch window 'resize'. */
     virtual void notify_viewport_changed() = 0;
+
+    /* Sync a native widget focus/blur change into JS activeElement + focus/focusin/blur/focusout. */
+    virtual void sync_focus(DomNode *target, bool focused) {
+        (void)target; (void)focused;
+    }
 
     /* Synchronize a contenteditable element (and CodeMirror 6 EditorView if present)
      * with user-typed text from the native TextBox widget. */

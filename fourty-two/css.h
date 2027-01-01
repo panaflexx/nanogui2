@@ -57,6 +57,7 @@ struct ComputedStyle {
     bool      clear_float = false;
     bool      clip_sr_only = false;
     bool      offscreen_hidden = false;
+    bool      width_zero = false;
     bool      height_zero = false;
     bool      has_z_index = false;
     int       z_index = 0;
@@ -195,7 +196,7 @@ struct AttrCheck {
     AttrOp      op = AttrOp::Exists;
 };
 
-enum class PseudoKind : uint8_t { None, FirstChild, LastChild, Root, NthChild, Link };
+enum class PseudoKind : uint8_t { None, FirstChild, LastChild, Root, NthChild, Link, Checked };
 
 struct Selector;
 

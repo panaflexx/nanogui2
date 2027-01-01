@@ -10,20 +10,222 @@
 #include <quickjs.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace ft {
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// ---------------------------------------------------------------------------
+// Process-wide RAM + persistent disk QuickJS-NG bytecode cache
+// Keyed by 128-bit hash of (JS_GetVersion, arch, module_flag, filename, source)
+// ---------------------------------------------------------------------------
+class BytecodeCache {
+public:
+    struct Key {
+        uint64_t h1 = 0;
+        uint64_t h2 = 0;
+        uint64_t src_len = 0;
+        std::string hex() const {
+            char buf[40];
+            std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                          (unsigned long long)h1, (unsigned long long)h2);
+            return std::string(buf);
+        }
+    };
+
+    static BytecodeCache &instance() {
+        static BytecodeCache s_cache;
+        return s_cache;
+    }
+
+    static bool enabled() {
+        static const bool kEnabled = (std::getenv("FT_NO_BC_CACHE") == nullptr);
+        return kEnabled;
+    }
+
+    static Key make_key(const char *code, size_t len, const char *filename, bool as_module) {
+        uint64_t h1 = 14695981039346656037ULL;
+        uint64_t h2 = 0xcbf29ce484222325ULL ^ 0x9e3779b97f4a7c15ULL;
+        auto mix = [&](const void *data, size_t n) {
+            const auto *p = static_cast<const unsigned char *>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h1 ^= p[i]; h1 *= 1099511628211ULL;
+                h2 ^= (uint64_t)(p[i] + 0x55); h2 *= 1099511628211ULL;
+                h2 = (h2 << 13) | (h2 >> 51);
+            }
+        };
+        const char *ver = JS_GetVersion();
+        if (ver) mix(ver, std::strlen(ver));
+        uint8_t meta[2] = { (uint8_t)sizeof(void *), (uint8_t)(as_module ? 'M' : 'G') };
+        mix(meta, sizeof(meta));
+        if (filename) mix(filename, std::strlen(filename));
+        uint8_t sep = 0xff;
+        mix(&sep, 1);
+        uint64_t slen = (uint64_t)len;
+        mix(&slen, sizeof(slen));
+        if (code && len > 0) mix(code, len);
+        return Key{ h1, h2, slen };
+    }
+
+    bool get(const Key &key, bool allow_disk, std::vector<uint8_t> &out) {
+        std::string k = key.hex();
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            auto it = m_ram.find(k);
+            if (it != m_ram.end()) {
+                out = it->second;
+                return true;
+            }
+        }
+        if (!allow_disk || m_dir.empty()) return false;
+        if (!read_disk(key, k, out)) return false;
+        put_ram(k, out);
+        return true;
+    }
+
+    void put(const Key &key, const uint8_t *buf, size_t len, bool persist_disk) {
+        if (!buf || len == 0 || len > 16u * 1024u * 1024u) return;
+        std::string k = key.hex();
+        std::vector<uint8_t> copy(buf, buf + len);
+        put_ram(k, copy);
+        if (persist_disk && !m_dir.empty())
+            write_disk(key, k, copy);
+    }
+
+    void evict(const Key &key) {
+        std::string k = key.hex();
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            auto it = m_ram.find(k);
+            if (it != m_ram.end()) {
+                m_ram_bytes -= it->second.size();
+                m_ram.erase(it);
+            }
+        }
+        if (!m_dir.empty()) {
+            std::string path = m_dir + "/" + k + ".qbc";
+            std::remove(path.c_str());
+        }
+    }
+
+private:
+    BytecodeCache() {
+#ifndef _WIN32
+        const char *xdg = std::getenv("XDG_CACHE_HOME");
+        std::string root;
+        if (xdg && xdg[0]) {
+            root = std::string(xdg) + "/fourty-two";
+        } else if (const char *home = std::getenv("HOME"); home && home[0]) {
+            std::string p = std::string(home) + "/.cache";
+            ::mkdir(p.c_str(), 0700);
+            root = p + "/fourty-two";
+        }
+        if (!root.empty()) {
+            ::mkdir(root.c_str(), 0700);
+            std::string dir = root + "/qjs";
+            ::mkdir(dir.c_str(), 0700);
+            m_dir = std::move(dir);
+        }
+#endif
+    }
+
+    void put_ram(const std::string &k, const std::vector<uint8_t> &bc) {
+        constexpr size_t kMaxRamBytes = 64u * 1024u * 1024u;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto old = m_ram.find(k);
+        if (old != m_ram.end()) {
+            m_ram_bytes -= old->second.size();
+            m_ram.erase(old);
+        }
+        while (m_ram_bytes + bc.size() > kMaxRamBytes && !m_order.empty()) {
+            auto ev = m_ram.find(m_order.front());
+            m_order.pop_front();
+            if (ev != m_ram.end()) {
+                m_ram_bytes -= ev->second.size();
+                m_ram.erase(ev);
+            }
+        }
+        if (bc.size() <= kMaxRamBytes) {
+            m_ram_bytes += bc.size();
+            m_ram.emplace(k, bc);
+            m_order.push_back(k);
+        }
+    }
+
+    bool read_disk(const Key &key, const std::string &k, std::vector<uint8_t> &out) const {
+        std::string path = m_dir + "/" + k + ".qbc";
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return false;
+        char magic[8];
+        uint64_t hdr[3] = {0, 0, 0}; // h1, h2, src_len
+        uint32_t lens[2] = {0, 0};   // ver_len, bc_len
+        if (!in.read(magic, 8) || std::memcmp(magic, "FTQJSB01", 8) != 0) return false;
+        if (!in.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) return false;
+        if (hdr[0] != key.h1 || hdr[1] != key.h2 || hdr[2] != key.src_len) return false;
+        if (!in.read(reinterpret_cast<char *>(lens), sizeof(lens))) return false;
+        if (lens[0] > 128 || lens[1] == 0 || lens[1] > 16u * 1024u * 1024u) return false;
+        std::string ver(lens[0], '\0');
+        if (lens[0] && !in.read(ver.data(), lens[0])) return false;
+        const char *cur_ver = JS_GetVersion();
+        if (!cur_ver || ver != cur_ver) return false;
+        out.resize(lens[1]);
+        if (!in.read(reinterpret_cast<char *>(out.data()), lens[1])) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+
+    void write_disk(const Key &key, const std::string &k, const std::vector<uint8_t> &bc) const {
+        const char *cur_ver = JS_GetVersion();
+        if (!cur_ver) return;
+        uint32_t vlen = (uint32_t)std::strlen(cur_ver);
+        std::string path = m_dir + "/" + k + ".qbc";
+        static std::atomic<uint64_t> s_tmp_seq{0};
+        std::string tmp = path + "." + std::to_string(++s_tmp_seq) + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        const char magic[8] = {'F','T','Q','J','S','B','0','1'};
+        uint64_t hdr[3] = { key.h1, key.h2, key.src_len };
+        uint32_t lens[2] = { vlen, (uint32_t)bc.size() };
+        out.write(magic, 8);
+        out.write(reinterpret_cast<const char *>(hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char *>(lens), sizeof(lens));
+        if (vlen) out.write(cur_ver, vlen);
+        out.write(reinterpret_cast<const char *>(bc.data()), (std::streamsize)bc.size());
+        out.flush();
+        bool ok = (bool)out;
+        out.close();
+        if (ok) {
+            if (std::rename(tmp.c_str(), path.c_str()) != 0)
+                std::remove(tmp.c_str());
+        } else {
+            std::remove(tmp.c_str());
+        }
+    }
+
+    std::string m_dir;
+    std::mutex  m_mtx;
+    std::unordered_map<std::string, std::vector<uint8_t>> m_ram;
+    std::deque<std::string>                               m_order;
+    size_t                                                m_ram_bytes = 0;
+};
 
 static std::string guess_mime_type(const std::string &filename) {
     size_t dot = filename.rfind('.');
@@ -111,12 +313,14 @@ public:
 
     void reset(DomDocument *doc) override {
         teardown();
+        m_perf_stats = JsPerfStats{};
+        m_mod_fetch_failed = false;
         m_doc = doc;
         if (!m_doc) return;
 
         m_rt = JS_NewRuntime();
         if (!m_rt) return;
-        JS_SetMemoryLimit(m_rt, 128u * 1024u * 1024u);
+        JS_SetMemoryLimit(m_rt, 256u * 1024u * 1024u);
         JS_SetMaxStackSize(m_rt, 2u * 1024u * 1024u);
         JS_SetInterruptHandler(m_rt, &QuickJsEngine::interrupt_cb, this);
         JS_SetModuleLoaderFunc(m_rt, &QuickJsEngine::module_normalize,
@@ -135,8 +339,141 @@ public:
         install_globals();
     }
 
+    void add_import_map(const std::string &json, const std::string &base_url) override {
+        if (!m_ctx || json.empty()) return;
+        JSValue root = JS_ParseJSON(m_ctx, json.c_str(), json.size(), "<importmap>");
+        if (JS_IsException(root)) {
+            JSValue exc = JS_GetException(m_ctx);
+            JS_FreeValue(m_ctx, exc);
+            return;
+        }
+        if (!JS_IsObject(root)) {
+            JS_FreeValue(m_ctx, root);
+            return;
+        }
+
+        auto parse_specifier_map = [&](JSValueConst obj,
+                                       std::unordered_map<std::string, std::string> &dst) {
+            if (!JS_IsObject(obj)) return;
+            JSPropertyEnum *ptab = nullptr;
+            uint32_t plen = 0;
+            if (JS_GetOwnPropertyNames(m_ctx, &ptab, &plen, obj,
+                                       JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0)
+                return;
+            for (uint32_t i = 0; i < plen; ++i) {
+                const char *ks = JS_AtomToCString(m_ctx, ptab[i].atom);
+                if (!ks) continue;
+                std::string key(ks);
+                JS_FreeCString(m_ctx, ks);
+                if (key.empty()) continue;
+
+                JSValue val = JS_GetProperty(m_ctx, obj, ptab[i].atom);
+                if (JS_IsString(val)) {
+                    const char *vs = JS_ToCString(m_ctx, val);
+                    if (vs && vs[0]) {
+                        std::string norm_key = is_url_like_specifier(key)
+                            ? resolve_url(base_url, key) : key;
+                        std::string norm_val = resolve_url(base_url, vs);
+                        if (!norm_key.empty() && !norm_val.empty()) {
+                            if (norm_key.back() != '/' || norm_val.back() == '/')
+                                dst[std::move(norm_key)] = std::move(norm_val);
+                        }
+                    }
+                    if (vs) JS_FreeCString(m_ctx, vs);
+                }
+                JS_FreeValue(m_ctx, val);
+            }
+            JS_FreePropertyEnum(m_ctx, ptab, plen);
+        };
+
+        JSValue imports = JS_GetPropertyStr(m_ctx, root, "imports");
+        if (JS_IsObject(imports)) {
+            std::lock_guard<std::mutex> lk(m_import_map_mtx);
+            parse_specifier_map(imports, m_import_map_imports);
+        }
+        JS_FreeValue(m_ctx, imports);
+
+        JSValue scopes = JS_GetPropertyStr(m_ctx, root, "scopes");
+        if (JS_IsObject(scopes)) {
+            JSPropertyEnum *ptab = nullptr;
+            uint32_t plen = 0;
+            if (JS_GetOwnPropertyNames(m_ctx, &ptab, &plen, scopes,
+                                       JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+                std::lock_guard<std::mutex> lk(m_import_map_mtx);
+                for (uint32_t i = 0; i < plen; ++i) {
+                    const char *sk = JS_AtomToCString(m_ctx, ptab[i].atom);
+                    if (!sk) continue;
+                    std::string scope_prefix = resolve_url(base_url, sk);
+                    JS_FreeCString(m_ctx, sk);
+                    JSValue sv = JS_GetProperty(m_ctx, scopes, ptab[i].atom);
+                    if (JS_IsObject(sv) && !scope_prefix.empty())
+                        parse_specifier_map(sv, m_import_map_scopes[scope_prefix]);
+                    JS_FreeValue(m_ctx, sv);
+                }
+                JS_FreePropertyEnum(m_ctx, ptab, plen);
+            }
+        }
+        JS_FreeValue(m_ctx, scopes);
+        JS_FreeValue(m_ctx, root);
+    }
+
+    std::string resolve_module_url(const std::string &base_url,
+                                   const std::string &specifier) const override {
+        return resolve_module_specifier(base_url, specifier);
+    }
+
     void set_current_script(DomNode *script_node) override {
         m_current_script = script_node;
+    }
+
+    JSValue compile_cached(JSContext *ctx, const char *code, size_t len,
+                           const char *filename, bool as_module,
+                           bool disk_persist, bool &from_bc) {
+        from_bc = false;
+        const size_t min_len = as_module ? 1024u : 4096u;
+        bool use_cache = BytecodeCache::enabled() && len >= min_len && len <= 12u * 1024u * 1024u;
+        BytecodeCache::Key key{};
+        if (use_cache) {
+            key = BytecodeCache::make_key(code, len, filename, as_module);
+            std::vector<uint8_t> bc;
+            if (BytecodeCache::instance().get(key, disk_persist, bc)) {
+                auto t0 = Clock::now();
+                bool prev_fail = m_mod_fetch_failed;
+                m_mod_fetch_failed = false;
+                JSValue val = JS_ReadObject(ctx, bc.data(), bc.size(), JS_READ_OBJ_BYTECODE);
+                bool fetch_failed = m_mod_fetch_failed;
+                m_mod_fetch_failed = prev_fail || fetch_failed;
+                if (!JS_IsException(val)) {
+                    ++m_perf_stats.bc_hits;
+                    m_perf_stats.bc_read_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    from_bc = true;
+                    return val;
+                }
+                if (fetch_failed)
+                    return JS_EXCEPTION;
+                // Corrupt or incompatible bytecode entry: drop it and compile from source
+                JSValue exc = JS_GetException(ctx);
+                JS_FreeValue(ctx, exc);
+                BytecodeCache::instance().evict(key);
+            }
+        }
+        auto t0 = Clock::now();
+        int flags = (as_module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL) | JS_EVAL_FLAG_COMPILE_ONLY;
+        JSValue val = JS_Eval(ctx, code, len, filename, flags);
+        if (JS_IsException(val))
+            return JS_EXCEPTION;
+        if (use_cache) {
+            ++m_perf_stats.bc_misses;
+            m_perf_stats.bc_compile_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            size_t bc_len = 0;
+            uint8_t *bc_buf = JS_WriteObject(ctx, &bc_len, val, JS_WRITE_OBJ_BYTECODE);
+            if (bc_buf) {
+                if (bc_len > 0)
+                    BytecodeCache::instance().put(key, bc_buf, bc_len, disk_persist);
+                js_free(ctx, bc_buf);
+            }
+        }
+        return val;
     }
 
     JsEvalResult eval(const std::string &code,
@@ -149,26 +486,31 @@ public:
         }
         JSValue val = JS_UNDEFINED;
         {
-            ExecScope scope(this, 3000);
-            int flags = as_module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL;
+            ExecScope scope(this, as_module ? 15000 : 5000);
             if (as_module) {
-                val = JS_Eval(m_ctx, code.c_str(), code.size(), filename.c_str(),
-                              flags | JS_EVAL_FLAG_COMPILE_ONLY);
+                bool from_bc = false;
+                val = compile_cached(m_ctx, code.c_str(), code.size(), filename.c_str(),
+                                     /*as_module=*/true, /*disk_persist=*/true, from_bc);
                 if (!JS_IsException(val)) {
                     JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(val);
-                    JSValue meta = JS_GetImportMeta(m_ctx, m);
-                    if (!JS_IsException(meta)) {
-                        JS_DefinePropertyValueStr(m_ctx, meta, "url",
-                                                  JS_NewString(m_ctx, filename.c_str()), JS_PROP_C_W_E);
-                        JS_FreeValue(m_ctx, meta);
-                        val = JS_EvalFunction(m_ctx, val);
-                    } else {
+                    if (!attach_import_meta(m_ctx, m, filename.c_str())) {
                         JS_FreeValue(m_ctx, val);
                         val = JS_EXCEPTION;
+                    } else if (from_bc && JS_ResolveModule(m_ctx, val) < 0) {
+                        JS_FreeValue(m_ctx, val);
+                        val = JS_EXCEPTION;
+                    } else {
+                        val = JS_EvalFunction(m_ctx, val);
                     }
                 }
+            } else if (code.size() >= 4096u && BytecodeCache::enabled()) {
+                bool from_bc = false;
+                val = compile_cached(m_ctx, code.c_str(), code.size(), filename.c_str(),
+                                     /*as_module=*/false, /*disk_persist=*/true, from_bc);
+                if (!JS_IsException(val))
+                    val = JS_EvalFunction(m_ctx, val);
             } else {
-                val = JS_Eval(m_ctx, code.c_str(), code.size(), filename.c_str(), flags);
+                val = JS_Eval(m_ctx, code.c_str(), code.size(), filename.c_str(), JS_EVAL_TYPE_GLOBAL);
             }
         }
 
@@ -192,7 +534,10 @@ public:
 
     bool dispatch_event(DomNode *target, const std::string &type) override {
         if (!m_ctx || !m_doc || !target) return false;
-        JSValue ev = create_dom_event(type, /*bubbles=*/true, /*cancelable=*/true);
+        bool bubbles = !(type == "load" || type == "error" || type == "abort" ||
+                         type == "focus" || type == "blur" ||
+                         type == "mouseenter" || type == "mouseleave");
+        JSValue ev = create_dom_event(type, bubbles, /*cancelable=*/true);
         bool prevented = dispatch_event_impl(target, target->uid, wrap_raw(target), ev, /*is_trusted=*/true);
         JS_FreeValue(m_ctx, ev);
         return prevented;
@@ -265,6 +610,40 @@ public:
             JS_FreeValue(m_ctx, r);
         }
         perform_microtask_checkpoint();
+    }
+
+    void sync_focus(DomNode *target, bool focused) override {
+        if (!m_ctx || !m_doc || !target || !target->is_element()) return;
+        DomNode::Ptr sp;
+        try { sp = target->shared_from_this(); } catch (...) { return; }
+        auto prev = m_active_element.lock();
+        if (focused) {
+            if (prev.get() == target) return;
+            m_active_element = sp;
+            if (prev) {
+                JSValue bev = create_dom_event("blur", false, false);
+                dispatch_event_impl(prev.get(), prev->uid, wrap_node(prev), bev, true);
+                JS_FreeValue(m_ctx, bev);
+                JSValue foev = create_dom_event("focusout", true, false);
+                dispatch_event_impl(prev.get(), prev->uid, wrap_node(prev), foev, true);
+                JS_FreeValue(m_ctx, foev);
+            }
+            JSValue fev = create_dom_event("focus", false, false);
+            dispatch_event_impl(target, target->uid, wrap_node(sp), fev, true);
+            JS_FreeValue(m_ctx, fev);
+            JSValue fiev = create_dom_event("focusin", true, false);
+            dispatch_event_impl(target, target->uid, wrap_node(sp), fiev, true);
+            JS_FreeValue(m_ctx, fiev);
+        } else {
+            if (prev.get() != target) return;
+            m_active_element.reset();
+            JSValue bev = create_dom_event("blur", false, false);
+            dispatch_event_impl(target, target->uid, wrap_node(sp), bev, true);
+            JS_FreeValue(m_ctx, bev);
+            JSValue foev = create_dom_event("focusout", true, false);
+            dispatch_event_impl(target, target->uid, wrap_node(sp), foev, true);
+            JS_FreeValue(m_ctx, foev);
+        }
     }
 
     void sync_contenteditable(DomNode *target, const std::string &text) override {
@@ -633,13 +1012,128 @@ private:
         return static_cast<QuickJsEngine *>(JS_GetContextOpaque(ctx));
     }
 
+    static bool is_url_like_specifier(const std::string &s) {
+        if (s.empty()) return false;
+        if (s[0] == '/' || s.rfind("./", 0) == 0 || s.rfind("../", 0) == 0)
+            return true;
+        Url u;
+        return parse_url(s, u);
+    }
+
+    static bool match_specifier_map(const std::unordered_map<std::string, std::string> &map,
+                                    const std::string &normalized,
+                                    const std::string &specifier,
+                                    std::string &out) {
+        if (map.empty()) return false;
+        auto it = map.find(normalized);
+        if (it != map.end()) {
+            out = it->second;
+            return true;
+        }
+        if (specifier != normalized) {
+            auto it2 = map.find(specifier);
+            if (it2 != map.end()) {
+                out = it2->second;
+                return true;
+            }
+        }
+        // Longest prefix match for trailing-slash entries
+        const std::string *best_key = nullptr;
+        const std::string *best_val = nullptr;
+        for (const auto &kv : map) {
+            const std::string &k = kv.first;
+            if (k.empty() || k.back() != '/') continue;
+            if (normalized.size() >= k.size() && normalized.compare(0, k.size(), k) == 0) {
+                if (!best_key || k.size() > best_key->size()) {
+                    best_key = &k;
+                    best_val = &kv.second;
+                }
+            }
+        }
+        if (best_key && best_val) {
+            out = *best_val + normalized.substr(best_key->size());
+            return true;
+        }
+        return false;
+    }
+
+    std::string resolve_module_specifier(const std::string &base_url,
+                                         const std::string &specifier) const {
+        std::lock_guard<std::mutex> lk(m_import_map_mtx);
+        std::string as_url;
+        if (is_url_like_specifier(specifier))
+            as_url = resolve_url(base_url, specifier);
+        const std::string &normalized = as_url.empty() ? specifier : as_url;
+
+        if (!m_import_map_scopes.empty()) {
+            std::vector<const std::pair<const std::string,
+                        std::unordered_map<std::string, std::string>> *> matching;
+            for (const auto &kv : m_import_map_scopes) {
+                const std::string &prefix = kv.first;
+                if (prefix == base_url ||
+                    (!prefix.empty() && prefix.back() == '/' &&
+                     base_url.size() >= prefix.size() &&
+                     base_url.compare(0, prefix.size(), prefix) == 0)) {
+                    matching.push_back(&kv);
+                }
+            }
+            std::sort(matching.begin(), matching.end(), [](const auto *a, const auto *b) {
+                return a->first.size() > b->first.size();
+            });
+            for (const auto *sc : matching) {
+                std::string mapped;
+                if (match_specifier_map(sc->second, normalized, specifier, mapped))
+                    return mapped;
+            }
+        }
+
+        std::string mapped;
+        if (match_specifier_map(m_import_map_imports, normalized, specifier, mapped))
+            return mapped;
+
+        return !as_url.empty() ? as_url : resolve_url(base_url, specifier);
+    }
+
+    static JSValue js_import_meta_resolve(JSContext *ctx, JSValueConst,
+                                          int argc, JSValueConst *argv,
+                                          int, JSValueConst *func_data) {
+        auto *self = from_ctx(ctx);
+        if (argc < 1) return JS_ThrowTypeError(ctx, "import.meta.resolve requires a specifier");
+        const char *spec = JS_ToCString(ctx, argv[0]);
+        if (!spec) return JS_EXCEPTION;
+        std::string base;
+        if (func_data && JS_IsString(func_data[0])) {
+            const char *bs = JS_ToCString(ctx, func_data[0]);
+            if (bs) { base = bs; JS_FreeCString(ctx, bs); }
+        }
+        if (base.empty() || base[0] == '<')
+            base = self->m_doc ? self->m_doc->base_url() : "";
+        std::string resolved = self->resolve_module_specifier(base, spec);
+        JS_FreeCString(ctx, spec);
+        return JS_NewStringLen(ctx, resolved.data(), resolved.size());
+    }
+
+    static bool attach_import_meta(JSContext *ctx, JSModuleDef *m, const char *module_url) {
+        JSValue meta = JS_GetImportMeta(ctx, m);
+        if (JS_IsException(meta)) return false;
+        const char *u = module_url ? module_url : "";
+        JSValue url_val = JS_NewString(ctx, u);
+        JS_DefinePropertyValueStr(ctx, meta, "url", JS_DupValue(ctx, url_val), JS_PROP_C_W_E);
+        JSValue resolve_fn = JS_NewCFunctionData2(ctx, js_import_meta_resolve, "resolve",
+                                                  1, 0, 1, &url_val);
+        JS_FreeValue(ctx, url_val);
+        JS_DefinePropertyValueStr(ctx, meta, "resolve", resolve_fn, JS_PROP_C_W_E);
+        JS_FreeValue(ctx, meta);
+        return true;
+    }
+
     static char *module_normalize(JSContext *ctx, const char *base_name,
                                   const char *module_name, void *opaque) {
         auto *self = static_cast<QuickJsEngine *>(opaque);
         std::string base = (base_name && base_name[0]) ? base_name : "";
         if (base.empty() || base[0] == '<')
             base = self->m_doc ? self->m_doc->base_url() : "";
-        std::string resolved = resolve_url(base, module_name ? module_name : "");
+        std::string resolved = self->resolve_module_specifier(base, module_name ? module_name : "");
         char *out = (char *)js_malloc(ctx, resolved.size() + 1);
         if (out) std::memcpy(out, resolved.c_str(), resolved.size() + 1);
         return out;
@@ -656,22 +1150,20 @@ private:
         bool was_armed = self->m_deadline_armed;
         self->m_deadline_armed = false;
         bool ok = self->m_cb.on_fetch_module(module_name, code);
-        if (was_armed) self->arm_deadline(5000);
+        if (was_armed) self->arm_deadline(15000);
 
         if (!ok) {
+            self->m_mod_fetch_failed = true;
             JS_ThrowReferenceError(ctx, "Failed to fetch ES module '%s'", module_name);
             return nullptr;
         }
-        JSValue func_val = JS_Eval(ctx, code.c_str(), code.size(), module_name,
-                                   JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        bool from_bc = false;
+        JSValue func_val = self->compile_cached(ctx, code.c_str(), code.size(), module_name,
+                                                /*as_module=*/true, /*disk_persist=*/true, from_bc);
         if (JS_IsException(func_val))
             return nullptr;
         JSModuleDef *m = (JSModuleDef *)JS_VALUE_GET_PTR(func_val);
-        JSValue meta = JS_GetImportMeta(ctx, m);
-        if (!JS_IsException(meta)) {
-            JS_DefinePropertyValueStr(ctx, meta, "url", JS_NewString(ctx, module_name), JS_PROP_C_W_E);
-            JS_FreeValue(ctx, meta);
-        }
+        attach_import_meta(ctx, m, module_name);
         JS_FreeValue(ctx, func_val);
         return m;
     }
@@ -822,6 +1314,7 @@ private:
             free_cached(m_attributes_fn);
             free_cached(m_sheet_fn);
             free_cached(m_custom_constructing);
+            free_cached(m_doc_obj);
 
             JS_FreeContext(m_ctx);
             m_ctx = nullptr;
@@ -832,6 +1325,11 @@ private:
         }
         m_active_element.reset();
         m_mem_cookies.clear();
+        {
+            std::lock_guard<std::mutex> lk(m_import_map_mtx);
+            m_import_map_imports.clear();
+            m_import_map_scopes.clear();
+        }
         m_js_depth = 0;
         m_in_microtask_checkpoint = false;
         m_has_enter_capture = false;
@@ -907,8 +1405,16 @@ private:
     }
 
     static DomNode::Ptr unwrap_node(JSContext *ctx, JSValueConst v) {
-        auto *box = static_cast<NodeBox *>(JS_GetOpaque2(ctx, v, s_node_class_id));
-        return box ? box->node : nullptr;
+        if (!JS_IsObject(v)) return nullptr;
+        auto *box = static_cast<NodeBox *>(JS_GetOpaque(v, s_node_class_id));
+        if (box) return box->node;
+        auto *self = from_ctx(ctx);
+        if (self && self->m_doc && self->m_doc->root() &&
+            JS_IsObject(self->m_doc_obj) &&
+            JS_VALUE_GET_PTR(v) == JS_VALUE_GET_PTR(self->m_doc_obj)) {
+            return self->m_doc->root();
+        }
+        return nullptr;
     }
 
     JSValue wrap_node_list(const std::vector<DomNode *> &nodes) {
@@ -1544,9 +2050,20 @@ private:
     }
     static JSValue el_set_src(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
         auto n = unwrap_node(ctx, this_val);
+        auto *self = from_ctx(ctx);
         if (!n) return JS_UNDEFINED;
         const char *s = JS_ToCString(ctx, val);
-        if (s) { n->set_attr("src", s); JS_FreeCString(ctx, s); }
+        std::string v = s ? s : "";
+        if (s) JS_FreeCString(ctx, s);
+        n->set_attr("src", v);
+        if (self && self->m_cb.on_media_command && (n->tag == "video" || n->tag == "audio")) {
+            std::string preload = n->get_attr("preload");
+            for (char &c : preload) c = (char)std::tolower((unsigned char)c);
+            if (preload != "none") {
+                std::string abs_u = (!v.empty() && self->m_doc) ? resolve_url(self->m_doc->base_url(), v) : v;
+                self->m_cb.on_media_command(n.get(), "load", abs_u, 0.0);
+            }
+        }
         return JS_UNDEFINED;
     }
     static JSValue el_get_srcdoc(JSContext *ctx, JSValueConst this_val) {
@@ -1559,6 +2076,96 @@ private:
         const char *s = JS_ToCString(ctx, val);
         if (s) { n->set_attr("srcdoc", s); JS_FreeCString(ctx, s); }
         return JS_UNDEFINED;
+    }
+    static JSValue img_get_complete(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_NewBool(ctx, false);
+        bool has_src = !n->get_attr("src").empty() || !n->get_attr("srcset").empty();
+        return JS_NewBool(ctx, !has_src || n->img_complete);
+    }
+    static JSValue img_get_naturalWidth(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return JS_NewInt32(ctx, n ? n->img_natural_w : 0);
+    }
+    static JSValue img_get_naturalHeight(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return JS_NewInt32(ctx, n ? n->img_natural_h : 0);
+    }
+    static JSValue img_get_currentSrc(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        auto *self = from_ctx(ctx);
+        if (!n || !n->img_complete || n->img_natural_w <= 0) return JS_NewString(ctx, "");
+        std::string h = n->get_attr("src");
+        if (!h.empty() && self && self->m_doc)
+            h = resolve_url(self->m_doc->base_url(), h);
+        return JS_NewString(ctx, h.c_str());
+    }
+    static JSValue img_get_srcset(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("srcset").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue img_set_srcset(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("srcset", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue img_get_sizes(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("sizes").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue img_set_sizes(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("sizes", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue img_get_alt(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("alt").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue img_set_alt(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("alt", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue img_get_decoding(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        std::string v = n ? n->get_attr("decoding") : "";
+        return JS_NewString(ctx, v.empty() ? "auto" : v.c_str());
+    }
+    static JSValue img_set_decoding(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("decoding", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue img_get_loading(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        std::string v = n ? n->get_attr("loading") : "";
+        return JS_NewString(ctx, v.empty() ? "eager" : v.c_str());
+    }
+    static JSValue img_set_loading(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("loading", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue img_decode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue p = JS_GetPropertyStr(ctx, g, "Promise");
+        JSValue fn = JS_GetPropertyStr(ctx, p, "resolve");
+        JSValue ret = JS_Call(ctx, fn, p, 0, nullptr);
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, p);
+        JS_FreeValue(ctx, g);
+        return ret;
     }
     static JSValue el_get_rel(JSContext *ctx, JSValueConst this_val) {
         auto n = unwrap_node(ctx, this_val);
@@ -1725,6 +2332,89 @@ private:
         if (s) { n->set_attr("nonce", s); JS_FreeCString(ctx, s); }
         return JS_UNDEFINED;
     }
+    static JSValue el_get_crossOrigin(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_NULL;
+        const std::string *v = n->find_attr("crossorigin");
+        return v ? JS_NewString(ctx, v->c_str()) : JS_NULL;
+    }
+    static JSValue el_set_crossOrigin(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        if (JS_IsNull(val) || JS_IsUndefined(val)) {
+            n->remove_attr("crossorigin");
+            return JS_UNDEFINED;
+        }
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("crossorigin", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue el_get_referrerPolicy(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("referrerpolicy").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue el_set_referrerPolicy(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("referrerpolicy", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue el_get_as(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("as").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue el_set_as(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("as", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue el_get_fetchPriority(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("fetchpriority").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue el_set_fetchPriority(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("fetchpriority", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static JSValue el_get_integrity(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? JS_NewString(ctx, n->get_attr("integrity").c_str()) : JS_NewString(ctx, "");
+    }
+    static JSValue el_set_integrity(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n) return JS_UNDEFINED;
+        const char *s = JS_ToCString(ctx, val);
+        if (s) { n->set_attr("integrity", s); JS_FreeCString(ctx, s); }
+        return JS_UNDEFINED;
+    }
+    static bool is_svg_tag_name(const std::string &tag) {
+        return tag == "svg" || tag == "path" || tag == "g" || tag == "circle" ||
+               tag == "rect" || tag == "line" || tag == "polyline" || tag == "polygon" ||
+               tag == "ellipse" || tag == "defs" || tag == "use" || tag == "symbol" ||
+               tag == "clippath" || tag == "mask" || tag == "lineargradient" ||
+               tag == "radialgradient" || tag == "stop" || tag == "pattern" ||
+               tag == "filter" || tag == "tspan" || tag == "foreignobject" ||
+               tag == "desc" || tag == "metadata" || tag == "marker";
+    }
+    static JSValue el_get_namespaceURI(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n || !n->is_element()) return JS_NULL;
+        if (n->tag == "math") return JS_NewString(ctx, "http://www.w3.org/1998/Math/MathML");
+        if (is_svg_tag_name(n->tag)) return JS_NewString(ctx, "http://www.w3.org/2000/svg");
+        for (const DomNode *p = n->parent; p; p = p->parent) {
+            if (!p->is_element()) continue;
+            if (p->tag == "foreignobject") break;
+            if (p->tag == "svg") return JS_NewString(ctx, "http://www.w3.org/2000/svg");
+            if (p->tag == "math") return JS_NewString(ctx, "http://www.w3.org/1998/Math/MathML");
+        }
+        return JS_NewString(ctx, "http://www.w3.org/1999/xhtml");
+    }
     static JSValue el_get_sheet(JSContext *ctx, JSValueConst this_val) {
         auto n = unwrap_node(ctx, this_val);
         auto *self = from_ctx(ctx);
@@ -1864,6 +2554,11 @@ private:
         auto n = unwrap_node(ctx, this_val);
         return (n && n->parent) ? from_ctx(ctx)->wrap_raw(n->parent) : JS_NULL;
     }
+    static JSValue el_get_parentElement(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return (n && n->parent && n->parent->is_element())
+            ? from_ctx(ctx)->wrap_raw(n->parent) : JS_NULL;
+    }
     static JSValue el_get_children(JSContext *ctx, JSValueConst this_val) {
         auto n = unwrap_node(ctx, this_val);
         if (!n) return JS_NewArray(ctx);
@@ -1892,6 +2587,10 @@ private:
     static JSValue el_get_firstElementChild(JSContext *ctx, JSValueConst this_val) {
         auto n = unwrap_node(ctx, this_val);
         return n ? from_ctx(ctx)->wrap_raw(n->first_element_child()) : JS_NULL;
+    }
+    static JSValue el_get_lastElementChild(JSContext *ctx, JSValueConst this_val) {
+        auto n = unwrap_node(ctx, this_val);
+        return n ? from_ctx(ctx)->wrap_raw(n->last_element_child()) : JS_NULL;
     }
     static JSValue el_get_nextSibling(JSContext *ctx, JSValueConst this_val) {
         auto n = unwrap_node(ctx, this_val);
@@ -1964,6 +2663,76 @@ private:
         if (!n || argc < 1) return JS_NewBool(ctx, false);
         auto o = unwrap_node(ctx, argv[0]);
         return JS_NewBool(ctx, o ? n->contains_node(o.get()) : false);
+    }
+    static bool dom_nodes_equal(const DomNode *a, const DomNode *b, int depth = 0) {
+        if (a == b) return true;
+        if (!a || !b || depth > 64) return false;
+        if (a->type != b->type) return false;
+        if (a->type == NodeType::Element) {
+            if (a->tag != b->tag || a->attrs.size() != b->attrs.size()) return false;
+            for (const auto &kv : a->attrs) {
+                const std::string *bv = b->find_attr(kv.first);
+                if (!bv || *bv != kv.second) return false;
+            }
+        } else if (a->type == NodeType::Text || a->type == NodeType::Comment) {
+            if (a->text != b->text) return false;
+        }
+        if (a->children.size() != b->children.size()) return false;
+        for (size_t i = 0; i < a->children.size(); ++i) {
+            if (!dom_nodes_equal(a->children[i].get(), b->children[i].get(), depth + 1))
+                return false;
+        }
+        return true;
+    }
+    static JSValue el_isEqualNode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+        auto a = unwrap_node(ctx, this_val);
+        auto b = (argc >= 1) ? unwrap_node(ctx, argv[0]) : nullptr;
+        if (!a || !b) return JS_NewBool(ctx, false);
+        return JS_NewBool(ctx, dom_nodes_equal(a.get(), b.get()));
+    }
+    static JSValue el_isSameNode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+        auto a = unwrap_node(ctx, this_val);
+        auto b = (argc >= 1) ? unwrap_node(ctx, argv[0]) : nullptr;
+        return JS_NewBool(ctx, a && b && a.get() == b.get());
+    }
+    static JSValue el_compareDocumentPosition(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+        auto a = unwrap_node(ctx, this_val);
+        auto b = (argc >= 1) ? unwrap_node(ctx, argv[0]) : nullptr;
+        if (!a || !b) return JS_NewInt32(ctx, 1 | 32);
+        if (a.get() == b.get()) return JS_NewInt32(ctx, 0);
+        if (a->contains_node(b.get())) return JS_NewInt32(ctx, 16 | 4);
+        if (b->contains_node(a.get())) return JS_NewInt32(ctx, 8 | 2);
+        std::vector<const DomNode *> pa, pb;
+        for (const DomNode *p = a.get(); p; p = p->parent) pa.push_back(p);
+        for (const DomNode *p = b.get(); p; p = p->parent) pb.push_back(p);
+        std::reverse(pa.begin(), pa.end());
+        std::reverse(pb.begin(), pb.end());
+        if (pa.empty() || pb.empty() || pa[0] != pb[0])
+            return JS_NewInt32(ctx, 1 | 32 | (a->uid < b->uid ? 4 : 2));
+        size_t lim = std::min(pa.size(), pb.size());
+        for (size_t i = 1; i < lim; ++i) {
+            if (pa[i] != pb[i])
+                return JS_NewInt32(ctx, pa[i]->child_idx < pb[i]->child_idx ? 4 : 2);
+        }
+        return JS_NewInt32(ctx, pa.size() < pb.size() ? 4 : 2);
+    }
+    static JSValue el_replaceChildren(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+        auto self_node = unwrap_node(ctx, this_val);
+        auto *eng = from_ctx(ctx);
+        if (!self_node || !eng->m_doc) return JS_UNDEFINED;
+        self_node->clear_children();
+        for (int i = 0; i < argc; ++i) {
+            DomNode::Ptr child = unwrap_node(ctx, argv[i]);
+            if (!child) {
+                const char *s = JS_ToCString(ctx, argv[i]);
+                child = eng->m_doc->create_text_node(s ? s : "");
+                if (s) JS_FreeCString(ctx, s);
+            }
+            self_node->append_child(child);
+            if (child->is_element() && child->tag == "link")
+                schedule_link_load(ctx, argv[i]);
+        }
+        return JS_UNDEFINED;
     }
     static JSValue el_replaceChild(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
         auto p = unwrap_node(ctx, this_val);
@@ -2116,14 +2885,44 @@ private:
         JS_FreeCString(ctx, k);
         return v ? JS_NewString(ctx, v->c_str()) : JS_NULL;
     }
+    static JSValue el_getAttributeNS(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+        auto n = unwrap_node(ctx, this_val);
+        if (!n || argc < 2) return JS_NULL;
+        const char *k = JS_ToCString(ctx, argv[1]);
+        if (!k) return JS_NULL;
+        const std::string *v = n->find_attr(k);
+        JS_FreeCString(ctx, k);
+        return v ? JS_NewString(ctx, v->c_str()) : JS_NULL;
+    }
     static JSValue el_setAttribute(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
         auto n = unwrap_node(ctx, this_val);
+        auto *self = from_ctx(ctx);
         if (!n || argc < 2) return JS_UNDEFINED;
         const char *k = JS_ToCString(ctx, argv[0]);
         const char *v = JS_ToCString(ctx, argv[1]);
-        if (k && v) n->set_attr(k, v);
+        std::string ks = k ? k : "";
+        std::string vs = v ? v : "";
         if (k) JS_FreeCString(ctx, k);
         if (v) JS_FreeCString(ctx, v);
+        if (!ks.empty()) {
+            n->set_attr(ks, vs);
+            if (self && self->m_cb.on_media_command && (n->tag == "video" || n->tag == "audio")) {
+                std::string kl = ks;
+                for (char &c : kl) c = (char)std::tolower((unsigned char)c);
+                if (kl == "src") {
+                    std::string preload = n->get_attr("preload");
+                    for (char &c : preload) c = (char)std::tolower((unsigned char)c);
+                    if (preload != "none") {
+                        std::string abs_u = (!vs.empty() && self->m_doc) ? resolve_url(self->m_doc->base_url(), vs) : vs;
+                        self->m_cb.on_media_command(n.get(), "load", abs_u, 0.0);
+                    }
+                } else if (kl == "muted") {
+                    self->m_cb.on_media_command(n.get(), "muted", "", 1.0);
+                } else if (kl == "loop") {
+                    self->m_cb.on_media_command(n.get(), "loop", "", 1.0);
+                }
+            }
+        }
         return JS_UNDEFINED;
     }
     static JSValue el_removeAttribute(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -2446,15 +3245,30 @@ private:
             bool is_submit = (n->tag == "button" && (type.empty() || type == "submit")) ||
                              (n->tag == "input" && type == "submit");
             if (is_submit) {
-                if (DomNode *form = n->closest_tag("form"))
-                    self->dispatch_event(form, "submit");
+                if (DomNode *form = n->closest_tag("form")) {
+                    bool prevented = self->dispatch_event(form, "submit");
+                    if (!prevented && self->m_cb.on_submit_form)
+                        self->m_cb.on_submit_form(form);
+                }
             }
         }
         return JS_UNDEFINED;
     }
     static JSValue el_requestSubmit(JSContext *ctx, JSValueConst this_val, int, JSValueConst *) {
         auto n = unwrap_node(ctx, this_val);
-        if (n) from_ctx(ctx)->dispatch_event(n.get(), "submit");
+        auto *self = from_ctx(ctx);
+        if (n) {
+            bool prevented = self->dispatch_event(n.get(), "submit");
+            if (!prevented && self->m_cb.on_submit_form)
+                self->m_cb.on_submit_form(n.get());
+        }
+        return JS_UNDEFINED;
+    }
+    static JSValue el_submit(JSContext *ctx, JSValueConst this_val, int, JSValueConst *) {
+        auto n = unwrap_node(ctx, this_val);
+        auto *self = from_ctx(ctx);
+        if (n && self->m_cb.on_submit_form)
+            self->m_cb.on_submit_form(n.get());
         return JS_UNDEFINED;
     }
     static JSValue el_focus(JSContext *ctx, JSValueConst this_val, int, JSValueConst *) {
@@ -2478,6 +3292,10 @@ private:
         JSValue fiev = self->create_dom_event("focusin", true, false);
         self->dispatch_event_impl(n.get(), n->uid, self->wrap_node(n), fiev, false);
         JS_FreeValue(ctx, fiev);
+        if (self->m_cb.on_focus_element &&
+            (n->tag == "input" || n->tag == "textarea" || n->get_attr("contenteditable") == "true")) {
+            self->m_cb.on_focus_element(n.get());
+        }
         return JS_UNDEFINED;
     }
     static JSValue el_blur(JSContext *ctx, JSValueConst this_val, int, JSValueConst *) {
@@ -2729,12 +3547,13 @@ private:
         def_base_gs("attributes", el_get_attributes);
         def_base_gs("dataset", el_get_dataset);
         def_base_gs("parentNode", el_get_parentNode);
-        def_base_gs("parentElement", el_get_parentNode);
+        def_base_gs("parentElement", el_get_parentElement);
         def_base_gs("children", el_get_children);
         def_base_gs("childNodes", el_get_childNodes);
         def_base_gs("firstChild", el_get_firstChild);
         def_base_gs("lastChild", el_get_lastChild);
         def_base_gs("firstElementChild", el_get_firstElementChild);
+        def_base_gs("lastElementChild", el_get_lastElementChild);
         def_base_gs("nextElementSibling", el_get_nextElementSibling);
         def_base_gs("previousElementSibling", el_get_prevElementSibling);
         def_base_gs("nextSibling", el_get_nextSibling);
@@ -2743,7 +3562,13 @@ private:
         def_base_gs("data", el_get_nodeValue, el_set_nodeValue);
         def_base_gs("ownerDocument", el_get_ownerDocument);
         def_base_gs("isConnected", el_get_isConnected);
+        def_base_gs("namespaceURI", el_get_namespaceURI);
         def_base_gs("nonce", el_get_nonce, el_set_nonce);
+        def_base_gs("crossOrigin", el_get_crossOrigin, el_set_crossOrigin);
+        def_base_gs("referrerPolicy", el_get_referrerPolicy, el_set_referrerPolicy);
+        def_base_gs("as", el_get_as, el_set_as);
+        def_base_gs("fetchPriority", el_get_fetchPriority, el_set_fetchPriority);
+        def_base_gs("integrity", el_get_integrity, el_set_integrity);
         def_base_gs("style", el_get_style);
         def_base_gs("classList", el_get_classList);
 
@@ -2784,6 +3609,7 @@ private:
         JS_SetPropertyStr(m_ctx, base_proto, "_clContains", JS_NewCFunction(m_ctx, el_clContains, "_clContains", 1));
 
         JS_SetPropertyStr(m_ctx, base_proto, "getAttribute", JS_NewCFunction(m_ctx, el_getAttribute, "getAttribute", 1));
+        JS_SetPropertyStr(m_ctx, base_proto, "getAttributeNS", JS_NewCFunction(m_ctx, el_getAttributeNS, "getAttributeNS", 2));
         JS_SetPropertyStr(m_ctx, base_proto, "setAttribute", JS_NewCFunction(m_ctx, el_setAttribute, "setAttribute", 2));
         JS_SetPropertyStr(m_ctx, base_proto, "setAttributeNS", JS_NewCFunction(m_ctx, el_setAttributeNS, "setAttributeNS", 3));
         JS_SetPropertyStr(m_ctx, base_proto, "removeAttribute", JS_NewCFunction(m_ctx, el_removeAttribute, "removeAttribute", 1));
@@ -2798,8 +3624,12 @@ private:
         JS_SetPropertyStr(m_ctx, base_proto, "insertBefore", JS_NewCFunction(m_ctx, el_insertBefore, "insertBefore", 2));
         JS_SetPropertyStr(m_ctx, base_proto, "removeChild", JS_NewCFunction(m_ctx, el_removeChild, "removeChild", 1));
         JS_SetPropertyStr(m_ctx, base_proto, "replaceChild", JS_NewCFunction(m_ctx, el_replaceChild, "replaceChild", 2));
+        JS_SetPropertyStr(m_ctx, base_proto, "replaceChildren", JS_NewCFunction(m_ctx, el_replaceChildren, "replaceChildren", 1));
         JS_SetPropertyStr(m_ctx, base_proto, "cloneNode", JS_NewCFunction(m_ctx, el_cloneNode, "cloneNode", 1));
         JS_SetPropertyStr(m_ctx, base_proto, "contains", JS_NewCFunction(m_ctx, el_contains, "contains", 1));
+        JS_SetPropertyStr(m_ctx, base_proto, "compareDocumentPosition", JS_NewCFunction(m_ctx, el_compareDocumentPosition, "compareDocumentPosition", 1));
+        JS_SetPropertyStr(m_ctx, base_proto, "isEqualNode", JS_NewCFunction(m_ctx, el_isEqualNode, "isEqualNode", 1));
+        JS_SetPropertyStr(m_ctx, base_proto, "isSameNode", JS_NewCFunction(m_ctx, el_isSameNode, "isSameNode", 1));
         JS_SetPropertyStr(m_ctx, base_proto, "before", JS_NewCFunctionMagic(m_ctx, el_insert_adj_nodes, "before", 1, JS_CFUNC_generic_magic, 0));
         JS_SetPropertyStr(m_ctx, base_proto, "after", JS_NewCFunctionMagic(m_ctx, el_insert_adj_nodes, "after", 1, JS_CFUNC_generic_magic, 1));
         JS_SetPropertyStr(m_ctx, base_proto, "append", JS_NewCFunctionMagic(m_ctx, el_insert_adj_nodes, "append", 1, JS_CFUNC_generic_magic, 2));
@@ -2818,7 +3648,7 @@ private:
         JS_SetPropertyStr(m_ctx, base_proto, "dispatchEvent", JS_NewCFunction(m_ctx, el_dispatchEvent, "dispatchEvent", 1));
         JS_SetPropertyStr(m_ctx, base_proto, "click", JS_NewCFunction(m_ctx, el_click, "click", 0));
         JS_SetPropertyStr(m_ctx, base_proto, "requestSubmit", JS_NewCFunction(m_ctx, el_requestSubmit, "requestSubmit", 1));
-        JS_SetPropertyStr(m_ctx, base_proto, "submit", JS_NewCFunction(m_ctx, el_requestSubmit, "submit", 0));
+        JS_SetPropertyStr(m_ctx, base_proto, "submit", JS_NewCFunction(m_ctx, el_submit, "submit", 0));
         JS_SetPropertyStr(m_ctx, base_proto, "focus", JS_NewCFunction(m_ctx, el_focus, "focus", 0));
         JS_SetPropertyStr(m_ctx, base_proto, "blur", JS_NewCFunction(m_ctx, el_blur, "blur", 0));
         JS_SetPropertyStr(m_ctx, base_proto, "getBoundingClientRect", JS_NewCFunction(m_ctx, el_getBoundingClientRect, "getBoundingClientRect", 0));
@@ -3004,6 +3834,13 @@ private:
     static JSValue doc_get_currentScript(JSContext *ctx, JSValueConst) {
         auto *self = from_ctx(ctx);
         return self->wrap_raw(self->m_current_script);
+    }
+    static JSValue doc_get_scripts(JSContext *ctx, JSValueConst) {
+        auto *self = from_ctx(ctx);
+        if (!self->m_doc || !self->m_doc->root()) return JS_NewArray(ctx);
+        std::vector<DomNode *> out;
+        self->m_doc->root()->get_elements_by_tag_name("script", out);
+        return self->wrap_node_list(out);
     }
     static JSValue js_resolve_url_native(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
         if (argc < 1) return JS_NewString(ctx, "");
@@ -3275,6 +4112,18 @@ private:
                         if (JS_IsString(bt)) {
                             const char *bs = JS_ToCString(ctx, bt);
                             if (bs) { req.body = bs; JS_FreeCString(ctx, bs); }
+                        } else {
+                            JSValue bp = JS_GetPropertyStr(ctx, b, "_pairs");
+                            if (JS_IsArray(bp)) {
+                                const char *bs = JS_ToCString(ctx, b);
+                                if (bs) {
+                                    req.body = bs;
+                                    if (req.content_type.empty())
+                                        req.content_type = "application/x-www-form-urlencoded;charset=UTF-8";
+                                    JS_FreeCString(ctx, bs);
+                                }
+                            }
+                            JS_FreeValue(ctx, bp);
                         }
                         JS_FreeValue(ctx, bt);
                     }
@@ -3317,6 +4166,29 @@ private:
         };
         if (!JS_IsUndefined(src_obj)) read_init(src_obj);
         if (argc >= 2 && JS_IsObject(argv[1])) read_init(argv[1]);
+
+        // Add Origin header automatically on cross-origin or non-GET/HEAD requests
+        if (self->m_doc) {
+            Url doc_u, req_u;
+            if (parse_url(self->m_doc->url, doc_u) && parse_url(req.url, req_u)) {
+                std::string doc_orig = doc_u.origin();
+                std::string req_orig = req_u.origin();
+                std::string meth_up = req.method;
+                for (char &c : meth_up) c = (char)std::toupper((unsigned char)c);
+                bool need_origin = !doc_orig.empty() && doc_orig != "null" &&
+                    (doc_orig != req_orig || (meth_up != "GET" && meth_up != "HEAD"));
+                if (need_origin) {
+                    bool has_origin = false;
+                    for (const auto &kv : req.headers) {
+                        std::string lk = kv.first;
+                        for (char &c : lk) c = (char)std::tolower((unsigned char)c);
+                        if (lk == "origin") { has_origin = true; break; }
+                    }
+                    if (!has_origin)
+                        req.headers.emplace_back("Origin", doc_orig);
+                }
+            }
+        }
 
         // Check pre-aborted AbortSignal before dispatching network request
         JSValue sig = JS_UNDEFINED;
@@ -3386,6 +4258,68 @@ private:
         auto *self = from_ctx(ctx);
         return JS_NewInt32(ctx, self->m_cb.viewport_height ? self->m_cb.viewport_height() : 760);
     }
+    static JSValue js_media_cmd_native(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+        auto *self = from_ctx(ctx);
+        if (!self || !self->m_cb.on_media_command || argc < 2) return JS_NewBool(ctx, false);
+        auto n = unwrap_node(ctx, argv[0]);
+        if (!n) return JS_NewBool(ctx, false);
+        const char *cs = JS_ToCString(ctx, argv[1]);
+        std::string cmd = cs ? cs : "";
+        if (cs) JS_FreeCString(ctx, cs);
+        std::string arg;
+        if (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2])) {
+            const char *as = JS_ToCString(ctx, argv[2]);
+            if (as) { arg = as; JS_FreeCString(ctx, as); }
+        }
+        double num = 0.0;
+        if (argc >= 4 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3]))
+            JS_ToFloat64(ctx, &num, argv[3]);
+        if ((cmd == "load" || cmd == "play") && !arg.empty() && self->m_doc)
+            arg = resolve_url(self->m_doc->base_url(), arg);
+        bool ok = self->m_cb.on_media_command(n.get(), cmd, arg, num);
+        return JS_NewBool(ctx, ok);
+    }
+
+    static JSValue js_media_query_native(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+        auto *self = from_ctx(ctx);
+        if (!self || !self->m_cb.on_media_query || argc < 1) return JS_NULL;
+        auto n = unwrap_node(ctx, argv[0]);
+        if (!n) return JS_NULL;
+        JsMediaState st;
+        if (!self->m_cb.on_media_query(n.get(), st)) return JS_NULL;
+        JSValue obj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, obj, "paused", JS_NewBool(ctx, st.paused));
+        JS_SetPropertyStr(ctx, obj, "ended", JS_NewBool(ctx, st.ended));
+        JS_SetPropertyStr(ctx, obj, "seeking", JS_NewBool(ctx, st.seeking));
+        JS_SetPropertyStr(ctx, obj, "muted", JS_NewBool(ctx, st.muted));
+        JS_SetPropertyStr(ctx, obj, "loop", JS_NewBool(ctx, st.loop));
+        JS_SetPropertyStr(ctx, obj, "hasError", JS_NewBool(ctx, st.has_error));
+        JS_SetPropertyStr(ctx, obj, "currentTime", JS_NewFloat64(ctx, st.current_time));
+        JS_SetPropertyStr(ctx, obj, "duration", JS_NewFloat64(ctx, st.duration));
+        JS_SetPropertyStr(ctx, obj, "volume", JS_NewFloat64(ctx, st.volume));
+        JS_SetPropertyStr(ctx, obj, "playbackRate", JS_NewFloat64(ctx, st.playback_rate));
+        JS_SetPropertyStr(ctx, obj, "bufferedStart", JS_NewFloat64(ctx, st.buffered_start));
+        JS_SetPropertyStr(ctx, obj, "bufferedEnd", JS_NewFloat64(ctx, st.buffered_end));
+        JS_SetPropertyStr(ctx, obj, "playedStart", JS_NewFloat64(ctx, st.played_start));
+        JS_SetPropertyStr(ctx, obj, "playedEnd", JS_NewFloat64(ctx, st.played_end));
+        JS_SetPropertyStr(ctx, obj, "readyState", JS_NewInt32(ctx, st.ready_state));
+        JS_SetPropertyStr(ctx, obj, "networkState", JS_NewInt32(ctx, st.network_state));
+        JS_SetPropertyStr(ctx, obj, "videoWidth", JS_NewInt32(ctx, st.video_width));
+        JS_SetPropertyStr(ctx, obj, "videoHeight", JS_NewInt32(ctx, st.video_height));
+        JS_SetPropertyStr(ctx, obj, "currentSrc", JS_NewString(ctx, st.current_src.c_str()));
+        return obj;
+    }
+
+    static JSValue js_media_can_play_native(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+        auto *self = from_ctx(ctx);
+        if (!self || !self->m_cb.on_media_can_play || argc < 1) return JS_NewString(ctx, "");
+        const char *ms = JS_ToCString(ctx, argv[0]);
+        std::string mime = ms ? ms : "";
+        if (ms) JS_FreeCString(ctx, ms);
+        std::string res = self->m_cb.on_media_can_play(mime);
+        return JS_NewString(ctx, res.c_str());
+    }
+
     static JSValue win_is_dark_mode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
         auto *self = from_ctx(ctx);
         return JS_NewBool(ctx, self->m_cb.is_dark_mode ? self->m_cb.is_dark_mode() : false);
@@ -3579,10 +4513,12 @@ private:
         JS_SetPropertyStr(m_ctx, loc, "replace", JS_NewCFunction(m_ctx, loc_assign, "replace", 1));
         JS_SetPropertyStr(m_ctx, loc, "reload", JS_NewCFunction(m_ctx, loc_reload, "reload", 0));
         JS_SetPropertyStr(m_ctx, g, "location", loc);
+        JS_SetPropertyStr(m_ctx, g, "origin", JS_NewString(m_ctx, u.origin().c_str()));
 
         // navigator
         JSValue nav = JS_NewObject(m_ctx);
-        JS_SetPropertyStr(m_ctx, nav, "userAgent", JS_NewString(m_ctx, "Mozilla/5.0 FourtyTwo/0.1"));
+        JS_SetPropertyStr(m_ctx, nav, "userAgent", JS_NewString(m_ctx,
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) FourtyTwo/0.1 Chrome/128.0.0.0 Safari/537.36"));
         JS_SetPropertyStr(m_ctx, nav, "language", JS_NewString(m_ctx, "en-US"));
         JSValue langs = JS_NewArray(m_ctx);
         JS_SetPropertyUint32(m_ctx, langs, 0, JS_NewString(m_ctx, "en-US"));
@@ -3621,12 +4557,17 @@ private:
         def_doc_gs("body", doc_get_body);
         def_doc_gs("head", doc_get_head);
         def_doc_gs("documentElement", doc_get_documentElement);
+        def_doc_gs("scrollingElement", doc_get_documentElement);
         def_doc_gs("currentScript", doc_get_currentScript);
+        def_doc_gs("scripts", doc_get_scripts);
         def_doc_gs("activeElement", doc_get_activeElement);
         def_doc_gs("cookie", doc_get_cookie, doc_set_cookie);
-        def_doc_gs("firstChild", doc_get_documentElement);
-        def_doc_gs("lastChild", doc_get_documentElement);
-        def_doc_gs("firstElementChild", doc_get_documentElement);
+        def_doc_gs("firstChild", el_get_firstChild);
+        def_doc_gs("lastChild", el_get_lastChild);
+        def_doc_gs("firstElementChild", el_get_firstElementChild);
+        def_doc_gs("lastElementChild", el_get_lastElementChild);
+        def_doc_gs("childNodes", el_get_childNodes);
+        def_doc_gs("children", el_get_children);
         JS_SetPropertyStr(m_ctx, doc, "URL", JS_NewString(m_ctx, (m_doc ? m_doc->url : "").c_str()));
         JS_SetPropertyStr(m_ctx, doc, "baseURI", JS_NewString(m_ctx, (m_doc ? m_doc->base_url() : "").c_str()));
         JS_SetPropertyStr(m_ctx, doc, "documentURI", JS_NewString(m_ctx, (m_doc ? m_doc->url : "").c_str()));
@@ -3638,9 +4579,17 @@ private:
         JS_SetPropertyStr(m_ctx, doc, "readyState", JS_NewString(m_ctx, "loading"));
         JS_SetPropertyStr(m_ctx, doc, "visibilityState", JS_NewString(m_ctx, "visible"));
         JS_SetPropertyStr(m_ctx, doc, "hidden", JS_NewBool(m_ctx, false));
+        JS_SetPropertyStr(m_ctx, doc, "prerendering", JS_NewBool(m_ctx, false));
+        JS_SetPropertyStr(m_ctx, doc, "fullscreenElement", JS_NULL);
+        JS_SetPropertyStr(m_ctx, doc, "fullscreenEnabled", JS_NewBool(m_ctx, false));
+        JS_SetPropertyStr(m_ctx, doc, "pictureInPictureElement", JS_NULL);
+        JS_SetPropertyStr(m_ctx, doc, "pictureInPictureEnabled", JS_NewBool(m_ctx, false));
         JS_SetPropertyStr(m_ctx, doc, "nodeType", JS_NewInt32(m_ctx, 9));
         JS_SetPropertyStr(m_ctx, doc, "nodeName", JS_NewString(m_ctx, "#document"));
         JS_SetPropertyStr(m_ctx, doc, "ownerDocument", JS_NULL);
+        JS_SetPropertyStr(m_ctx, doc, "parentNode", JS_NULL);
+        JS_SetPropertyStr(m_ctx, doc, "parentElement", JS_NULL);
+        JS_SetPropertyStr(m_ctx, doc, "isConnected", JS_NewBool(m_ctx, true));
         JS_SetPropertyStr(m_ctx, doc, "defaultView", JS_DupValue(m_ctx, g));
         JS_SetPropertyStr(m_ctx, doc, "styleSheets", JS_NewArray(m_ctx));
         JS_SetPropertyStr(m_ctx, doc, "adoptedStyleSheets", JS_NewArray(m_ctx));
@@ -3656,10 +4605,21 @@ private:
         JS_SetPropertyStr(m_ctx, doc, "createComment", JS_NewCFunction(m_ctx, doc_createComment, "createComment", 1));
         JS_SetPropertyStr(m_ctx, doc, "createDocumentFragment", JS_NewCFunction(m_ctx, doc_createDocumentFragment, "createDocumentFragment", 0));
         JS_SetPropertyStr(m_ctx, doc, "importNode", JS_NewCFunction(m_ctx, doc_importNode, "importNode", 2));
+        JS_SetPropertyStr(m_ctx, doc, "appendChild", JS_NewCFunction(m_ctx, el_appendChild, "appendChild", 1));
+        JS_SetPropertyStr(m_ctx, doc, "insertBefore", JS_NewCFunction(m_ctx, el_insertBefore, "insertBefore", 2));
+        JS_SetPropertyStr(m_ctx, doc, "removeChild", JS_NewCFunction(m_ctx, el_removeChild, "removeChild", 1));
+        JS_SetPropertyStr(m_ctx, doc, "replaceChild", JS_NewCFunction(m_ctx, el_replaceChild, "replaceChild", 2));
+        JS_SetPropertyStr(m_ctx, doc, "replaceChildren", JS_NewCFunction(m_ctx, el_replaceChildren, "replaceChildren", 1));
+        JS_SetPropertyStr(m_ctx, doc, "contains", JS_NewCFunction(m_ctx, el_contains, "contains", 1));
+        JS_SetPropertyStr(m_ctx, doc, "compareDocumentPosition", JS_NewCFunction(m_ctx, el_compareDocumentPosition, "compareDocumentPosition", 1));
+        JS_SetPropertyStr(m_ctx, doc, "isEqualNode", JS_NewCFunction(m_ctx, el_isEqualNode, "isEqualNode", 1));
+        JS_SetPropertyStr(m_ctx, doc, "isSameNode", JS_NewCFunction(m_ctx, el_isSameNode, "isSameNode", 1));
+        JS_SetPropertyStr(m_ctx, doc, "getRootNode", JS_NewCFunction(m_ctx, el_getRootNode, "getRootNode", 0));
         JS_SetPropertyStr(m_ctx, doc, "addEventListener", JS_NewCFunction(m_ctx, doc_addEventListener, "addEventListener", 2));
         JS_SetPropertyStr(m_ctx, doc, "removeEventListener", JS_NewCFunction(m_ctx, doc_removeEventListener, "removeEventListener", 2));
         JS_SetPropertyStr(m_ctx, doc, "dispatchEvent", JS_NewCFunction(m_ctx, doc_dispatchEvent, "dispatchEvent", 1));
         JS_SetPropertyStr(m_ctx, doc, "write", JS_NewCFunction(m_ctx, el_noop, "write", 1));
+        m_doc_obj = JS_DupValue(m_ctx, doc);
         JS_SetPropertyStr(m_ctx, g, "document", doc);
 
         // Expose Node / Element / HTMLElement constructors on base_proto (parent of dom_proto)
@@ -3793,6 +4753,16 @@ private:
 
         JSValue html_image_ctor = JS_GetPropertyStr(m_ctx, g, "HTMLImageElement");
         JSValue html_image_proto = JS_GetPropertyStr(m_ctx, html_image_ctor, "prototype");
+        def_proto_gs(html_image_proto, "complete", img_get_complete);
+        def_proto_gs(html_image_proto, "naturalWidth", img_get_naturalWidth);
+        def_proto_gs(html_image_proto, "naturalHeight", img_get_naturalHeight);
+        def_proto_gs(html_image_proto, "currentSrc", img_get_currentSrc);
+        def_proto_gs(html_image_proto, "srcset", img_get_srcset, img_set_srcset);
+        def_proto_gs(html_image_proto, "sizes", img_get_sizes, img_set_sizes);
+        def_proto_gs(html_image_proto, "alt", img_get_alt, img_set_alt);
+        def_proto_gs(html_image_proto, "decoding", img_get_decoding, img_set_decoding);
+        def_proto_gs(html_image_proto, "loading", img_get_loading, img_set_loading);
+        JS_SetPropertyStr(m_ctx, html_image_proto, "decode", JS_NewCFunction(m_ctx, img_decode, "decode", 0));
         JSValue image_ctor = JS_NewCFunction2(m_ctx, js_image_constructor, "Image", 2,
                                               JS_CFUNC_constructor, 0);
         JS_SetPropertyStr(m_ctx, image_ctor, "prototype", JS_DupValue(m_ctx, html_image_proto));
@@ -3810,6 +4780,9 @@ private:
         JS_SetPropertyStr(m_ctx, g, "__ft_utf8_encode", JS_NewCFunction(m_ctx, js_utf8_encode_native, "__ft_utf8_encode", 1));
         JS_SetPropertyStr(m_ctx, g, "__ft_utf8_decode", JS_NewCFunction(m_ctx, js_utf8_decode_native, "__ft_utf8_decode", 2));
         JS_SetPropertyStr(m_ctx, g, "__ft_is_dark_mode", JS_NewCFunction(m_ctx, win_is_dark_mode, "__ft_is_dark_mode", 0));
+        JS_SetPropertyStr(m_ctx, g, "__ft_media_cmd", JS_NewCFunction(m_ctx, js_media_cmd_native, "__ft_media_cmd", 4));
+        JS_SetPropertyStr(m_ctx, g, "__ft_media_query", JS_NewCFunction(m_ctx, js_media_query_native, "__ft_media_query", 1));
+        JS_SetPropertyStr(m_ctx, g, "__ft_media_can_play", JS_NewCFunction(m_ctx, js_media_can_play_native, "__ft_media_can_play", 1));
         JSValue perf = JS_NewObject(m_ctx);
         JS_SetPropertyStr(m_ctx, perf, "now", JS_NewCFunction(m_ctx, js_perf_now, "now", 0));
         JS_SetPropertyStr(m_ctx, g, "performance", perf);
@@ -4161,7 +5134,39 @@ private:
                 document.getSelection = function(){ return sel; };
                 document.createRange = makeRange;
                 document.hasFocus = function(){ return true; };
-                document.contains = function(n){ return !!(document.documentElement && document.documentElement.contains(n)); };
+                document.fonts = {
+                    status: 'loaded',
+                    ready: Promise.resolve(),
+                    add(){}, delete(){}, clear(){}, forEach(){},
+                    check(){ return true; },
+                    load(){ return Promise.resolve([]); },
+                    [Symbol.iterator](){ return [][Symbol.iterator](); }
+                };
+                document.implementation = {
+                    createHTMLDocument(title = '') {
+                        const d = document.createElement('div');
+                        return { title: String(title), body: d, head: document.createElement('div'), documentElement: d };
+                    }
+                };
+                Object.defineProperty(HTMLLinkElement.prototype, 'relList', {
+                    get: function() {
+                        const el = this;
+                        const toks = () => (el.getAttribute('rel') || '').trim().split(/\s+/).filter(Boolean);
+                        return {
+                            get value() { return el.getAttribute('rel') || ''; },
+                            set value(v) { el.setAttribute('rel', String(v)); },
+                            get length() { return toks().length; },
+                            contains(t) { return toks().includes(String(t)); },
+                            supports(t) {
+                                const s = String(t).toLowerCase();
+                                return s === 'modulepreload' || s === 'preload' || s === 'stylesheet' ||
+                                       s === 'preconnect' || s === 'prefetch' || s === 'dns-prefetch';
+                            },
+                            [Symbol.iterator]() { return toks()[Symbol.iterator](); }
+                        };
+                    },
+                    configurable: true
+                });
                 document.elementFromPoint = function(){ return null; };
                 document.elementsFromPoint = function(){ return []; };
                 document.caretRangeFromPoint = function(){ return null; };
@@ -4313,32 +5318,96 @@ private:
 
             Node.ELEMENT_NODE = 1; Node.TEXT_NODE = 3; Node.COMMENT_NODE = 8;
             Node.DOCUMENT_NODE = 9; Node.DOCUMENT_FRAGMENT_NODE = 11;
+            Node.DOCUMENT_POSITION_DISCONNECTED = 1;
+            Node.DOCUMENT_POSITION_PRECEDING = 2;
+            Node.DOCUMENT_POSITION_FOLLOWING = 4;
+            Node.DOCUMENT_POSITION_CONTAINS = 8;
+            Node.DOCUMENT_POSITION_CONTAINED_BY = 16;
+            Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
             class URLSearchParams {
                 constructor(init) {
                     this._pairs = [];
+                    this._onChange = null;
+                    this._load(init);
+                }
+                _decode(s) {
+                    const t = String(s).replace(/\+/g, ' ');
+                    try { return decodeURIComponent(t); } catch { return t; }
+                }
+                _load(init) {
+                    this._pairs = [];
                     if (typeof init === 'string') {
                         const s = init.startsWith('?') ? init.slice(1) : init;
                         if (s) for (const part of s.split('&')) {
+                            if (part === '') continue;
                             const i = part.indexOf('=');
-                            const k = decodeURIComponent((i < 0 ? part : part.slice(0, i)).replace(/\+/g, ' '));
-                            const v = decodeURIComponent((i < 0 ? '' : part.slice(i + 1)).replace(/\+/g, ' '));
+                            const k = this._decode(i < 0 ? part : part.slice(0, i));
+                            const v = this._decode(i < 0 ? '' : part.slice(i + 1));
                             this._pairs.push([k, v]);
                         }
+                    } else if (init instanceof URLSearchParams) {
+                        for (const [k, v] of init._pairs) this._pairs.push([k, v]);
+                    } else if (Array.isArray(init)) {
+                        for (const item of init) {
+                            if (item && item.length >= 2) this._pairs.push([String(item[0]), String(item[1])]);
+                        }
                     } else if (init && typeof init === 'object') {
-                        for (const k of Object.keys(init)) this._pairs.push([k, String(init[k])]);
+                        if (typeof init[Symbol.iterator] === 'function') {
+                            for (const item of init) {
+                                if (item && item.length >= 2) this._pairs.push([String(item[0]), String(item[1])]);
+                            }
+                        } else {
+                            for (const k of Object.keys(init)) this._pairs.push([k, String(init[k])]);
+                        }
                     }
                 }
-                get(k) { const f = this._pairs.find(p => p[0] === k); return f ? f[1] : null; }
-                getAll(k) { return this._pairs.filter(p => p[0] === k).map(p => p[1]); }
-                has(k) { return this._pairs.some(p => p[0] === k); }
-                set(k, v) { this.delete(k); this._pairs.push([String(k), String(v)]); }
-                append(k, v) { this._pairs.push([String(k), String(v)]); }
-                delete(k) { this._pairs = this._pairs.filter(p => p[0] !== k); }
+                _notify() { if (this._onChange) this._onChange(); }
+                get size() { return this._pairs.length; }
+                get(k) { const ks = String(k); const f = this._pairs.find(p => p[0] === ks); return f ? f[1] : null; }
+                getAll(k) { const ks = String(k); return this._pairs.filter(p => p[0] === ks).map(p => p[1]); }
+                has(k, v) {
+                    const ks = String(k);
+                    if (arguments.length >= 2 && v !== undefined) {
+                        const vs = String(v);
+                        return this._pairs.some(p => p[0] === ks && p[1] === vs);
+                    }
+                    return this._pairs.some(p => p[0] === ks);
+                }
+                set(k, v) {
+                    const ks = String(k), vs = String(v);
+                    let placed = false;
+                    const next = [];
+                    for (const p of this._pairs) {
+                        if (p[0] === ks) {
+                            if (!placed) { next.push([ks, vs]); placed = true; }
+                        } else {
+                            next.push(p);
+                        }
+                    }
+                    if (!placed) next.push([ks, vs]);
+                    this._pairs = next;
+                    this._notify();
+                }
+                append(k, v) { this._pairs.push([String(k), String(v)]); this._notify(); }
+                delete(k, v) {
+                    const ks = String(k);
+                    if (arguments.length >= 2 && v !== undefined) {
+                        const vs = String(v);
+                        this._pairs = this._pairs.filter(p => !(p[0] === ks && p[1] === vs));
+                    } else {
+                        this._pairs = this._pairs.filter(p => p[0] !== ks);
+                    }
+                    this._notify();
+                }
+                sort() {
+                    this._pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+                    this._notify();
+                }
                 entries() { return this._pairs[Symbol.iterator](); }
                 keys() { return this._pairs.map(p => p[0])[Symbol.iterator](); }
                 values() { return this._pairs.map(p => p[1])[Symbol.iterator](); }
-                forEach(cb) { for (const [k, v] of this._pairs) cb(v, k, this); }
+                forEach(cb, thisArg) { for (const [k, v] of this._pairs) cb.call(thisArg, v, k, this); }
                 [Symbol.iterator]() { return this.entries(); }
                 toString() { return this._pairs.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&'); }
             }
@@ -4346,20 +5415,129 @@ private:
 
             class URL {
                 constructor(url, base) {
-                    const b = base ? (typeof base === 'object' && base.href ? base.href : String(base)) : undefined;
+                    const b = base !== undefined ? (typeof base === 'object' && base && base.href ? base.href : String(base)) : undefined;
                     const p = __ft_parse_url(String(url), b);
                     if (!p.ok) throw new TypeError('Invalid URL: ' + url);
-                    this.href = p.href; this.origin = p.origin; this.protocol = p.protocol;
-                    this.host = p.host; this.hostname = p.hostname; this.port = p.port;
-                    this.pathname = p.pathname; this.search = p.search; this.hash = p.hash;
-                    this.searchParams = new URLSearchParams(p.search);
+                    this._protocol = p.protocol;
+                    this._hostname = p.hostname;
+                    this._port = p.port;
+                    this._host = p.host;
+                    this._origin = p.origin;
+                    this._pathname = p.pathname;
+                    this._search = p.search;
+                    this._hash = p.hash;
+                    this._href = p.href;
+                    this._syncing = false;
+                    this._searchParams = new URLSearchParams(p.search);
+                    this._searchParams._onChange = () => {
+                        if (this._syncing) return;
+                        const qs = this._searchParams.toString();
+                        this._search = qs ? ('?' + qs) : '';
+                        this._rebuildHref();
+                    };
                 }
-                toString() { return this.href; }
-                toJSON() { return this.href; }
+                _rebuildHref() {
+                    const auth = this._host ? ('//' + this._host) : (this._protocol === 'file:' ? '//' : '');
+                    this._href = this._protocol + auth + this._pathname + this._search + this._hash;
+                }
+                _applyParsed(p) {
+                    this._protocol = p.protocol;
+                    this._hostname = p.hostname;
+                    this._port = p.port;
+                    this._host = p.host;
+                    this._origin = p.origin;
+                    this._pathname = p.pathname;
+                    this._search = p.search;
+                    this._hash = p.hash;
+                    this._href = p.href;
+                    this._syncing = true;
+                    this._searchParams._load(p.search);
+                    this._syncing = false;
+                }
+                get href() { return this._href; }
+                set href(v) {
+                    const p = __ft_parse_url(String(v), undefined);
+                    if (!p.ok) throw new TypeError('Invalid URL: ' + v);
+                    this._applyParsed(p);
+                }
+                get origin() { return this._origin; }
+                get protocol() { return this._protocol; }
+                set protocol(v) {
+                    const s = String(v).replace(/:.*$/, '').toLowerCase();
+                    if (!s) return;
+                    const p = __ft_parse_url(s + ':' + this._href.slice(this._protocol.length), undefined);
+                    if (p.ok) this._applyParsed(p);
+                }
+                get host() { return this._host; }
+                set host(v) {
+                    const p = __ft_parse_url(this._protocol + '//' + String(v) + this._pathname + this._search + this._hash, undefined);
+                    if (p.ok) this._applyParsed(p);
+                }
+                get hostname() { return this._hostname; }
+                set hostname(v) {
+                    const portPart = this._port ? (':' + this._port) : '';
+                    const p = __ft_parse_url(this._protocol + '//' + String(v) + portPart + this._pathname + this._search + this._hash, undefined);
+                    if (p.ok) this._applyParsed(p);
+                }
+                get port() { return this._port; }
+                set port(v) {
+                    const ps = String(v).trim();
+                    const portPart = ps ? (':' + ps) : '';
+                    const p = __ft_parse_url(this._protocol + '//' + this._hostname + portPart + this._pathname + this._search + this._hash, undefined);
+                    if (p.ok) this._applyParsed(p);
+                }
+                get pathname() { return this._pathname; }
+                set pathname(v) {
+                    let s = String(v);
+                    if (s && !s.startsWith('/')) s = '/' + s;
+                    this._pathname = s || '/';
+                    this._rebuildHref();
+                }
+                get search() { return this._search; }
+                set search(v) {
+                    let s = String(v);
+                    if (s === '' || s === '?') s = '';
+                    else if (!s.startsWith('?')) s = '?' + s;
+                    this._search = s;
+                    this._syncing = true;
+                    this._searchParams._load(s);
+                    this._syncing = false;
+                    this._rebuildHref();
+                }
+                get hash() { return this._hash; }
+                set hash(v) {
+                    let s = String(v);
+                    if (s === '' || s === '#') s = '';
+                    else if (!s.startsWith('#')) s = '#' + s;
+                    this._hash = s;
+                    this._rebuildHref();
+                }
+                get searchParams() { return this._searchParams; }
+                toString() { return this._href; }
+                toJSON() { return this._href; }
+                static parse(url, base) {
+                    try { return new URL(url, base); } catch { return null; }
+                }
+                static canParse(url, base) {
+                    try { new URL(url, base); return true; } catch { return false; }
+                }
                 static createObjectURL() { return 'blob:null/0'; }
                 static revokeObjectURL() {}
             }
             globalThis.URL = URL;
+
+            globalThis.requestIdleCallback = function(cb, opts) {
+                if (typeof cb !== 'function') return 0;
+                const timeout = (opts && typeof opts === 'object' && opts.timeout > 0) ? Math.min(Number(opts.timeout), 50) : 1;
+                return setTimeout(function() {
+                    const start = performance.now();
+                    cb({
+                        didTimeout: false,
+                        timeRemaining: function() { return Math.max(0, 50 - (performance.now() - start)); }
+                    });
+                }, timeout);
+            };
+            globalThis.cancelIdleCallback = function(id) { clearTimeout(id); };
 
             globalThis.history = {
                 state: null, length: 1, scrollRestoration: 'auto',
@@ -4461,12 +5639,9 @@ private:
             class ClipboardEvent extends Event {
                 constructor(type, init = {}) { super(type, init); this.clipboardData = init.clipboardData || null; }
             }
-            class Animation {
-                constructor() { this.playState = 'finished'; this.finished = Promise.resolve(this); }
-                cancel(){} finish(){} play(){} pause(){}
+            class PopStateEvent extends Event {
+                constructor(type, init = {}) { super(type, init); this.state = init.state !== undefined ? init.state : null; }
             }
-            class CSSTransition extends Animation {}
-            class CSSAnimation extends Animation {}
             globalThis.Event = Event;
             globalThis.CustomEvent = CustomEvent;
             globalThis.UIEvent = UIEvent;
@@ -4479,9 +5654,7 @@ private:
             globalThis.TouchEvent = TouchEvent;
             globalThis.SubmitEvent = SubmitEvent;
             globalThis.ClipboardEvent = ClipboardEvent;
-            globalThis.Animation = Animation;
-            globalThis.CSSTransition = CSSTransition;
-            globalThis.CSSAnimation = CSSAnimation;
+            globalThis.PopStateEvent = PopStateEvent;
 
             const NativeEventTarget = globalThis.EventTarget;
             globalThis.EventTarget = class EventTarget {
@@ -4523,6 +5696,728 @@ private:
                 }
             };
             Object.setPrototypeOf(NativeEventTarget.prototype, globalThis.EventTarget.prototype);
+
+            class KeyframeEffect {
+                constructor(target, keyframes, options) {
+                    this.target = target || null;
+                    this._keyframes = keyframes || null;
+                    this._options = options || {};
+                    this.pseudoElement = (options && typeof options === 'object' && options.pseudoElement) || null;
+                    this.composite = (options && typeof options === 'object' && options.composite) || 'replace';
+                }
+                getKeyframes() {
+                    if (Array.isArray(this._keyframes)) return this._keyframes.slice();
+                    if (this._keyframes && typeof this._keyframes === 'object') return [this._keyframes];
+                    return [];
+                }
+                setKeyframes(kf) { this._keyframes = kf || null; }
+                getTiming() {
+                    if (typeof this._options === 'number') return { duration: this._options, iterations: 1, fill: 'none' };
+                    return Object.assign({ duration: 0, iterations: 1, fill: 'none' }, this._options || {});
+                }
+                getComputedTiming() {
+                    const t = this.getTiming();
+                    const d = typeof t.duration === 'number' ? t.duration : 0;
+                    return { duration: d, endTime: d, activeDuration: d, localTime: d, progress: 1, currentIteration: 0 };
+                }
+            }
+            class Animation extends globalThis.EventTarget {
+                constructor(effect = null, timeline = null) {
+                    super();
+                    this.effect = effect;
+                    this.timeline = timeline;
+                    this.id = '';
+                    this.playState = 'finished';
+                    this.playbackRate = 1;
+                    this.startTime = 0;
+                    this.currentTime = 0;
+                    this.onfinish = null;
+                    this.oncancel = null;
+                    this.onremove = null;
+                    this._cancelled = false;
+                    this.ready = Promise.resolve(this);
+                    this.finished = Promise.resolve(this);
+                    queueMicrotask(() => {
+                        if (this._cancelled) return;
+                        const ev = new Event('finish');
+                        this.dispatchEvent(ev);
+                    });
+                }
+                commitStyles() {
+                    const eff = this.effect;
+                    if (!eff || !eff.target || !eff.target.style || eff.pseudoElement) return;
+                    const kf = eff._keyframes;
+                    if (!kf) return;
+                    const applyProp = (k, v) => {
+                        if (k === 'offset' || k === 'easing' || k === 'composite' || v === undefined || v === null) return;
+                        if (k.startsWith('--')) eff.target.style.setProperty(k, String(v));
+                        else eff.target.style[k] = String(v);
+                    };
+                    if (Array.isArray(kf) && kf.length > 0) {
+                        const last = kf[kf.length - 1];
+                        if (last && typeof last === 'object') {
+                            for (const [k, v] of Object.entries(last)) applyProp(k, v);
+                        }
+                    } else if (typeof kf === 'object') {
+                        for (const [k, v] of Object.entries(kf)) {
+                            const val = Array.isArray(v) ? v[v.length - 1] : v;
+                            applyProp(k, val);
+                        }
+                    }
+                }
+                cancel() { this._cancelled = true; this.playState = 'idle'; }
+                finish() { this.playState = 'finished'; }
+                play() { this.playState = 'finished'; }
+                pause() { this.playState = 'paused'; }
+                persist() {}
+            }
+            class CSSTransition extends Animation {}
+            class CSSAnimation extends Animation {}
+            globalThis.KeyframeEffect = KeyframeEffect;
+            globalThis.Animation = Animation;
+            globalThis.CSSTransition = CSSTransition;
+            globalThis.CSSAnimation = CSSAnimation;
+
+            // HTMLMediaElement / HTMLVideoElement standard DOM surface
+            (function() {
+                const mediaConsts = {
+                    NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+                    HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4
+                };
+                for (const [k, v] of Object.entries(mediaConsts)) {
+                    Object.defineProperty(HTMLMediaElement, k, { value: v, enumerable: true, configurable: true });
+                    Object.defineProperty(HTMLMediaElement.prototype, k, { value: v, enumerable: true, configurable: true });
+                }
+                const emptyTimeRanges = Object.freeze({
+                    length: 0,
+                    start() { throw new DOMException('Index out of range', 'IndexSizeError'); },
+                    end() { throw new DOMException('Index out of range', 'IndexSizeError'); }
+                });
+                const makeRange = (s, e) => {
+                    if (!(e > s)) return emptyTimeRanges;
+                    return {
+                        length: 1,
+                        start(i) { if (i !== 0) throw new DOMException('Index out of range', 'IndexSizeError'); return s; },
+                        end(i) { if (i !== 0) throw new DOMException('Index out of range', 'IndexSizeError'); return e; }
+                    };
+                };
+                const resolveMediaSrc = (el) => {
+                    let s = el.getAttribute('src') || '';
+                    if (!s && typeof el.querySelector === 'function') {
+                        const srcEl = el.querySelector('source[src]');
+                        if (srcEl) s = srcEl.getAttribute('src') || '';
+                    }
+                    return s;
+                };
+                const mediaState = new WeakMap();
+                const getState = (el) => {
+                    let s = mediaState.get(el);
+                    if (!s) {
+                        s = {
+                            currentTime: 0,
+                            muted: null,
+                            volume: 1,
+                            playbackRate: 1,
+                            defaultPlaybackRate: 1,
+                            preservesPitch: true,
+                            srcObject: null,
+                            textTracks: null
+                        };
+                        mediaState.set(el, s);
+                    }
+                    return s;
+                };
+                const queryNative = (el) => (typeof __ft_media_query === 'function' ? __ft_media_query(el) : null);
+                const makeTrackList = () => {
+                    const tl = new globalThis.EventTarget();
+                    tl.length = 0;
+                    tl.onchange = null;
+                    tl.onaddtrack = null;
+                    tl.onremovetrack = null;
+                    tl.getTrackById = () => null;
+                    tl[Symbol.iterator] = function() { return [][Symbol.iterator](); };
+                    return tl;
+                };
+                const reflectBool = (proto, prop, attr, cmdName) => {
+                    Object.defineProperty(proto, prop, {
+                        get() { return this.hasAttribute(attr); },
+                        set(v) {
+                            if (v) this.setAttribute(attr, ''); else this.removeAttribute(attr);
+                            if (cmdName && typeof __ft_media_cmd === 'function') __ft_media_cmd(this, cmdName, '', v ? 1 : 0);
+                        },
+                        enumerable: true, configurable: true
+                    });
+                };
+                const reflectStr = (proto, prop, attr, defVal = '') => {
+                    Object.defineProperty(proto, prop, {
+                        get() { return this.hasAttribute(attr) ? (this.getAttribute(attr) || '') : defVal; },
+                        set(v) { this.setAttribute(attr, v == null ? '' : String(v)); },
+                        enumerable: true, configurable: true
+                    });
+                };
+                const mp = HTMLMediaElement.prototype;
+                Object.defineProperties(mp, {
+                    paused: { get() { const q = queryNative(this); return q ? !!q.paused : true; }, enumerable: true, configurable: true },
+                    ended: { get() { const q = queryNative(this); return q ? !!q.ended : false; }, enumerable: true, configurable: true },
+                    seeking: { get() { const q = queryNative(this); return q ? !!q.seeking : false; }, enumerable: true, configurable: true },
+                    duration: { get() { const q = queryNative(this); return q ? q.duration : NaN; }, enumerable: true, configurable: true },
+                    readyState: { get() { const q = queryNative(this); return q ? q.readyState : 0; }, enumerable: true, configurable: true },
+                    networkState: { get() { const q = queryNative(this); return q ? q.networkState : 0; }, enumerable: true, configurable: true },
+                    error: {
+                        get() {
+                            const q = queryNative(this);
+                            return (q && q.hasError) ? { code: 4, message: 'MEDIA_ERR_SRC_NOT_SUPPORTED' } : null;
+                        },
+                        enumerable: true, configurable: true
+                    },
+                    currentSrc: {
+                        get() { const q = queryNative(this); return (q && q.currentSrc) ? q.currentSrc : resolveMediaSrc(this); },
+                        enumerable: true, configurable: true
+                    },
+                    currentTime: {
+                        get() { const q = queryNative(this); return q ? q.currentTime : getState(this).currentTime; },
+                        set(v) {
+                            const n = Number(v);
+                            const t = (Number.isFinite(n) && n >= 0) ? n : 0;
+                            getState(this).currentTime = t;
+                            if (typeof __ft_media_cmd === 'function') __ft_media_cmd(this, 'seek', '', t);
+                        },
+                        enumerable: true, configurable: true
+                    },
+                    muted: {
+                        get() { const s = getState(this); return s.muted !== null ? s.muted : this.hasAttribute('muted'); },
+                        set(v) {
+                            getState(this).muted = !!v;
+                            if (typeof __ft_media_cmd === 'function') __ft_media_cmd(this, 'muted', '', v ? 1 : 0);
+                        },
+                        enumerable: true, configurable: true
+                    },
+                    volume: {
+                        get() { return getState(this).volume; },
+                        set(v) {
+                            const n = Number(v);
+                            if (Number.isFinite(n)) {
+                                const cl = Math.max(0, Math.min(1, n));
+                                getState(this).volume = cl;
+                                if (typeof __ft_media_cmd === 'function') __ft_media_cmd(this, 'volume', '', cl);
+                            }
+                        },
+                        enumerable: true, configurable: true
+                    },
+                    playbackRate: {
+                        get() { return getState(this).playbackRate; },
+                        set(v) {
+                            const n = Number(v);
+                            if (Number.isFinite(n)) {
+                                getState(this).playbackRate = n;
+                                if (typeof __ft_media_cmd === 'function') __ft_media_cmd(this, 'rate', '', n);
+                            }
+                        },
+                        enumerable: true, configurable: true
+                    },
+                    defaultPlaybackRate: {
+                        get() { return getState(this).defaultPlaybackRate; },
+                        set(v) { const n = Number(v); if (Number.isFinite(n)) getState(this).defaultPlaybackRate = n; },
+                        enumerable: true, configurable: true
+                    },
+                    preservesPitch: {
+                        get() { return getState(this).preservesPitch; },
+                        set(v) { getState(this).preservesPitch = !!v; },
+                        enumerable: true, configurable: true
+                    },
+                    srcObject: {
+                        get() { return getState(this).srcObject; },
+                        set(v) { getState(this).srcObject = v || null; },
+                        enumerable: true, configurable: true
+                    },
+                    buffered: {
+                        get() { const q = queryNative(this); return q ? makeRange(q.bufferedStart, q.bufferedEnd) : emptyTimeRanges; },
+                        enumerable: true, configurable: true
+                    },
+                    played: {
+                        get() { const q = queryNative(this); return q ? makeRange(q.playedStart, q.playedEnd) : emptyTimeRanges; },
+                        enumerable: true, configurable: true
+                    },
+                    seekable: {
+                        get() { const q = queryNative(this); return (q && Number.isFinite(q.duration) && q.duration > 0) ? makeRange(0, q.duration) : emptyTimeRanges; },
+                        enumerable: true, configurable: true
+                    },
+                    textTracks: {
+                        get() { const s = getState(this); if (!s.textTracks) s.textTracks = makeTrackList(); return s.textTracks; },
+                        enumerable: true, configurable: true
+                    },
+                    audioTracks: { get() { return makeTrackList(); }, enumerable: true, configurable: true },
+                    videoTracks: { get() { return makeTrackList(); }, enumerable: true, configurable: true }
+                });
+                reflectBool(mp, 'defaultMuted', 'muted');
+                reflectBool(mp, 'autoplay', 'autoplay');
+                reflectBool(mp, 'loop', 'loop', 'loop');
+                reflectBool(mp, 'controls', 'controls');
+                reflectBool(mp, 'disableRemotePlayback', 'disableremoteplayback');
+                reflectStr(mp, 'preload', 'preload', 'metadata');
+                mp.load = function() {
+                    getState(this).currentTime = 0;
+                    const src = resolveMediaSrc(this);
+                    if (typeof __ft_media_cmd === 'function') __ft_media_cmd(this, 'load', src, 0);
+                };
+                mp.pause = function() {
+                    if (typeof __ft_media_cmd === 'function') __ft_media_cmd(this, 'pause', '', 0);
+                };
+                mp.play = function() {
+                    const src = resolveMediaSrc(this);
+                    if (typeof __ft_media_cmd === 'function' && src) {
+                        __ft_media_cmd(this, 'muted', '', this.muted ? 1 : 0);
+                        __ft_media_cmd(this, 'volume', '', this.volume);
+                        __ft_media_cmd(this, 'loop', '', this.loop ? 1 : 0);
+                        __ft_media_cmd(this, 'rate', '', this.playbackRate);
+                        if (__ft_media_cmd(this, 'play', src, 0))
+                            return Promise.resolve();
+                    }
+                    return Promise.reject(new DOMException('Media playback is not supported', 'NotSupportedError'));
+                };
+                mp.canPlayType = function(type) {
+                    return typeof __ft_media_can_play === 'function' ? __ft_media_can_play(String(type || '')) : '';
+                };
+                mp.fastSeek = function(t) { this.currentTime = t; };
+                mp.addTextTrack = function(kind, label = '', language = '') {
+                    const tr = new globalThis.EventTarget();
+                    tr.kind = String(kind || 'subtitles');
+                    tr.label = String(label || '');
+                    tr.language = String(language || '');
+                    tr.mode = 'disabled';
+                    tr.cues = [];
+                    tr.activeCues = [];
+                    tr.addCue = () => {};
+                    tr.removeCue = () => {};
+                    return tr;
+                };
+
+                const vp = HTMLVideoElement.prototype;
+                reflectStr(vp, 'poster', 'poster', '');
+                reflectBool(vp, 'playsInline', 'playsinline');
+                reflectBool(vp, 'disablePictureInPicture', 'disablepictureinpicture');
+                Object.defineProperties(vp, {
+                    videoWidth: { get() { const q = queryNative(this); return q ? q.videoWidth : 0; }, enumerable: true, configurable: true },
+                    videoHeight: { get() { const q = queryNative(this); return q ? q.videoHeight : 0; }, enumerable: true, configurable: true }
+                });
+                vp.requestPictureInPicture = function() {
+                    return Promise.reject(new DOMException('Picture-in-Picture is not supported', 'NotSupportedError'));
+                };
+                vp.requestVideoFrameCallback = function() { return 0; };
+                vp.cancelVideoFrameCallback = function() {};
+                vp.getVideoPlaybackQuality = function() {
+                    return { creationTime: performance.now(), droppedVideoFrames: 0, totalVideoFrames: 0, corruptedVideoFrames: 0 };
+                };
+            })();
+
+            // HTML Constraint Validation API + text selection API on form controls
+            (function() {
+                class ValidityState {
+                    constructor(el) { this._el = el; }
+                    _eval() {
+                        const el = this._el;
+                        const custom = (el && typeof el._ftCustomValidity === 'string') ? el._ftCustomValidity : '';
+                        const customError = custom.length > 0;
+                        if (!el || el.disabled || el.readOnly) {
+                            return { badInput: false, customError, patternMismatch: false, rangeOverflow: false,
+                                     rangeUnderflow: false, stepMismatch: false, tooLong: false, tooShort: false,
+                                     typeMismatch: false, valueMissing: false, valid: !customError };
+                        }
+                        const tag = el.tagName || '';
+                        const type = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
+                        if (tag === 'INPUT' && (type === 'hidden' || type === 'button' || type === 'submit' || type === 'reset')) {
+                            return { badInput: false, customError, patternMismatch: false, rangeOverflow: false,
+                                     rangeUnderflow: false, stepMismatch: false, tooLong: false, tooShort: false,
+                                     typeMismatch: false, valueMissing: false, valid: !customError };
+                        }
+                        const val = String(el.value ?? '');
+                        let valueMissing = false;
+                        if (el.required) {
+                            if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) valueMissing = !el.checked;
+                            else valueMissing = val.length === 0;
+                        }
+                        let typeMismatch = false;
+                        if (tag === 'INPUT' && val.length > 0) {
+                            if (type === 'email') typeMismatch = !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val);
+                            else if (type === 'url') typeMismatch = !(typeof URL.canParse === 'function' ? URL.canParse(val) : /^https?:\/\//i.test(val));
+                        }
+                        let patternMismatch = false;
+                        const pat = tag === 'INPUT' ? el.getAttribute('pattern') : null;
+                        if (pat && val.length > 0) {
+                            try { patternMismatch = !(new RegExp('^(?:' + pat + ')$').test(val)); } catch {}
+                        }
+                        const minL = parseInt(el.getAttribute('minlength'), 10);
+                        const maxL = parseInt(el.getAttribute('maxlength'), 10);
+                        const tooShort = Number.isFinite(minL) && minL > 0 && val.length > 0 && val.length < minL;
+                        const tooLong  = Number.isFinite(maxL) && maxL >= 0 && val.length > maxL;
+                        let badInput = false, rangeUnderflow = false, rangeOverflow = false;
+                        if (tag === 'INPUT' && type === 'number' && val.length > 0) {
+                            const num = Number(val);
+                            if (!Number.isFinite(num)) badInput = true;
+                            else {
+                                const mn = el.getAttribute('min');
+                                const mx = el.getAttribute('max');
+                                if (mn !== null && mn !== '' && num < Number(mn)) rangeUnderflow = true;
+                                if (mx !== null && mx !== '' && num > Number(mx)) rangeOverflow = true;
+                            }
+                        }
+                        const stepMismatch = false;
+                        const valid = !(badInput || customError || patternMismatch || rangeOverflow ||
+                                        rangeUnderflow || stepMismatch || tooLong || tooShort ||
+                                        typeMismatch || valueMissing);
+                        return { badInput, customError, patternMismatch, rangeOverflow,
+                                 rangeUnderflow, stepMismatch, tooLong, tooShort,
+                                 typeMismatch, valueMissing, valid };
+                    }
+                    get badInput()        { return this._eval().badInput; }
+                    get customError()     { return this._eval().customError; }
+                    get patternMismatch() { return this._eval().patternMismatch; }
+                    get rangeOverflow()   { return this._eval().rangeOverflow; }
+                    get rangeUnderflow()  { return this._eval().rangeUnderflow; }
+                    get stepMismatch()    { return this._eval().stepMismatch; }
+                    get tooLong()         { return this._eval().tooLong; }
+                    get tooShort()        { return this._eval().tooShort; }
+                    get typeMismatch()    { return this._eval().typeMismatch; }
+                    get valueMissing()    { return this._eval().valueMissing; }
+                    get valid()           { return this._eval().valid; }
+                }
+                globalThis.ValidityState = ValidityState;
+
+                const attachValidation = (proto) => {
+                    if (!proto) return;
+                    Object.defineProperties(proto, {
+                        validity: {
+                            get() {
+                                if (!this._ftValidity) this._ftValidity = new ValidityState(this);
+                                return this._ftValidity;
+                            },
+                            enumerable: true, configurable: true
+                        },
+                        willValidate: {
+                            get() {
+                                if (this.disabled || this.readOnly) return false;
+                                if (this.tagName === 'INPUT') {
+                                    const t = String(this.type || 'text').toLowerCase();
+                                    if (t === 'hidden' || t === 'button' || t === 'reset') return false;
+                                }
+                                return true;
+                            },
+                            enumerable: true, configurable: true
+                        },
+                        validationMessage: {
+                            get() {
+                                const v = this.validity._eval();
+                                if (v.valid) return '';
+                                if (v.customError) return this._ftCustomValidity || '';
+                                if (v.valueMissing) return 'Please fill out this field.';
+                                if (v.typeMismatch) return 'Please enter a valid value.';
+                                if (v.patternMismatch) return 'Please match the requested format.';
+                                if (v.tooShort) return 'Please lengthen this text.';
+                                if (v.tooLong) return 'Please shorten this text.';
+                                if (v.rangeUnderflow) return 'Value is too low.';
+                                if (v.rangeOverflow) return 'Value is too high.';
+                                if (v.badInput) return 'Please enter a valid value.';
+                                return 'Invalid value.';
+                            },
+                            enumerable: true, configurable: true
+                        }
+                    });
+                    proto.setCustomValidity = function(msg) {
+                        this._ftCustomValidity = msg == null ? '' : String(msg);
+                    };
+                    proto.checkValidity = function() {
+                        if (this.validity.valid) return true;
+                        this.dispatchEvent(new Event('invalid', { bubbles: false, cancelable: true }));
+                        return false;
+                    };
+                    proto.reportValidity = function() { return this.checkValidity(); };
+                };
+
+                const attachSelection = (proto) => {
+                    if (!proto) return;
+                    Object.defineProperties(proto, {
+                        selectionStart: {
+                            get() {
+                                const len = String(this.value ?? '').length;
+                                return typeof this._ftSelStart === 'number' ? Math.min(this._ftSelStart, len) : len;
+                            },
+                            set(v) {
+                                const len = String(this.value ?? '').length;
+                                this._ftSelStart = Math.max(0, Math.min(Number(v) || 0, len));
+                            },
+                            enumerable: true, configurable: true
+                        },
+                        selectionEnd: {
+                            get() {
+                                const len = String(this.value ?? '').length;
+                                return typeof this._ftSelEnd === 'number' ? Math.min(this._ftSelEnd, len) : len;
+                            },
+                            set(v) {
+                                const len = String(this.value ?? '').length;
+                                this._ftSelEnd = Math.max(0, Math.min(Number(v) || 0, len));
+                            },
+                            enumerable: true, configurable: true
+                        },
+                        selectionDirection: {
+                            get() { return this._ftSelDir || 'none'; },
+                            set(v) { this._ftSelDir = String(v || 'none'); },
+                            enumerable: true, configurable: true
+                        },
+                        defaultValue: {
+                            get() { return this.getAttribute('value') || ''; },
+                            set(v) { this.setAttribute('value', v == null ? '' : String(v)); },
+                            enumerable: true, configurable: true
+                        },
+                        minLength: {
+                            get() { const n = parseInt(this.getAttribute('minlength'), 10); return Number.isFinite(n) ? n : -1; },
+                            set(v) { this.setAttribute('minlength', String(v)); },
+                            enumerable: true, configurable: true
+                        },
+                        maxLength: {
+                            get() { const n = parseInt(this.getAttribute('maxlength'), 10); return Number.isFinite(n) ? n : -1; },
+                            set(v) { this.setAttribute('maxlength', String(v)); },
+                            enumerable: true, configurable: true
+                        },
+                        pattern: {
+                            get() { return this.getAttribute('pattern') || ''; },
+                            set(v) { this.setAttribute('pattern', v == null ? '' : String(v)); },
+                            enumerable: true, configurable: true
+                        },
+                        autocomplete: {
+                            get() { return this.getAttribute('autocomplete') || ''; },
+                            set(v) { this.setAttribute('autocomplete', v == null ? '' : String(v)); },
+                            enumerable: true, configurable: true
+                        }
+                    });
+                    proto.setSelectionRange = function(start, end, dir) {
+                        const len = String(this.value ?? '').length;
+                        const s = Math.max(0, Math.min(Number(start) || 0, len));
+                        const e = Math.max(s, Math.min(Number(end) || 0, len));
+                        this._ftSelStart = s;
+                        this._ftSelEnd = e;
+                        if (dir) this._ftSelDir = String(dir);
+                    };
+                    proto.select = function() {
+                        const len = String(this.value ?? '').length;
+                        this._ftSelStart = 0;
+                        this._ftSelEnd = len;
+                    };
+                };
+
+                attachValidation(HTMLInputElement.prototype);
+                attachValidation(HTMLTextAreaElement.prototype);
+                attachValidation(HTMLSelectElement.prototype);
+                attachValidation(HTMLButtonElement.prototype);
+                attachSelection(HTMLInputElement.prototype);
+                attachSelection(HTMLTextAreaElement.prototype);
+
+                HTMLFormElement.prototype.checkValidity = function() {
+                    let ok = true;
+                    for (const el of this.querySelectorAll('input, textarea, select')) {
+                        if (typeof el.checkValidity === 'function' && !el.checkValidity()) ok = false;
+                    }
+                    return ok;
+                };
+                HTMLFormElement.prototype.reportValidity = function() { return this.checkValidity(); };
+                HTMLFormElement.prototype.reset = function() {
+                    for (const el of this.querySelectorAll('input, textarea')) {
+                        el.value = el.getAttribute('value') || '';
+                    }
+                };
+                Object.defineProperties(HTMLFormElement.prototype, {
+                    elements: {
+                        get() {
+                            const list = Array.from(this.querySelectorAll('input, textarea, select, button, fieldset, output'));
+                            const col = {
+                                get length() { return list.length; },
+                                item(i) { const idx = Number(i); return (idx >= 0 && idx < list.length) ? list[idx] : null; },
+                                namedItem(name) {
+                                    const key = String(name);
+                                    const matches = list.filter(el => el.getAttribute('id') === key || el.getAttribute('name') === key);
+                                    if (matches.length === 0) return null;
+                                    if (matches.length === 1) return matches[0];
+                                    const rl = matches.slice();
+                                    Object.defineProperty(rl, 'value', {
+                                        get() { const chk = matches.find(m => m.checked); return chk ? chk.value : ''; },
+                                        set(v) { const m = matches.find(x => x.value === String(v)); if (m) m.checked = true; }
+                                    });
+                                    return rl;
+                                },
+                                [Symbol.iterator]() { return list[Symbol.iterator](); }
+                            };
+                            return new Proxy(col, {
+                                get(target, prop, recv) {
+                                    if (prop in target) return Reflect.get(target, prop, recv);
+                                    if (typeof prop === 'string') {
+                                        const idx = Number(prop);
+                                        if (Number.isInteger(idx) && idx >= 0 && idx < list.length) return list[idx];
+                                        const named = target.namedItem(prop);
+                                        if (named !== null) return named;
+                                    }
+                                    return undefined;
+                                },
+                                has(target, prop) {
+                                    if (prop in target) return true;
+                                    if (typeof prop === 'string') {
+                                        const idx = Number(prop);
+                                        if (Number.isInteger(idx) && idx >= 0 && idx < list.length) return true;
+                                        return target.namedItem(prop) !== null;
+                                    }
+                                    return false;
+                                }
+                            });
+                        },
+                        enumerable: true, configurable: true
+                    },
+                    action: {
+                        get() {
+                            const raw = this.getAttribute('action');
+                            if (!raw) return location.href;
+                            try { return new URL(raw, location.href).href; } catch { return raw; }
+                        },
+                        set(v) { this.setAttribute('action', v == null ? '' : String(v)); },
+                        enumerable: true, configurable: true
+                    },
+                    method: {
+                        get() { return (this.getAttribute('method') || 'get').toLowerCase(); },
+                        set(v) { this.setAttribute('method', v == null ? 'get' : String(v)); },
+                        enumerable: true, configurable: true
+                    }
+                });
+                for (const p of [HTMLInputElement.prototype, HTMLTextAreaElement.prototype, HTMLSelectElement.prototype, HTMLButtonElement.prototype]) {
+                    if (!p) continue;
+                    Object.defineProperty(p, 'form', {
+                        get() {
+                            const fid = this.getAttribute('form');
+                            if (fid) return document.getElementById(fid);
+                            let cur = this.parentNode;
+                            while (cur) {
+                                if (cur.tagName === 'FORM') return cur;
+                                cur = cur.parentNode;
+                            }
+                            return null;
+                        },
+                        enumerable: true, configurable: true
+                    });
+                }
+                if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon !== 'function') {
+                    navigator.sendBeacon = function(url, data) {
+                        try {
+                            const target = new URL(String(url), location.href).href;
+                            fetch(target, { method: 'POST', body: data !== undefined ? data : '', keepalive: true }).catch(() => {});
+                            return true;
+                        } catch {
+                            return false;
+                        }
+                    };
+                }
+                if (typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.prototype) {
+                    Object.defineProperty(HTMLScriptElement.prototype, 'noModule', {
+                        get() { return this.hasAttribute('nomodule'); },
+                        set(v) { if (v) this.setAttribute('nomodule', ''); else this.removeAttribute('nomodule'); },
+                        enumerable: true, configurable: true
+                    });
+                }
+                if (typeof globalThis.name !== 'string')
+                    globalThis.name = '';
+                // HTMLElement reflected global string/boolean attributes (e.g. documentElement.lang for OneTrust)
+                if (typeof HTMLElement !== 'undefined' && HTMLElement.prototype) {
+                    for (const [prop, attr] of [['lang','lang'], ['dir','dir'], ['title','title'], ['accessKey','accesskey']]) {
+                        if (!(prop in HTMLElement.prototype)) {
+                            Object.defineProperty(HTMLElement.prototype, prop, {
+                                get() { return this.getAttribute(attr) || ''; },
+                                set(v) { this.setAttribute(attr, v == null ? '' : String(v)); },
+                                enumerable: true, configurable: true
+                            });
+                        }
+                    }
+                    if (!('draggable' in HTMLElement.prototype)) {
+                        Object.defineProperty(HTMLElement.prototype, 'draggable', {
+                            get() { return this.getAttribute('draggable') === 'true'; },
+                            set(v) { this.setAttribute('draggable', v ? 'true' : 'false'); },
+                            enumerable: true, configurable: true
+                        });
+                    }
+                    if (!('spellcheck' in HTMLElement.prototype)) {
+                        Object.defineProperty(HTMLElement.prototype, 'spellcheck', {
+                            get() { return this.getAttribute('spellcheck') !== 'false'; },
+                            set(v) { this.setAttribute('spellcheck', v ? 'true' : 'false'); },
+                            enumerable: true, configurable: true
+                        });
+                    }
+                    if (!('translate' in HTMLElement.prototype)) {
+                        Object.defineProperty(HTMLElement.prototype, 'translate', {
+                            get() { return this.getAttribute('translate') !== 'no'; },
+                            set(v) { this.setAttribute('translate', v ? 'yes' : 'no'); },
+                            enumerable: true, configurable: true
+                        });
+                    }
+                }
+                // HTMLAnchorElement URLUtils decomposition properties (host, hostname, pathname, search, hash, protocol, port, origin)
+                if (typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement.prototype) {
+                    const parseAnchorUrl = (el) => {
+                        const h = el.href;
+                        if (!h) return null;
+                        try { return new URL(h, location.href); } catch { return null; }
+                    };
+                    for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) {
+                        Object.defineProperty(HTMLAnchorElement.prototype, part, {
+                            get() { const u = parseAnchorUrl(this); return u ? u[part] : ''; },
+                            set(v) {
+                                if (part === 'origin') return;
+                                const u = parseAnchorUrl(this);
+                                if (!u) return;
+                                u[part] = v == null ? '' : String(v);
+                                this.href = u.href;
+                            },
+                            enumerable: true, configurable: true
+                        });
+                    }
+                }
+                // Annex B legacy RegExp.$1..$9, input, lastMatch, leftContext, rightContext
+                if (!('$1' in RegExp)) {
+                    let lastInput = '', lastMatch = '', lastParen = '', leftCtx = '', rightCtx = '';
+                    const groups = ['', '', '', '', '', '', '', '', ''];
+                    const recordMatch = (res, str) => {
+                        if (!res) return;
+                        const s = String(str);
+                        const idx = typeof res.index === 'number' ? res.index : 0;
+                        const m0 = res[0] != null ? String(res[0]) : '';
+                        lastInput = s;
+                        lastMatch = m0;
+                        leftCtx = s.slice(0, idx);
+                        rightCtx = s.slice(idx + m0.length);
+                        lastParen = res.length > 1 && res[res.length - 1] != null ? String(res[res.length - 1]) : '';
+                        for (let i = 0; i < 9; ++i)
+                            groups[i] = (i + 1 < res.length && res[i + 1] != null) ? String(res[i + 1]) : '';
+                    };
+                    const origExec = RegExp.prototype.exec;
+                    RegExp.prototype.exec = function(str) {
+                        const res = origExec.call(this, str);
+                        if (res) recordMatch(res, str);
+                        return res;
+                    };
+                    RegExp.prototype.test = function(str) {
+                        return this.exec(str) !== null;
+                    };
+                    for (let i = 0; i < 9; ++i) {
+                        const idx = i;
+                        Object.defineProperty(RegExp, '$' + (i + 1), { get() { return groups[idx]; }, configurable: true });
+                    }
+                    Object.defineProperties(RegExp, {
+                        input:        { get() { return lastInput; }, set(v) { lastInput = String(v); }, configurable: true },
+                        $_:           { get() { return lastInput; }, set(v) { lastInput = String(v); }, configurable: true },
+                        lastMatch:    { get() { return lastMatch; }, configurable: true },
+                        '$&':         { get() { return lastMatch; }, configurable: true },
+                        lastParen:    { get() { return lastParen; }, configurable: true },
+                        '$+':         { get() { return lastParen; }, configurable: true },
+                        leftContext:  { get() { return leftCtx; }, configurable: true },
+                        '$`':         { get() { return leftCtx; }, configurable: true },
+                        rightContext: { get() { return rightCtx; }, configurable: true },
+                        "$'":         { get() { return rightCtx; }, configurable: true }
+                    });
+                }
+            })();
 
             class ErrorEvent extends Event {
                 constructor(type, init = {}) {
@@ -5362,9 +7257,212 @@ private:
                     }
                 };
             })();
-            Element.prototype.animate = function() { return new Animation(); };
+            Element.prototype.animate = function(keyframes, options) {
+                return new Animation(new KeyframeEffect(this, keyframes, options));
+            };
             Element.prototype.getAnimations = function() { return []; };
             Element.prototype.getContext = function() { return null; };
+
+            // Canvas 2D API (CanvasRenderingContext2D, ImageData, Path2D, HTMLCanvasElement)
+            (function() {
+                class ImageData {
+                    constructor(a, b, c) {
+                        if (a instanceof Uint8ClampedArray) {
+                            this.data = a;
+                            this.width = Number(b) | 0;
+                            this.height = c !== undefined ? (Number(c) | 0) : ((a.length / 4 / Math.max(1, this.width)) | 0);
+                        } else {
+                            this.width = Math.max(1, Number(a) | 0);
+                            this.height = Math.max(1, Number(b) | 0);
+                            this.data = new Uint8ClampedArray(this.width * this.height * 4);
+                        }
+                        this.colorSpace = 'srgb';
+                    }
+                }
+                class CanvasGradient {
+                    addColorStop() {}
+                }
+                class CanvasPattern {
+                    setTransform() {}
+                }
+                class Path2D {
+                    addPath() {}
+                    closePath() {}
+                    moveTo() {}
+                    lineTo() {}
+                    bezierCurveTo() {}
+                    quadraticCurveTo() {}
+                    arc() {}
+                    arcTo() {}
+                    ellipse() {}
+                    rect() {}
+                    roundRect() {}
+                }
+                class CanvasRenderingContext2D {
+                    constructor(canvas) {
+                        this.canvas = canvas;
+                        this.fillStyle = '#000000';
+                        this.strokeStyle = '#000000';
+                        this.globalAlpha = 1.0;
+                        this.globalCompositeOperation = 'source-over';
+                        this.lineWidth = 1.0;
+                        this.lineCap = 'butt';
+                        this.lineJoin = 'miter';
+                        this.miterLimit = 10.0;
+                        this.lineDashOffset = 0.0;
+                        this.font = '10px sans-serif';
+                        this.textAlign = 'start';
+                        this.textBaseline = 'alphabetic';
+                        this.direction = 'ltr';
+                        this.shadowBlur = 0;
+                        this.shadowColor = 'rgba(0, 0, 0, 0)';
+                        this.shadowOffsetX = 0;
+                        this.shadowOffsetY = 0;
+                        this.imageSmoothingEnabled = true;
+                        this.imageSmoothingQuality = 'low';
+                        this.filter = 'none';
+                        this._dash = [];
+                        this._stack = [];
+                        this._m = [1, 0, 0, 1, 0, 0];
+                    }
+                    save() {
+                        this._stack.push({
+                            fillStyle: this.fillStyle, strokeStyle: this.strokeStyle,
+                            globalAlpha: this.globalAlpha, globalCompositeOperation: this.globalCompositeOperation,
+                            lineWidth: this.lineWidth, lineCap: this.lineCap, lineJoin: this.lineJoin,
+                            miterLimit: this.miterLimit, lineDashOffset: this.lineDashOffset,
+                            font: this.font, textAlign: this.textAlign, textBaseline: this.textBaseline,
+                            shadowBlur: this.shadowBlur, shadowColor: this.shadowColor,
+                            shadowOffsetX: this.shadowOffsetX, shadowOffsetY: this.shadowOffsetY,
+                            dash: this._dash.slice(), m: this._m.slice()
+                        });
+                    }
+                    restore() {
+                        const s = this._stack.pop();
+                        if (!s) return;
+                        this.fillStyle = s.fillStyle; this.strokeStyle = s.strokeStyle;
+                        this.globalAlpha = s.globalAlpha; this.globalCompositeOperation = s.globalCompositeOperation;
+                        this.lineWidth = s.lineWidth; this.lineCap = s.lineCap; this.lineJoin = s.lineJoin;
+                        this.miterLimit = s.miterLimit; this.lineDashOffset = s.lineDashOffset;
+                        this.font = s.font; this.textAlign = s.textAlign; this.textBaseline = s.textBaseline;
+                        this.shadowBlur = s.shadowBlur; this.shadowColor = s.shadowColor;
+                        this.shadowOffsetX = s.shadowOffsetX; this.shadowOffsetY = s.shadowOffsetY;
+                        this._dash = s.dash; this._m = s.m;
+                    }
+                    scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
+                    rotate(a) { const c = Math.cos(a), s = Math.sin(a); this.transform(c, s, -s, c, 0, 0); }
+                    translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
+                    transform(a, b, c, d, e, f) {
+                        const m = this._m;
+                        this._m = [
+                            m[0]*a + m[2]*b, m[1]*a + m[3]*b,
+                            m[0]*c + m[2]*d, m[1]*c + m[3]*d,
+                            m[0]*e + m[2]*f + m[4], m[1]*e + m[3]*f + m[5]
+                        ];
+                    }
+                    setTransform(a, b, c, d, e, f) {
+                        if (a && typeof a === 'object') {
+                            this._m = [a.a ?? 1, a.b ?? 0, a.c ?? 0, a.d ?? 1, a.e ?? 0, a.f ?? 0];
+                        } else {
+                            this._m = [Number(a) || 0, Number(b) || 0, Number(c) || 0, Number(d) || 0, Number(e) || 0, Number(f) || 0];
+                        }
+                    }
+                    resetTransform() { this._m = [1, 0, 0, 1, 0, 0]; }
+                    getTransform() {
+                        const m = this._m;
+                        return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], is2D: true };
+                    }
+                    setLineDash(segs) { this._dash = Array.isArray(segs) ? segs.map(Number) : []; }
+                    getLineDash() { return this._dash.slice(); }
+                    beginPath() {}
+                    closePath() {}
+                    moveTo() {}
+                    lineTo() {}
+                    bezierCurveTo() {}
+                    quadraticCurveTo() {}
+                    arc() {}
+                    arcTo() {}
+                    ellipse() {}
+                    rect() {}
+                    roundRect() {}
+                    fill() {}
+                    stroke() {}
+                    clip() {}
+                    isPointInPath() { return false; }
+                    isPointInStroke() { return false; }
+                    clearRect() {}
+                    fillRect() {}
+                    strokeRect() {}
+                    fillText() {}
+                    strokeText() {}
+                    drawImage() {}
+                    drawFocusIfNeeded() {}
+                    measureText(text) {
+                        const s = String(text ?? '');
+                        const m = /(\d+(?:\.\d+)?)px/.exec(String(this.font || ''));
+                        const px = m ? parseFloat(m[1]) : 10;
+                        const w = s.length * px * 0.6;
+                        return {
+                            width: w,
+                            actualBoundingBoxLeft: 0,
+                            actualBoundingBoxRight: w,
+                            actualBoundingBoxAscent: px * 0.8,
+                            actualBoundingBoxDescent: px * 0.2,
+                            fontBoundingBoxAscent: px * 0.85,
+                            fontBoundingBoxDescent: px * 0.25,
+                            emHeightAscent: px * 0.8,
+                            emHeightDescent: px * 0.2
+                        };
+                    }
+                    createImageData(w, h) {
+                        if (w && typeof w === 'object' && 'width' in w) return new ImageData(w.width, w.height);
+                        return new ImageData(w, h);
+                    }
+                    getImageData(sx, sy, sw, sh) { return new ImageData(sw, sh); }
+                    putImageData() {}
+                    createLinearGradient() { return new CanvasGradient(); }
+                    createRadialGradient() { return new CanvasGradient(); }
+                    createConicGradient() { return new CanvasGradient(); }
+                    createPattern() { return new CanvasPattern(); }
+                }
+                globalThis.ImageData = ImageData;
+                globalThis.CanvasGradient = CanvasGradient;
+                globalThis.CanvasPattern = CanvasPattern;
+                globalThis.Path2D = Path2D;
+                globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+
+                if (typeof HTMLCanvasElement !== 'undefined' && HTMLCanvasElement.prototype) {
+                    const cp = HTMLCanvasElement.prototype;
+                    Object.defineProperties(cp, {
+                        width: {
+                            get() { const n = parseInt(this.getAttribute('width'), 10); return Number.isFinite(n) && n >= 0 ? n : 300; },
+                            set(v) { const n = Math.max(0, Number(v) | 0); this.setAttribute('width', String(n)); },
+                            enumerable: true, configurable: true
+                        },
+                        height: {
+                            get() { const n = parseInt(this.getAttribute('height'), 10); return Number.isFinite(n) && n >= 0 ? n : 150; },
+                            set(v) { const n = Math.max(0, Number(v) | 0); this.setAttribute('height', String(n)); },
+                            enumerable: true, configurable: true
+                        }
+                    });
+                    cp.getContext = function(type) {
+                        if (String(type || '').toLowerCase() === '2d') {
+                            if (!this._ftCtx2d) this._ftCtx2d = new CanvasRenderingContext2D(this);
+                            return this._ftCtx2d;
+                        }
+                        return null;
+                    };
+                    cp.toDataURL = function() {
+                        return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+                    };
+                    cp.toBlob = function(cb, type) {
+                        if (typeof cb === 'function') {
+                            const b = new Blob([], { type: type || 'image/png' });
+                            queueMicrotask(() => cb(b));
+                        }
+                    };
+                }
+            })();
 
             // Accurate instanceof checks for HTML*/SVG*/Text/Comment/Document/Window
             (function(){
@@ -6290,6 +8388,43 @@ private:
                     return t.readable;
                 }
                 cancel(reason) { return this._cancelInternal(reason); }
+                tee() {
+                    if (this._locked) throw new TypeError('ReadableStream is locked');
+                    const reader = this.getReader();
+                    let c1, c2;
+                    let reading = false;
+                    let closed1 = false, closed2 = false;
+                    let cancel1 = false, cancel2 = false;
+                    const pull = () => {
+                        if (reading || (closed1 && closed2)) return;
+                        reading = true;
+                        reader.read().then(({ value, done }) => {
+                            reading = false;
+                            if (done) {
+                                if (!closed1) { closed1 = true; c1.close(); }
+                                if (!closed2) { closed2 = true; c2.close(); }
+                                return;
+                            }
+                            if (!cancel1 && !closed1) c1.enqueue(value);
+                            if (!cancel2 && !closed2) c2.enqueue(value);
+                        }, (err) => {
+                            reading = false;
+                            if (!closed1) { closed1 = true; c1.error(err); }
+                            if (!closed2) { closed2 = true; c2.error(err); }
+                        });
+                    };
+                    const s1 = new ReadableStream({
+                        start(c) { c1 = c; },
+                        pull() { pull(); },
+                        cancel(r) { cancel1 = true; closed1 = true; if (cancel2) return reader.cancel(r); }
+                    });
+                    const s2 = new ReadableStream({
+                        start(c) { c2 = c; },
+                        pull() { pull(); },
+                        cancel(r) { cancel2 = true; closed2 = true; if (cancel1) return reader.cancel(r); }
+                    });
+                    return [s1, s2];
+                }
                 [Symbol.asyncIterator]() {
                     const reader = this.getReader();
                     return {
@@ -6371,13 +8506,17 @@ private:
                     if (!this._isStream) return new TextEncoder().encode(this._body);
                     const reader = this.body.getReader();
                     const parts = []; let total = 0;
-                    for (;;) {
-                        const { value, done } = await reader.read();
-                        if (done) break;
-                        if (value) {
-                            const u = value instanceof Uint8Array ? value : new Uint8Array(value);
-                            parts.push(u); total += u.byteLength;
+                    try {
+                        for (;;) {
+                            const { value, done } = await reader.read();
+                            if (done) break;
+                            if (value) {
+                                const u = value instanceof Uint8Array ? value : new Uint8Array(value);
+                                parts.push(u); total += u.byteLength;
+                            }
                         }
+                    } finally {
+                        reader.releaseLock();
                     }
                     const out = new Uint8Array(total); let off = 0;
                     for (const p of parts) { out.set(p, off); off += p.byteLength; }
@@ -6390,6 +8529,10 @@ private:
                     return new TextDecoder().decode(bytes);
                 }
                 async json() { return JSON.parse(await this.text()); }
+                async bytes() {
+                    this.bodyUsed = true;
+                    return await this._readAllBytes();
+                }
                 async blob() {
                     this.bodyUsed = true;
                     return new Blob([await this._readAllBytes()], { type: this.headers.get('content-type') || '' });
@@ -6399,8 +8542,13 @@ private:
                     return (await this._readAllBytes()).buffer;
                 }
                 clone() {
-                    if (!this._isStream) return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
-                    return this;
+                    if (this.bodyUsed || (this.body && this.body.locked))
+                        throw new TypeError('Response body is already used');
+                    if (!this._isStream)
+                        return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
+                    const [s1, s2] = this.body.tee();
+                    this.body = s1;
+                    return new Response(s2, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
                 }
                 static json(data, init = {}) {
                     const h = new Headers(init.headers); h.set('content-type', 'application/json');
@@ -7441,7 +9589,10 @@ private:
                 globalThis.sessionStorage = makeStorage();
             })();
         )JS";
-        JSValue r = JS_Eval(m_ctx, shims, std::strlen(shims), "<web-shims>", JS_EVAL_TYPE_GLOBAL);
+        bool shims_bc = false;
+        JSValue shims_fn = compile_cached(m_ctx, shims, std::strlen(shims), "<web-shims>",
+                                          /*as_module=*/false, /*disk_persist=*/true, shims_bc);
+        JSValue r = JS_IsException(shims_fn) ? JS_EXCEPTION : JS_EvalFunction(m_ctx, shims_fn);
         if (JS_IsException(r))
             emit_console(ConsoleLevel::Error, "web-shims error: " + format_exception());
         JS_FreeValue(m_ctx, r);
@@ -7726,6 +9877,7 @@ private:
     JSValue         m_attributes_fn = JS_UNDEFINED;
     JSValue         m_sheet_fn = JS_UNDEFINED;
     JSValue         m_custom_constructing = JS_UNDEFINED;
+    JSValue         m_doc_obj = JS_UNDEFINED;
 
     bool            m_perf_enabled = false;
     JsPerfStats     m_perf_stats;
@@ -7733,6 +9885,7 @@ private:
     int               m_js_depth = 0;
     bool              m_in_microtask_checkpoint = false;
     bool              m_has_enter_capture = false;
+    bool              m_mod_fetch_failed = false;
     bool              m_deadline_armed = false;
     Clock::time_point m_deadline;
 
@@ -7750,6 +9903,9 @@ private:
     std::unordered_map<uint64_t, JSValue>                    m_node_wrappers;
     std::unordered_map<std::string, JSValue>                 m_tag_protos;
     std::unordered_map<std::string, std::string>             m_mem_cookies;
+    mutable std::mutex                                       m_import_map_mtx;
+    std::unordered_map<std::string, std::string>             m_import_map_imports;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> m_import_map_scopes;
 };
 
 JSClassID QuickJsEngine::s_node_class_id = 0;

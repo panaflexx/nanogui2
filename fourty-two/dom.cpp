@@ -116,6 +116,12 @@ void DomNode::set_attr(const std::string &name, const std::string &value) {
                 kv.second = value;
                 if (low == "value" && !form_value_dirty) form_value = value;
                 if (low == "checked" && !form_checked_dirty) form_checked = true;
+                if (low == "src" && tag == "img") {
+                    img_complete = false;
+                    img_natural_w = 0;
+                    img_natural_h = 0;
+                    img_notified_src.clear();
+                }
                 notify_mutated();
             }
             return;
@@ -124,6 +130,12 @@ void DomNode::set_attr(const std::string &name, const std::string &value) {
     attrs.emplace_back(low, value);
     if (low == "value" && !form_value_dirty) form_value = value;
     if (low == "checked" && !form_checked_dirty) form_checked = true;
+    if (low == "src" && tag == "img") {
+        img_complete = false;
+        img_natural_w = 0;
+        img_natural_h = 0;
+        img_notified_src.clear();
+    }
     notify_mutated();
 }
 
@@ -133,6 +145,12 @@ void DomNode::remove_attr(std::string_view name) {
         if (it->first == low) {
             attrs.erase(it);
             if (low == "checked" && !form_checked_dirty) form_checked = false;
+            if (low == "src" && tag == "img") {
+                img_complete = false;
+                img_natural_w = 0;
+                img_natural_h = 0;
+                img_notified_src.clear();
+            }
             notify_mutated();
             return;
         }
@@ -1033,6 +1051,28 @@ std::vector<std::string> DomDocument::collect_stylesheet_urls() const {
     return out;
 }
 
+static void collect_modulepreloads_rec(const DomNode *n, const std::string &base,
+                                       std::vector<std::string> &out) {
+    if (!n) return;
+    if (n->is_element() && n->tag == "link") {
+        std::string rel = to_lower_str(n->get_attr("rel"));
+        std::string as = to_lower_str(n->get_attr("as"));
+        if (rel == "modulepreload" || (rel == "preload" && as == "script")) {
+            std::string href = n->get_attr("href");
+            if (!href.empty())
+                out.push_back(resolve_url(base, href));
+        }
+    }
+    for (const auto &c : n->children)
+        collect_modulepreloads_rec(c.get(), base, out);
+}
+
+std::vector<std::string> DomDocument::collect_modulepreload_urls() const {
+    std::vector<std::string> out;
+    collect_modulepreloads_rec(m_root.get(), base_url(), out);
+    return out;
+}
+
 static void collect_styles_rec(const DomNode *n, std::string &out) {
     if (!n) return;
     if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
@@ -1067,13 +1107,17 @@ static void collect_scripts_rec(DomNode *n, const std::string &base,
     if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
     if (n->is_element() && n->tag == "script") {
         std::string type = to_lower_str(trim_str(n->get_attr("type")));
+        bool is_module = (type == "module");
+        // HTML Living Standard: ES-module-capable browsers must not execute classic <script nomodule>
+        if (!is_module && n->has_attr("nomodule"))
+            return;
         bool ok_type = type.empty() || type == "text/javascript" ||
-                       type == "application/javascript" || type == "module" ||
+                       type == "application/javascript" || is_module ||
                        type == "application/ecmascript" || type == "text/ecmascript";
         if (ok_type) {
             ScriptSpec s;
             s.node = n;
-            s.is_module = (type == "module");
+            s.is_module = is_module;
             s.defer = n->has_attr("defer");
             s.async_attr = n->has_attr("async");
             std::string src = trim_str(n->get_attr("src"));
@@ -1092,6 +1136,27 @@ static void collect_scripts_rec(DomNode *n, const std::string &base,
 std::vector<ScriptSpec> DomDocument::collect_scripts() const {
     std::vector<ScriptSpec> out;
     collect_scripts_rec(m_root.get(), base_url(), out);
+    return out;
+}
+
+static void collect_import_maps_rec(const DomNode *n, std::vector<std::string> &out) {
+    if (!n) return;
+    if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
+    if (n->is_element() && n->tag == "script") {
+        std::string type = to_lower_str(trim_str(n->get_attr("type")));
+        if (type == "importmap") {
+            std::string body = trim_str(n->text_content());
+            if (!body.empty()) out.push_back(std::move(body));
+        }
+        return;
+    }
+    for (const auto &c : n->children)
+        collect_import_maps_rec(c.get(), out);
+}
+
+std::vector<std::string> DomDocument::collect_import_maps() const {
+    std::vector<std::string> out;
+    collect_import_maps_rec(m_root.get(), out);
     return out;
 }
 

@@ -1582,6 +1582,7 @@ if (NANOGUI_BUILD_EXAMPLES)
         fourty-two/dom.cpp
         fourty-two/css.cpp
         fourty-two/js_quickjs.cpp
+        fourty-two/media_player.cpp
         fourty-two/page_view.cpp
         fourty-two/svg_raster.cpp
         fourty-two/browser_tab.cpp
@@ -1596,6 +1597,22 @@ if (NANOGUI_BUILD_EXAMPLES)
         ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(fourty_two PRIVATE
         nanogui gumbo qjs CURL::libcurl ${NANOGUI_LIBS})
+
+    if (_SW_FFMPEG_FOUND)
+      target_sources(fourty_two PRIVATE
+          safewatch/video_stream.cpp
+          safewatch/video_renderer.cpp
+          safewatch/audio_output.cpp)
+      target_compile_definitions(fourty_two PRIVATE FT_HAVE_FFMPEG=1 SAFEWATCH_HAS_FFMPEG=1)
+      if (_SW_FFMPEG_INCS)
+        target_include_directories(fourty_two PRIVATE ${_SW_FFMPEG_INCS})
+      endif()
+      target_link_libraries(fourty_two PRIVATE ${_SW_FFMPEG_LIBS} ${CMAKE_DL_LIBS})
+      if (WIN32)
+        target_link_libraries(fourty_two PRIVATE ws2_32 d3d11 winmm)
+      endif()
+      message(STATUS "fourty-two: HTML5 video/audio enabled via SafeWatch FFmpeg stack.")
+    endif()
 
     if (PkgConfig_FOUND)
       pkg_check_modules(FT_LIBWEBP QUIET libwebp)

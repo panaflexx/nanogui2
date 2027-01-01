@@ -269,8 +269,9 @@ int decode_svg_to_nvg(NVGcontext *ctx, const uint8_t *data, size_t n,
     if (out_w) *out_w = scene.width;
     if (out_h) *out_h = scene.height;
 
-    // Rasterize small icons at 2x for crisp HiDPI rendering
-    float scale = (scene.width < 64.f && scene.height < 64.f) ? 2.f : 1.f;
+    // Rasterize small icons at 2x-3x for crisp HiDPI rendering
+    float scale = (scene.width <= 24.f && scene.height <= 24.f) ? 3.f
+                : (scene.width < 64.f && scene.height < 64.f) ? 2.f : 1.f;
     int pw = std::clamp((int)std::ceil(scene.width * scale), 1, 1024);
     int ph = std::clamp((int)std::ceil(scene.height * scale), 1, 1024);
     float sx = (float)pw / scene.width;

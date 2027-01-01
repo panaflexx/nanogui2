@@ -633,6 +633,7 @@ static bool parse_simple_part(const std::string &tok, SimpleSelector &out, int &
             if (p == "first-child") { out.pseudo = PseudoKind::FirstChild; spec += 10; }
             else if (p == "last-child") { out.pseudo = PseudoKind::LastChild; spec += 10; }
             else if (p == "root") { out.pseudo = PseudoKind::Root; spec += 10; }
+            else if (p == "checked") { out.pseudo = PseudoKind::Checked; spec += 10; }
             else if (p == "link" || p == "any-link") {
                 out.pseudo = PseudoKind::Link;
                 spec += 10;
@@ -864,6 +865,9 @@ static bool match_simple(const DomNode *el, const SimpleSelector &s, uint64_t pa
             break;
         case PseudoKind::Link:
             if (!((el->tag == "a" || el->tag == "area") && el->has_attr("href"))) return false;
+            break;
+        case PseudoKind::Checked:
+            if (!el->current_checked()) return false;
             break;
         case PseudoKind::NthChild: {
             int idx = el->element_index();
@@ -1460,7 +1464,8 @@ void add_user_agent_styles(Stylesheet &sheet, bool dark_mode) {
     std::string ua = R"CSS(
 head, title, meta, link, style, script, noscript, template, datalist { display: none; }
 dialog:not([open]) { display: none; }
-html, div, section, article, main, header, footer, nav, aside, figure, figcaption, details, summary, address, form, fieldset, dialog { display: block; }
+html, div, section, article, main, header, footer, nav, aside, figure, figcaption, details, summary, address, fieldset, dialog { display: block; }
+form { display: block; margin-bottom: 14px; }
 body { display: block; margin: 8px; }
 span, a, strong, b, em, i, u, s, strike, del, ins, code, kbd, samp, small, sub, sup, mark, abbr, cite, q, time, label { display: inline; }
 h1 { display: block; font-size: 32px; font-weight: bold; margin-top: 16px; margin-bottom: 10px; }
@@ -1797,7 +1802,10 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
                 cs.clip_sr_only = true;
             break;
         case CssPropId::Transform:
-            if (low.find("-100%") != std::string::npos || low.find("-200%") != std::string::npos) {
+            if (low.find("-100%") != std::string::npos || low.find("-200%") != std::string::npos ||
+                low.find("translate(100%") != std::string::npos ||
+                low.find("translatex(100%") != std::string::npos ||
+                low.find("translate3d(100%") != std::string::npos) {
                 cs.offscreen_hidden = true;
             } else if (low == "none" || low == "0 0") {
                 cs.offscreen_hidden = false;
@@ -2014,12 +2022,12 @@ static void apply_decl(const CssDecl &d, ComputedStyle &cs,
             break;
         }
         case CssPropId::Width:
-            if (low == "auto") { cs.width_px = 0.f; cs.width_pct = 0.f; }
+            if (low == "auto" || low == "inherit") { cs.width_px = 0.f; cs.width_pct = 0.f; cs.width_zero = false; }
             else {
                 float px = 0, pct = 0;
                 if (parse_css_length(low, em_px, viewport_w, px, pct)) {
-                    if (pct > 0.f) { cs.width_pct = pct; cs.width_px = 0.f; }
-                    else if (px >= 0.f) { cs.width_px = px; cs.width_pct = 0.f; }
+                    if (pct > 0.f) { cs.width_pct = pct; cs.width_px = 0.f; cs.width_zero = false; }
+                    else if (px >= 0.f) { cs.width_px = px; cs.width_pct = 0.f; cs.width_zero = (px == 0.f); }
                 }
             }
             break;

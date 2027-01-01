@@ -47,6 +47,12 @@ public:
     bool        form_checked_dirty = false;
     int         form_selected_index = -1;
 
+    // Image load state (synced from BrowserTab -> JS HTMLImageElement)
+    bool        img_complete = false;
+    int         img_natural_w = 0;
+    int         img_natural_h = 0;
+    std::string img_notified_src;
+
     // Last rendered viewport-relative layout rect (synced from PageView -> JS getBoundingClientRect)
     float       layout_x = 0.0f;
     float       layout_y = 0.0f;
@@ -186,8 +192,10 @@ public:
 
     // Resource discovery
     std::vector<std::string> collect_stylesheet_urls() const;
+    std::vector<std::string> collect_modulepreload_urls() const;
     std::string collect_inline_styles() const;
     std::vector<ScriptSpec> collect_scripts() const;
+    std::vector<std::string> collect_import_maps() const;
 
     // Dirty tracking for JS mutations -> UI re-render
     bool dirty() const { return m_dirty; }

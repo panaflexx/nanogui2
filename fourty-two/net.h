@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -83,11 +85,30 @@ private:
     };
 
     void worker_loop();
+    void *acquire_curl();
+    void  release_curl(void *curl);
+    bool  disk_cache_read(const std::string &url, NetResponse &out) const;
+    void  disk_cache_write(const std::string &url, const NetResponse &resp, long ttl_s) const;
 
     void *m_share = nullptr; // CURLSH*
     std::mutex m_share_mtx;  // serializes CURLSH lock callbacks
     std::string m_cookie_path;
+    std::string m_cache_dir;
     bool        m_cookies_loaded = false;
+
+    // Reusable CURL* easy handles (preserves warm TCP/TLS/HTTP2 connections across requests)
+    std::mutex          m_pool_mtx;
+    std::vector<void *> m_curl_pool;
+
+    // In-memory HTTP cache for immutable / long-lived GET assets (JS/CSS/images)
+    struct CacheEntry {
+        NetResponse resp;
+        std::chrono::steady_clock::time_point expires_at;
+    };
+    std::mutex m_cache_mtx;
+    std::unordered_map<std::string, CacheEntry> m_http_cache;
+    std::deque<std::string>                     m_cache_order;
+    size_t                                      m_cache_bytes = 0;
 
     std::mutex m_q_mtx;
     std::condition_variable m_q_cv;

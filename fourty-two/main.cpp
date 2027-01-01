@@ -10,8 +10,13 @@
 #include "css.h"
 #include "dom.h"
 #include "js_engine.h"
+#include "media_player.h"
 #include "net.h"
+#include "page_view.h"
 #include "url.h"
+
+#include "plugin/svg_place.h"
+#include "vector.h"
 
 #include <nanogui/nanogui.h>
 
@@ -672,11 +677,15 @@ int run_headless_self_test() {
         ft::add_user_agent_styles(tsheet, false);
         ft::ComputedStyle rcs;
         ft::ComputedStyle tcs = ft::compute_style(tdoc.get_element_by_id("tx"), rcs, tsheet, 720.f, false, tdoc.url);
-        auto cnv = mjs->eval("document.createElement('canvas').getContext('2d') === null", "<canvas-test>");
+        auto cnv = mjs->eval(
+            "(() => { const c = document.createElement('canvas'); const ctx = c.getContext('2d'); "
+            "ctx.fillStyle = 'rgba(0,0,0,0)'; ctx.fillRect(0,0,1,1); "
+            "return (ctx instanceof CanvasRenderingContext2D) && c.getContext('webgl') === null && ctx.measureText('abc').width > 0; })()",
+            "<canvas-test>");
         check(tcs.has_translate && std::fabs(tcs.translate_x - 320.f) < 1.f &&
               tcs.pointer_events_none && tcs.has_top && std::fabs(tcs.top_px - 16.f) < 0.5f &&
               cnv.ok && cnv.value == "true",
-              "CSS transform translateX(min(...)), env() fallback, pointer-events: none, canvas.getContext null");
+              "CSS transform translateX(min(...)), env() fallback, pointer-events: none, Canvas 2D context");
 
         // Element prototype chain (Svelte 5 get_setters() walks up to HTMLElement.prototype)
         auto proto_res = mjs->eval(R"JS((() => {
@@ -998,6 +1007,328 @@ int run_headless_self_test() {
               async_res.ok &&
               async_res.value == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|l1:exclusive",
               "readyState lifecycle, WebCrypto SHA-256 digest, and navigator.locks");
+
+        // Import maps + import.meta.resolve + live URL/URLSearchParams + React 19 document APIs
+        ft::DomDocument im_doc;
+        im_doc.url = "https://x.com/atmoio/status/2138267028167467154";
+        im_doc.parse_html(R"HTML(<!doctype html><html><head>
+            <script type="importmap">{"imports":{
+                "https://abs.twimg.com/x-web/x-web/assets/virtual.js":"https://abs.twimg.com/x-web/x-web/assets/mapped.js",
+                "pkg/":"https://abs.twimg.com/pkg/"
+            }}</script>
+            <script>window.__s = 1;</script>
+        </head><body><svg><path d="M0 0"/></svg></body></html>)HTML");
+        auto imaps = im_doc.collect_import_maps();
+        check(imaps.size() == 1, "DomDocument::collect_import_maps extracts <script type=importmap>");
+
+        auto im_js = ft::create_quickjs_engine();
+        std::string fetched_mod_url;
+        ft::JsHostCallbacks im_cb;
+        im_cb.on_fetch_module = [&](const std::string &mod_url, std::string &code_out) -> bool {
+            fetched_mod_url = mod_url;
+            if (mod_url == "https://abs.twimg.com/x-web/x-web/assets/mapped.js") {
+                code_out = "export const answer = 42; export const resolvedPkg = import.meta.resolve('pkg/util.js');";
+                return true;
+            }
+            return false;
+        };
+        im_js->set_callbacks(im_cb);
+        im_js->reset(&im_doc);
+        for (const auto &im : imaps) im_js->add_import_map(im, im_doc.base_url());
+
+        auto mod_res = im_js->eval(
+            "import { answer, resolvedPkg } from './assets/virtual.js';\n"
+            "globalThis.__imOut = answer + '|' + resolvedPkg + '|' + import.meta.resolve('./assets/virtual.js');",
+            "https://abs.twimg.com/x-web/x-web/entry.js",
+            /*as_module=*/true);
+        auto im_out = im_js->eval("globalThis.__imOut", "<im-check>");
+        check(mod_res.ok &&
+              fetched_mod_url == "https://abs.twimg.com/x-web/x-web/assets/mapped.js" &&
+              im_out.ok &&
+              im_out.value == "42|https://abs.twimg.com/pkg/util.js|https://abs.twimg.com/x-web/x-web/assets/mapped.js",
+              "importmap module remapping, prefix mapping, and import.meta.resolve()");
+
+        auto web_res = im_js->eval(R"JS((function(){
+            const u = URL.parse('/path?a=1', 'https://x.com');
+            u.searchParams.set('b', '2');
+            const urlOk = u !== null && u.href === 'https://x.com/path?a=1&b=2' &&
+                          u.toString() === 'https://x.com/path?a=1&b=2' &&
+                          URL.canParse('https://x.com/ok') && !URL.canParse('not a url') &&
+                          URL.parse('not a url') === null;
+            const originOk = window.origin === 'https://x.com';
+            const popEv = new PopStateEvent('popstate', { state: { p: 1 } });
+            const popOk = popEv.type === 'popstate' && popEv.state.p === 1;
+            const docOk = document.contains(document) && document.contains(document.body) &&
+                          !document.contains(null) &&
+                          document.documentElement.parentNode === document &&
+                          document.documentElement.parentElement === null &&
+                          (document.compareDocumentPosition(document.body) & Node.DOCUMENT_POSITION_CONTAINED_BY) !== 0 &&
+                          (document.head.compareDocumentPosition(document.body) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 &&
+                          document.scripts.length === 2 &&
+                          document.fonts.status === 'loaded';
+            const link = document.createElement('link');
+            const relOk = link.relList.supports('modulepreload');
+            const pathEl = document.querySelector('path');
+            const nsOk = pathEl && pathEl.namespaceURI === 'http://www.w3.org/2000/svg' &&
+                         document.body.namespaceURI === 'http://www.w3.org/1999/xhtml';
+            globalThis.__idleFired = false;
+            requestIdleCallback(d => { if (typeof d.timeRemaining === 'function') globalThis.__idleFired = true; }, { timeout: 10 });
+            return [urlOk, originOk, popOk, docOk, relOk, nsOk].join(',');
+        })())JS", "<x-web-compat-test>");
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        im_js->tick_timers();
+        auto idle_res = im_js->eval("globalThis.__idleFired", "<idle-check>");
+        check(web_res.ok && web_res.value == "true,true,true,true,true,true" &&
+              idle_res.ok && idle_res.value == "true",
+              "URL.parse/canParse/searchParams sync, window.origin, PopStateEvent, document/Node React 19 APIs, requestIdleCallback");
+
+        // Streaming Response.clone() via ReadableStream.tee() (multiple clones + original)
+        im_js->eval(R"JS(
+            globalThis.__cloneOut = '';
+            (async function(){
+                const rs = new ReadableStream({
+                    start(c) {
+                        c.enqueue(new TextEncoder().encode('{"ok":'));
+                        c.enqueue(new TextEncoder().encode('42}'));
+                        c.close();
+                    }
+                });
+                const r0 = new Response(rs, { status: 200, headers: { 'content-type': 'application/json' } });
+                const r1 = r0.clone();
+                const r2 = r0.clone();
+                const [a, b, c] = await Promise.all([r1.json(), r2.json(), r0.json()]);
+                globalThis.__cloneOut = a.ok + '|' + b.ok + '|' + c.ok;
+            })();
+        )JS", "<response-clone-test>");
+        im_js->pump_microtasks();
+        auto clone_res = im_js->eval("globalThis.__cloneOut", "<response-clone-check>");
+        check(clone_res.ok && clone_res.value == "42|42|42",
+              "ReadableStream.tee() and streaming Response.clone()");
+
+        // HTMLMediaElement / HTMLVideoElement + KeyframeEffect / Animation shims
+        im_js->eval(R"JS(
+            globalThis.__mediaAnimOut = '';
+            (async function(){
+                const v = document.createElement('video');
+                v.poster = 'https://pbs.twimg.com/thumb.jpg';
+                v.load();
+                v.pause();
+                let playErr = '';
+                try { await v.play(); } catch (e) { playErr = e && e.name || ''; }
+                const mediaOk = v.paused === true && v.currentTime === 0 && v.ended === false &&
+                                v.readyState === 0 && v.networkState === 0 &&
+                                HTMLMediaElement.HAVE_FUTURE_DATA === 3 && v.HAVE_FUTURE_DATA === 3 &&
+                                v.buffered.length === 0 && v.played.length === 0 &&
+                                v.textTracks.length === 0 && v.canPlayType('video/mp4') === '' &&
+                                v.poster === 'https://pbs.twimg.com/thumb.jpg' &&
+                                playErr === 'NotSupportedError';
+                const d = document.createElement('div');
+                d.style.opacity = '0';
+                let finishFired = false;
+                const anim = d.animate({ opacity: [0, 1] }, { duration: 100 });
+                anim.onfinish = () => { finishFired = true; anim.commitStyles(); };
+                const pseudoAnim = d.animate({ opacity: [0, 0] }, { duration: 0, pseudoElement: '::view-transition' });
+                await Promise.resolve();
+                pseudoAnim.commitStyles();
+                const animOk = (anim.effect instanceof KeyframeEffect) && finishFired && d.style.opacity === '1';
+                globalThis.__mediaAnimOut = mediaOk + '|' + animOk;
+            })();
+        )JS", "<media-anim-test>");
+        im_js->pump_microtasks();
+        auto ma_res = im_js->eval("globalThis.__mediaAnimOut", "<media-anim-check>");
+        check(ma_res.ok && ma_res.value == "true|true",
+              "HTMLMediaElement/HTMLVideoElement defaults and KeyframeEffect/Animation finish + commitStyles");
+
+        // Native media bridge & MediaPlayer::can_play_type()
+        bool mp_ok = ft::MediaPlayer::is_supported()
+            ? (ft::MediaPlayer::can_play_type("video/mp4") == "maybe" &&
+               ft::MediaPlayer::can_play_type("video/mp4; codecs=\"avc1.42E01E\"") == "probably" &&
+               ft::MediaPlayer::can_play_type("application/vnd.apple.mpegurl") == "maybe" &&
+               ft::MediaPlayer::can_play_type("video/x-unknown").empty())
+            : ft::MediaPlayer::can_play_type("video/mp4").empty();
+        check(mp_ok, "MediaPlayer::can_play_type matches FFmpeg build capability");
+
+        // HTML Constraint Validation (ValidityState) + text selection API on form controls
+        auto val_res = im_js->eval(R"JS(
+            (function() {
+                const f = document.createElement('form');
+                const inp = document.createElement('input');
+                inp.type = 'email';
+                inp.required = true;
+                f.appendChild(inp);
+                const emptyMissing = !inp.validity.valid && inp.validity.valueMissing && !f.checkValidity();
+                inp.value = 'not-an-email';
+                const badEmail = !inp.validity.valid && inp.validity.typeMismatch;
+                inp.value = 'user@example.com';
+                const goodEmail = inp.validity.valid && inp.validationMessage === '' && f.checkValidity();
+                inp.setCustomValidity('Taken');
+                const customErr = !inp.validity.valid && inp.validity.customError && inp.validationMessage === 'Taken';
+                inp.setCustomValidity('');
+                inp.setSelectionRange(1, 4);
+                const selOk = inp.selectionStart === 1 && inp.selectionEnd === 4;
+                const m1 = document.createElement('meta'); m1.setAttribute('name', 'a'); m1.setAttribute('content', '1');
+                const m2 = document.createElement('meta'); m2.setAttribute('content', '1'); m2.setAttribute('name', 'a');
+                const m3 = document.createElement('meta'); m3.setAttribute('name', 'a'); m3.setAttribute('content', '2');
+                const eqOk = m1.isEqualNode(m2) && !m1.isEqualNode(m3) && m1.isSameNode(m1) && !m1.isSameNode(m2);
+                inp.setAttribute('name', 'q');
+                const formOk = f.elements.length === 1 && f.elements.namedItem('q') === inp &&
+                               f.elements.q === inp && inp.form === f && typeof navigator.sendBeacon === 'function';
+                return [emptyMissing, badEmail, goodEmail, customErr, selOk, eqOk, formOk].join('|');
+            })()
+        )JS", "<validity-test>");
+        check(val_res.ok && val_res.value == "true|true|true|true|true|true|true",
+              "HTMLInputElement ValidityState, form.elements/namedItem, sendBeacon, setSelectionRange, and isEqualNode");
+
+        // QuickJS bytecode cache test: >4KB classic script + multi-file ES module graph across two fresh realms
+        {
+            std::string pad(4500, ' ');
+            std::string big_classic = pad + "\nglobalThis.__bcClassic = (function(x){ return x * 6 + 7; })(6);";
+            std::string mod_a = std::string(1200, ' ') +
+                "\nimport { bVal } from './mod_b.js';\n"
+                "export const aVal = 20;\n"
+                "globalThis.__bcModOut = (aVal + bVal) + '|' + import.meta.url;\n";
+            std::string mod_b = std::string(1200, ' ') +
+                "\nimport { cVal } from './mod_c.js';\n"
+                "export const bVal = cVal + 12;\n";
+            std::string mod_c = std::string(1200, ' ') +
+                "\nexport const cVal = 10;\n";
+
+            ft::DomDocument bc_doc;
+            bc_doc.url = "https://bc.example/index.html";
+            bc_doc.parse_html("<!doctype html><html><body></body></html>");
+            auto bc_js = ft::create_quickjs_engine();
+            ft::JsHostCallbacks bcb;
+            bcb.on_fetch_module = [&](const std::string &u, std::string &out) -> bool {
+                if (u == "https://bc.example/mod_b.js") { out = mod_b; return true; }
+                if (u == "https://bc.example/mod_c.js") { out = mod_c; return true; }
+                return false;
+            };
+            bc_js->set_callbacks(bcb);
+
+            bool pass1 = false, pass2 = false;
+            int hits2 = 0;
+            for (int run = 0; run < 2; ++run) {
+                bc_js->reset(&bc_doc);
+                bc_js->reset_perf_stats();
+                auto r1 = bc_js->eval(big_classic, "https://bc.example/classic.js", false);
+                auto r2 = bc_js->eval(mod_a, "https://bc.example/mod_a.js", true);
+                bc_js->pump_microtasks();
+                auto chk = bc_js->eval("globalThis.__bcClassic + '|' + globalThis.__bcModOut", "<bc-chk>");
+                bool ok = r1.ok && r2.ok && chk.ok && chk.value == "43|42|https://bc.example/mod_a.js";
+                if (run == 0) pass1 = ok;
+                else { pass2 = ok; hits2 = bc_js->perf_stats().bc_hits; }
+            }
+            check(pass1 && pass2 && hits2 >= 4,
+                  "QuickJS bytecode cache (classic script + ES module graph + import.meta.url)");
+
+            // HTML spec: classic <script nomodule> must be skipped; HTMLScriptElement.prototype.noModule exists
+            ft::DomDocument nm_doc;
+            nm_doc.url = "https://example.com/";
+            nm_doc.parse_html("<!doctype html><html><head>"
+                              "<script nomodule>window.legacy = true;</script>"
+                              "<script>window.modern = true;</script>"
+                              "</head><body></body></html>");
+            auto nm_scripts = nm_doc.collect_scripts();
+            auto nm_prop = bc_js->eval("'noModule' in document.createElement('script')", "<nomodule-chk>");
+            check(nm_scripts.size() == 1 && nm_scripts[0].code.find("modern") != std::string::npos &&
+                  nm_prop.ok && nm_prop.value == "true",
+                  "<script nomodule> skipped and HTMLScriptElement.noModule reflected");
+
+            // window.name, HTMLElement.lang, HTMLAnchorElement URL decomposition, and RegExp.$1..$9
+            auto std_res = bc_js->eval(R"JS(
+                (function() {
+                    const wn = window.name === '';
+                    document.documentElement.setAttribute('lang', 'en_US');
+                    const langOk = document.documentElement.lang === 'en_US';
+                    const a = document.createElement('a');
+                    a.href = 'https://www.paypal.com:443/sdk/js?a=1#top';
+                    const aOk = a.hostname === 'www.paypal.com' && a.pathname === '/sdk/js' && a.search === '?a=1' && a.hash === '#top';
+                    const rxOk = /foo-(K|G)(\d+)/.test('xx foo-G42 yy') && RegExp.$1 === 'G' && RegExp.$2 === '42' && RegExp.lastMatch === 'foo-G42';
+                    return [wn, langOk, aOk, rxOk].join('|');
+                })()
+            )JS", "<web-std-chk>");
+            check(std_res.ok && std_res.value == "true|true|true|true",
+                  "window.name, HTMLElement.lang, HTMLAnchorElement URL parts, and RegExp.$1..$9");
+        }
+    }
+
+    // 25. Inline SVG <use href="#id"> sprite expansion (<symbol>, fill=currentColor, gradients) & size-0
+    {
+        ft::DomDocument sdoc;
+        sdoc.url = "https://x.com/";
+        sdoc.parse_html(
+            "<!doctype html><html><head><style>"
+            ".size-0{width:0;height:0;overflow:hidden;}"
+            ".btn{color:#71767b;}"
+            "</style></head><body>"
+            "<svg id='sprite' class='size-0'>"
+            "  <symbol id='icon-heart' viewBox='0 0 24 24'><path d='M12 21L3 12L12 3L21 12Z'/></symbol>"
+            "  <symbol id='icon-repost' viewBox='0 0 24 24'><path fill='currentColor' d='M4 4H20V20H4Z'/></symbol>"
+            "  <symbol id='icon-badge' viewBox='0 0 24 24'>"
+            "    <path fill='url(#badge_g)' fill-rule='evenodd' d='M2 2H22V22H2Z'/>"
+            "    <defs><linearGradient id='badge_g' x1='0' x2='24' y1='0' y2='24' gradientUnits='userSpaceOnUse'>"
+            "      <stop offset='0' stop-color='#f4e72a'/><stop offset='1' stop-color='#cd8105'/>"
+            "    </linearGradient></defs>"
+            "  </symbol>"
+            "</svg>"
+            "<div class='btn'>"
+            "  <svg id='u_heart' fill='currentColor' viewBox='0 0 24 24' width='1em' height='1em'><use href='#icon-heart'/></svg>"
+            "  <svg id='u_repost' fill='none' viewBox='0 0 24 24' width='1em' height='1em'><use href='#icon-repost'/></svg>"
+            "  <svg id='u_badge' fill='none' viewBox='0 0 24 24' width='1em' height='1em'><use href='#icon-badge'/></svg>"
+            "</div></body></html>");
+        ft::Stylesheet ssheet;
+        ft::add_user_agent_styles(ssheet, false);
+        ft::parse_stylesheet(sdoc.collect_inline_styles(), ssheet, 1280.f, false, 1);
+        ft::ComputedStyle rcs;
+        rcs.text.fontSize = ft::kBaseFontPx;
+        ft::ComputedStyle bcs = ft::compute_style(sdoc.body(), rcs, ssheet, 1280.f, false, sdoc.url);
+        ft::ComputedStyle spcs = ft::compute_style(sdoc.get_element_by_id("sprite"), bcs, ssheet, 1280.f, false, sdoc.url);
+        ft::ComputedStyle btncs = ft::compute_style(sdoc.query_selector(".btn"), bcs, ssheet, 1280.f, false, sdoc.url);
+        auto decode_id = [&](const char *id, pagemade::VectorScene &sc) {
+            ft::DomNode *el = sdoc.get_element_by_id(id);
+            ft::ComputedStyle ecs = ft::compute_style(el, btncs, ssheet, 1280.f, false, sdoc.url);
+            std::string xml = ft::serialize_inline_svg(sdoc, el, ecs, &ssheet, 1280.f, false);
+            std::string err;
+            return pagemade::decode_svg_paste((const uint8_t *)xml.data(), xml.size(), &sc, &err);
+        };
+        pagemade::VectorScene sc_heart, sc_repost, sc_badge;
+        bool ok_h = decode_id("u_heart", sc_heart);
+        bool ok_r = decode_id("u_repost", sc_repost);
+        bool ok_b = decode_id("u_badge", sc_badge);
+        check(spcs.width_zero && spcs.height_zero && spcs.overflow_hidden &&
+              ok_h && sc_heart.shapes.size() == 1 && !sc_heart.shapes[0].fill.none() &&
+              ok_r && sc_repost.shapes.size() == 1 && !sc_repost.shapes[0].fill.none() &&
+              ok_b && sc_badge.shapes.size() == 1 &&
+              sc_badge.shapes[0].fill.kind == pagemade::PaintKind::Linear &&
+              sc_badge.shapes[0].fill.stops.size() == 2,
+              "SVG <use href='#id'> expands <symbol> sprites, currentColor, and gradients");
+
+        // HTMLImageElement complete/naturalWidth/srcset + non-bubbling load event (e.g. X.com fade-in avatars)
+        auto img_js = ft::create_quickjs_engine();
+        ft::DomDocument idoc;
+        idoc.url = "https://x.com/";
+        idoc.parse_html("<!doctype html><html><body><img id='av' src='https://pbs.twimg.com/a.jpg' data-loading=''></body></html>");
+        img_js->reset(&idoc);
+        img_js->eval(R"JS(
+            window.__winLoad = 0;
+            window.addEventListener('load', () => { window.__winLoad++; });
+            const av = document.getElementById('av');
+            window.__beforeComplete = av.complete;
+            av.srcset = 'https://pbs.twimg.com/a.jpg 2x';
+            av.sizes = '40px';
+            av.addEventListener('load', (e) => { delete e.currentTarget.dataset.loading; });
+        )JS", "<img-load-test>");
+        ft::DomNode *av = idoc.get_element_by_id("av");
+        av->img_complete = true;
+        av->img_natural_w = 400;
+        av->img_natural_h = 400;
+        img_js->dispatch_event(av, "load");
+        auto img_chk = img_js->eval(
+            "[window.__beforeComplete, av.complete, av.naturalWidth, av.naturalHeight, "
+            "av.getAttribute('srcset'), av.hasAttribute('data-loading'), window.__winLoad].join('|')",
+            "<img-load-chk>");
+        check(img_chk.ok && img_chk.value == "false|true|400|400|https://pbs.twimg.com/a.jpg 2x|false|0",
+              "HTMLImageElement complete/naturalWidth/srcset and non-bubbling load event");
     }
 
     printf("\nHeadless self-test complete: %d failure(s).\n", fails);

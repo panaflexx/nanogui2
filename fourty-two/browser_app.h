@@ -5,7 +5,12 @@
 #pragma once
 
 #include "browser_tab.h"
+#include "media_player.h"
 #include "net.h"
+
+#ifdef FT_HAVE_FFMPEG
+#include "../safewatch/video_renderer.h"
+#endif
 
 #include <nanogui/button.h>
 #include <nanogui/label.h>
@@ -37,6 +42,7 @@ public:
     void set_perf_prompt(const std::string &prompt);
 
     bool keyboard_event(int key, int scancode, int action, int modifiers) override;
+    void draw_contents() override;
     void draw(NVGcontext *ctx) override;
 
 private:
@@ -67,10 +73,14 @@ private:
     nanogui::Widget    *m_devtools_pane = nullptr;
     nanogui::TextArea  *m_console_out = nullptr;
     nanogui::TextBox   *m_console_in = nullptr;
+    std::string         m_console_text;
     nanogui::Label     *m_status_lbl = nullptr;
     nanogui::Label     *m_zoom_lbl = nullptr;
 
     std::unordered_map<int, std::unique_ptr<BrowserTab>> m_tab_map;
+#ifdef FT_HAVE_FFMPEG
+    safewatch::VideoTextureRenderer m_video_renderer;
+#endif
 
     // CLI --screenshot support
     std::string m_screenshot_path;

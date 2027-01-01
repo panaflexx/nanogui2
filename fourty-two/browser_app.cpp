@@ -30,7 +30,8 @@ static std::string truncate_tab_title(const std::string &s) {
 }
 
 BrowserApp::BrowserApp(const std::string &initial_url, int init_w, int init_h, bool resizable)
-    : Screen(Vector2i(init_w, init_h), "Fourty-Two", resizable), m_net(6) {
+    : Screen(Vector2i(init_w, init_h), "Fourty-Two", resizable), m_net(10) {
+    MediaPlayer::global_init();
     inc_ref();
     set_theme_mode(ThemeMode::Light);
 
@@ -153,13 +154,28 @@ BrowserApp::BrowserApp(const std::string &initial_url, int init_w, int init_h, b
     net_btn->set_callback([this]() {
         if (auto *t = active_tab()) {
             for (const auto &n : t->net_log()) {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf), "[%s] %d (%.0fms, %zuB) %s",
-                              n.kind.c_str(), n.status, n.ms, n.bytes, n.url.c_str());
-                append_console_line(ConsoleEntry{ n.ok ? ConsoleLevel::Info : ConsoleLevel::Error, buf });
+                char hdr[128];
+                std::snprintf(hdr, sizeof(hdr), "[%s] %d (%.0fms, %zuB) ",
+                              n.kind.c_str(), n.status, n.ms, n.bytes);
+                append_console_line(ConsoleEntry{ n.ok ? ConsoleLevel::Info : ConsoleLevel::Error,
+                                                  std::string(hdr) + n.url });
             }
             redraw();
         }
+    });
+    auto *copy_btn = new Button(dt_btns, "Copy");
+    copy_btn->set_font_size(13);
+    copy_btn->set_min_height(22);
+    copy_btn->set_height(22);
+    copy_btn->set_tooltip("Copy all console output to clipboard");
+    copy_btn->set_callback([this]() {
+        glfwSetClipboardString(glfw_window(), m_console_text.c_str());
+        if (m_status_lbl) {
+            m_status_lbl->set_caption(m_console_text.empty()
+                ? "Console is empty"
+                : "Copied console output to clipboard");
+        }
+        redraw();
     });
     auto *clear_btn = new Button(dt_btns, "Clear");
     clear_btn->set_font_size(13);
@@ -168,6 +184,7 @@ BrowserApp::BrowserApp(const std::string &initial_url, int init_w, int init_h, b
     clear_btn->set_callback([this]() {
         if (auto *t = active_tab()) t->clear_console();
         if (m_console_out) m_console_out->clear();
+        m_console_text.clear();
         redraw();
     });
 
@@ -215,10 +232,17 @@ BrowserApp::BrowserApp(const std::string &initial_url, int init_w, int init_h, b
 
 BrowserApp::~BrowserApp() {
     m_tab_map.clear();
+#ifdef FT_HAVE_FFMPEG
+    m_video_renderer.shutdown();
+#endif
+    MediaPlayer::global_shutdown();
 }
 
 int BrowserApp::open_tab(const std::string &url, bool activate) {
     auto tab = std::make_unique<BrowserTab>(m_tabs, &m_net, nvg_context(), m_dark);
+#ifdef FT_HAVE_FFMPEG
+    tab->set_video_renderer(&m_video_renderer);
+#endif
     int id = m_tabs->append_tab("Loading...", tab->root_widget());
     BrowserTab *raw = tab.get();
     raw->set_foreground(activate);
@@ -316,11 +340,14 @@ void BrowserApp::append_console_line(const ConsoleEntry &e) {
     if (e.level == ConsoleLevel::Info)  col = Color(37, 99, 235, 255);
     m_console_out->set_foreground_color(col);
     m_console_out->append_line(e.text);
+    m_console_text += e.text;
+    m_console_text.push_back('\n');
 }
 
 void BrowserApp::refresh_console_view() {
     if (!m_console_out) return;
     m_console_out->clear();
+    m_console_text.clear();
     if (auto *t = active_tab()) {
         for (const auto &e : t->console_entries())
             append_console_line(e);
@@ -753,6 +780,22 @@ void BrowserApp::maybe_finish_screenshot() {
     } else {
         redraw();
     }
+}
+
+void BrowserApp::draw_contents() {
+    Screen::draw_contents();
+#ifdef FT_HAVE_FFMPEG
+    bool any_uploaded = false;
+    bool any_playing = false;
+    for (auto &kv : m_tab_map) {
+        if (kv.second->upload_video_frames(m_video_renderer))
+            any_uploaded = true;
+        if (kv.second->has_active_video())
+            any_playing = true;
+    }
+    if (any_uploaded || any_playing)
+        redraw();
+#endif
 }
 
 void BrowserApp::draw(NVGcontext *ctx) {
